@@ -1,0 +1,151 @@
+{
+ "arch_packages": "mips_24kc",
+ "default_packages": [
+  "base-files",
+  "block-mount",
+  "ca-bundle",
+  "default-settings-chn",
+  "dnsmasq-full",
+  "dropbear",
+  "firewall4",
+  "fstools",
+  "kmod-ath9k",
+  "kmod-gpio-button-hotplug",
+  "kmod-nf-nathelper",
+  "kmod-nf-nathelper-extra",
+  "kmod-nft-offload",
+  "libc",
+  "libgcc",
+  "libustream-openssl",
+  "logd",
+  "luci-app-package-manager",
+  "luci-compat",
+  "luci-lib-base",
+  "luci-lib-ipkg",
+  "luci-light",
+  "mtd",
+  "netifd",
+  "nftables",
+  "odhcp6c",
+  "odhcpd-ipv6only",
+  "opkg",
+  "ppp",
+  "ppp-mod-pppoe",
+  "procd-ujail",
+  "swconfig",
+  "uboot-envtools",
+  "uci",
+  "uclient-fetch",
+  "urandom-seed",
+  "urngd",
+  "wpad-openssl"
+ ],
+ "linux_kernel": {
+  "release": "1",
+  "vermagic": "7e65f026db1a6848c893abe1e0c938a2",
+  "version": "6.6.159"
+ },
+ "metadata_version": 1,
+ "source_date_epoch": 1795328492,
+ "target": "ath79/generic",
+ "version_code": "r34055-54f94ca5b1e3",
+ "version_number": "24.10.7",
+ "profiles": {
+  "8dev_carambola2": {
+   "device_packages": [
+    "kmod-usb-chipidea2"
+   ],
+   "image_prefix": "immortalwrt-24.10.7-ath79-generic-8dev_carambola2",
+   "images": [
+    {
+     "filesystem": "initramfs",
+     "name": "immortalwrt-24.10.7-ath79-generic-8dev_carambola2-initramfs-kernel.bin",
+     "sha256": "b7365aca3b779369a45a497166e2073c8b0cea9b7fc3b4337df69989ffa75fef",
+     "sha256_unsigned": "b7365aca3b779369a45a497166e2073c8b0cea9b7fc3b4337df69989ffa75fef",
+     "type": "kernel"
+    },
+    {
+     "filesystem": "squashfs",
+     "name": "immortalwrt-24.10.7-ath79-generic-8dev_carambola2-squashfs-sysupgrade.bin",
+     "sha256": "7e00d3e224c596e877d20ca60cbcc3d522d8793d1cd120754d51ad885c0da28b",
+     "sha256_unsigned": "4df2cb336d0bf70b4667791a1e98785020a1c9e4517feedd29c9346daf749c2a",
+     "type": "sysupgrade"
+    }
+   ],
+   "supported_devices": [
+    "8dev,carambola2",
+    "carambola2"
+   ],
+   "titles": [
+    {
+     "model": "Carambola2",
+     "vendor": "8devices"
+    }
+   ]
+  },
+  "8dev_carambola3": {
+   "device_packages": [
+    "kmod-usb2"
+   ],
+   "image_prefix": "immortalwrt-24.10.7-ath79-generic-8dev_carambola3",
+   "images": [
+    {
+     "filesystem": "squashfs",
+     "name": "immortalwrt-24.10.7-ath79-generic-8dev_carambola3-squashfs-sysupgrade.bin",
+     "sha256": "781b2233c4840a45e0ba4e37b0404468af51557707dfc94fb5f965fba17e456c",
+     "sha256_unsigned": "c620f6f85bf5a855717a3be3f8427a1c466fb519a8be449a637907adc6087e09",
+     "type": "sysupgrade"
+    },
+    {
+     "filesystem": "initramfs",
+     "name": "immortalwrt-24.10.7-ath79-generic-8dev_carambola3-initramfs-kernel.bin",
+     "sha256": "96791a38b71fb96d7ad81f22b20a73385e0bef8b2c4bdf91c216a40861047691",
+     "sha256_unsigned": "96791a38b71fb96d7ad81f22b20a73385e0bef8b2c4bdf91c216a40861047691",
+     "type": "kernel"
+    }
+   ],
+   "supported_devices": [
+    "8dev,carambola3",
+    "carambola3"
+   ],
+   "titles": [
+    {
+     "model": "Carambola3",
+     "vendor": "8devices"
+    }
+   ]
+  },
+  "8dev_lima": {
+   "device_packages": [
+    "kmod-usb2"
+   ],
+   "image_prefix": "immortalwrt-24.10.7-ath79-generic-8dev_lima",
+   "images": [
+    {
+     "filesystem": "initramfs",
+     "name": "immortalwrt-24.10.7-ath79-generic-8dev_lima-initramfs-kernel.bin",
+     "sha256": "5429da26ffd4eef0b49df3e34d7e89e308c445e547deec7c78941629d55d584a",
+     "sha256_unsigned": "5429da26ffd4eef0b49df3e34d7e89e308c445e547deec7c78941629d55d584a",
+     "type": "kernel"
+    },
+    {
+     "filesystem": "squashfs",
+     "name": "immortalwrt-24.10.7-ath79-generic-8dev_lima-squashfs-sysupgrade.bin",
+     "sha256": "e36cbe65aafb4a23470be7c45118b30cc14e39ae2b4d3a2afcbc07eddf6b4b78",
+     "sha256_unsigned": "e663b2f32d1783b3face3410643e74983b2388fbe58543e31c70f6d0cb472bff",
+     "type": "sysupgrade"
+    }
+   ],
+   "supported_devices": [
+    "8dev,lima",
+    "lima"
+   ],
+   "titles": [
+    {
+     "model": "Lima",
+     "vendor": "8devices"
+    }
+   ]
+  }
+ }
+}

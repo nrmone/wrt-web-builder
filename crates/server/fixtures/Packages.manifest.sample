@@ -1,0 +1,830 @@
+Package: 3proxy-lib-pam
+Version: 0.9.5-r4
+Depends: libc, 3proxy, libpam
+Source: feeds/packages/net/3proxy
+SourceName: 3proxy
+License: 3proxy Apache-2.0 GPL-2.0-or-later LGPL-2.1-or-later
+LicenseFiles: copying
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://3proxy.ru/
+CPE-ID: cpe:/a:3proxy:3proxy
+Maintainer: Tianling Shen <cnsztl@immortalwrt.org>
+Architecture: mips_24kc
+Installed-Size: 10240
+Filename: 3proxy-lib-pam_0.9.5-r4_mips_24kc.ipk
+Size: 2324
+SHA256sum: 1480b8ffd208768f924385db3e4e5cd02d48d56ec1470c2bf289d01a31c755cb
+Description:  3Proxy shared library - pam.
+ 
+
+Package: 3proxy-lib-pcre
+Version: 0.9.5-r4
+Depends: libc, 3proxy
+Source: feeds/packages/net/3proxy
+SourceName: 3proxy
+License: 3proxy Apache-2.0 GPL-2.0-or-later LGPL-2.1-or-later
+LicenseFiles: copying
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://3proxy.ru/
+CPE-ID: cpe:/a:3proxy:3proxy
+Maintainer: Tianling Shen <cnsztl@immortalwrt.org>
+Architecture: mips_24kc
+Installed-Size: 133120
+Filename: 3proxy-lib-pcre_0.9.5-r4_mips_24kc.ipk
+Size: 61942
+SHA256sum: 3c50838d523242c500773b6c2edc16a2511d16109ebeb59f87e6b9b4913b8e40
+Description:  3Proxy shared library - pcre.
+ This filtering plugin can be used to create matching and replace rules with regular expressions for client's request
+
+Package: 3proxy-lib-ssl
+Version: 0.9.5-r4
+Depends: libc, 3proxy, libopenssl3
+Source: feeds/packages/net/3proxy
+SourceName: 3proxy
+License: 3proxy Apache-2.0 GPL-2.0-or-later LGPL-2.1-or-later
+LicenseFiles: copying
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://3proxy.ru/
+CPE-ID: cpe:/a:3proxy:3proxy
+Maintainer: Tianling Shen <cnsztl@immortalwrt.org>
+Architecture: mips_24kc
+Installed-Size: 30720
+Filename: 3proxy-lib-ssl_0.9.5-r4_mips_24kc.ipk
+Size: 9225
+SHA256sum: ad5fe4768befa4d5b3ce341574f8c0d7066a06528ea03b4b0062f241a99a85c4
+Description:  3Proxy shared library - ssl.
+ This plugin can be used to decrypt and manupulate SSL/TLS traffic.
+
+Package: 3proxy-lib-strings
+Version: 0.9.5-r4
+Depends: libc, 3proxy
+Source: feeds/packages/net/3proxy
+SourceName: 3proxy
+License: 3proxy Apache-2.0 GPL-2.0-or-later LGPL-2.1-or-later
+LicenseFiles: copying
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://3proxy.ru/
+CPE-ID: cpe:/a:3proxy:3proxy
+Maintainer: Tianling Shen <cnsztl@immortalwrt.org>
+Architecture: mips_24kc
+Installed-Size: 10240
+Filename: 3proxy-lib-strings_0.9.5-r4_mips_24kc.ipk
+Size: 3278
+SHA256sum: 43bdfaf914923e01c5fc51bf730f483fb5a0dc6fa5cae167617e9e4651809918
+Description:  3Proxy shared library - strings.
+ Allows to change replies of HTTP proxy server.
+
+Package: 3proxy-lib-traffic
+Version: 0.9.5-r4
+Depends: libc, 3proxy
+Source: feeds/packages/net/3proxy
+SourceName: 3proxy
+License: 3proxy Apache-2.0 GPL-2.0-or-later LGPL-2.1-or-later
+LicenseFiles: copying
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://3proxy.ru/
+CPE-ID: cpe:/a:3proxy:3proxy
+Maintainer: Tianling Shen <cnsztl@immortalwrt.org>
+Architecture: mips_24kc
+Installed-Size: 10240
+Filename: 3proxy-lib-traffic_0.9.5-r4_mips_24kc.ipk
+Size: 4020
+SHA256sum: 9fbd0a083eee39899d530dfe8f949cd1a10e891ac35b91fad1563c219a22c37a
+Description:  3Proxy shared library - traffic.
+ This plugin attempts to correct 3proxy computations to approximate network or link level traffic by using either fixed coefficients by port number or attempting to predict number and sizes of network packets.
+
+Package: 3proxy-lib-transparent
+Version: 0.9.5-r4
+Depends: libc, 3proxy
+Source: feeds/packages/net/3proxy
+SourceName: 3proxy
+License: 3proxy Apache-2.0 GPL-2.0-or-later LGPL-2.1-or-later
+LicenseFiles: copying
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://3proxy.ru/
+CPE-ID: cpe:/a:3proxy:3proxy
+Maintainer: Tianling Shen <cnsztl@immortalwrt.org>
+Architecture: mips_24kc
+Installed-Size: 10240
+Filename: 3proxy-lib-transparent_0.9.5-r4_mips_24kc.ipk
+Size: 2161
+SHA256sum: 539f70a056f36663840958613823f2f806aa6d564a3a6736dd8721cee4ef6d3e
+Description:  3Proxy shared library - transparent.
+ This plugin can be used to implement 3proxy transparently for client for any TCP-based protocols.
+
+Package: 3proxy-mod-ftppr
+Version: 0.9.5-r4
+Depends: libc
+Source: feeds/packages/net/3proxy
+SourceName: 3proxy
+License: 3proxy Apache-2.0 GPL-2.0-or-later LGPL-2.1-or-later
+LicenseFiles: copying
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://3proxy.ru/
+CPE-ID: cpe:/a:3proxy:3proxy
+Maintainer: Tianling Shen <cnsztl@immortalwrt.org>
+Architecture: mips_24kc
+Installed-Size: 71680
+Filename: 3proxy-mod-ftppr_0.9.5-r4_mips_24kc.ipk
+Size: 27922
+SHA256sum: 277a7a0947e408feb4449216764c7998c196a36cc03d22ad3c121e578a12b683
+Description:  3Proxy standalone module - ftppr.
+ This module can be used as a standalone program.
+
+Package: 3proxy-mod-mycrypt
+Version: 0.9.5-r4
+Depends: libc
+Source: feeds/packages/net/3proxy
+SourceName: 3proxy
+License: 3proxy Apache-2.0 GPL-2.0-or-later LGPL-2.1-or-later
+LicenseFiles: copying
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://3proxy.ru/
+CPE-ID: cpe:/a:3proxy:3proxy
+Maintainer: Tianling Shen <cnsztl@immortalwrt.org>
+Architecture: mips_24kc
+Installed-Size: 20480
+Filename: 3proxy-mod-mycrypt_0.9.5-r4_mips_24kc.ipk
+Size: 8167
+SHA256sum: dd642f60f69113d225b1ecaed1fc89a8d37b9c6bd51d8dba3e083b7dc9b325a0
+Description:  3Proxy standalone module - mycrypt.
+ This module can be used as a standalone program.
+
+Package: 3proxy-mod-pop3p
+Version: 0.9.5-r4
+Depends: libc
+Source: feeds/packages/net/3proxy
+SourceName: 3proxy
+License: 3proxy Apache-2.0 GPL-2.0-or-later LGPL-2.1-or-later
+LicenseFiles: copying
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://3proxy.ru/
+CPE-ID: cpe:/a:3proxy:3proxy
+Maintainer: Tianling Shen <cnsztl@immortalwrt.org>
+Architecture: mips_24kc
+Installed-Size: 61440
+Filename: 3proxy-mod-pop3p_0.9.5-r4_mips_24kc.ipk
+Size: 24151
+SHA256sum: 79632c88414f54276e55f59becfc7d43b395e1a6fe652745c99c2146e34347c0
+Description:  3Proxy standalone module - pop3p.
+ This module can be used as a standalone program.
+
+Package: 3proxy-mod-proxy
+Version: 0.9.5-r4
+Depends: libc
+Source: feeds/packages/net/3proxy
+SourceName: 3proxy
+License: 3proxy Apache-2.0 GPL-2.0-or-later LGPL-2.1-or-later
+LicenseFiles: copying
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://3proxy.ru/
+CPE-ID: cpe:/a:3proxy:3proxy
+Maintainer: Tianling Shen <cnsztl@immortalwrt.org>
+Architecture: mips_24kc
+Installed-Size: 81920
+Filename: 3proxy-mod-proxy_0.9.5-r4_mips_24kc.ipk
+Size: 35754
+SHA256sum: 8467e44ed9455734ff56d6b769abc0468653cd4a57adf2d05f0de1a958065b3c
+Description:  3Proxy standalone module - proxy.
+ This module can be used as a standalone program.
+
+Package: 3proxy-mod-smtpp
+Version: 0.9.5-r4
+Depends: libc
+Source: feeds/packages/net/3proxy
+SourceName: 3proxy
+License: 3proxy Apache-2.0 GPL-2.0-or-later LGPL-2.1-or-later
+LicenseFiles: copying
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://3proxy.ru/
+CPE-ID: cpe:/a:3proxy:3proxy
+Maintainer: Tianling Shen <cnsztl@immortalwrt.org>
+Architecture: mips_24kc
+Installed-Size: 61440
+Filename: 3proxy-mod-smtpp_0.9.5-r4_mips_24kc.ipk
+Size: 26707
+SHA256sum: 999e0e627d63495d02b460d8488788da8eedc7be33d4d06ecf07784a511dee4c
+Description:  3Proxy standalone module - smtpp.
+ This module can be used as a standalone program.
+
+Package: 3proxy-mod-socks
+Version: 0.9.5-r4
+Depends: libc
+Source: feeds/packages/net/3proxy
+SourceName: 3proxy
+License: 3proxy Apache-2.0 GPL-2.0-or-later LGPL-2.1-or-later
+LicenseFiles: copying
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://3proxy.ru/
+CPE-ID: cpe:/a:3proxy:3proxy
+Maintainer: Tianling Shen <cnsztl@immortalwrt.org>
+Architecture: mips_24kc
+Installed-Size: 71680
+Filename: 3proxy-mod-socks_0.9.5-r4_mips_24kc.ipk
+Size: 27475
+SHA256sum: 1b4b9e6de35674c70eda22be05614394f91df323936b666d9401ff74a437e9e4
+Description:  3Proxy standalone module - socks.
+ This module can be used as a standalone program.
+
+Package: 3proxy-mod-tcppm
+Version: 0.9.5-r4
+Depends: libc
+Source: feeds/packages/net/3proxy
+SourceName: 3proxy
+License: 3proxy Apache-2.0 GPL-2.0-or-later LGPL-2.1-or-later
+LicenseFiles: copying
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://3proxy.ru/
+CPE-ID: cpe:/a:3proxy:3proxy
+Maintainer: Tianling Shen <cnsztl@immortalwrt.org>
+Architecture: mips_24kc
+Installed-Size: 61440
+Filename: 3proxy-mod-tcppm_0.9.5-r4_mips_24kc.ipk
+Size: 23428
+SHA256sum: 7de82787814f4af47e586509824553e454f891a3529b71b30a4758a0cc76fec1
+Description:  3Proxy standalone module - tcppm.
+ This module can be used as a standalone program.
+
+Package: 3proxy-mod-tlspr
+Version: 0.9.5-r4
+Depends: libc
+Source: feeds/packages/net/3proxy
+SourceName: 3proxy
+License: 3proxy Apache-2.0 GPL-2.0-or-later LGPL-2.1-or-later
+LicenseFiles: copying
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://3proxy.ru/
+CPE-ID: cpe:/a:3proxy:3proxy
+Maintainer: Tianling Shen <cnsztl@immortalwrt.org>
+Architecture: mips_24kc
+Installed-Size: 61440
+Filename: 3proxy-mod-tlspr_0.9.5-r4_mips_24kc.ipk
+Size: 25664
+SHA256sum: 6ea416b15f42e00cc73bac6c9bd436dcaec6b48b51aaa7ac3f84c6784de6924e
+Description:  3Proxy standalone module - tlspr.
+ This module can be used as a standalone program.
+
+Package: 3proxy-mod-udppm
+Version: 0.9.5-r4
+Depends: libc
+Source: feeds/packages/net/3proxy
+SourceName: 3proxy
+License: 3proxy Apache-2.0 GPL-2.0-or-later LGPL-2.1-or-later
+LicenseFiles: copying
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://3proxy.ru/
+CPE-ID: cpe:/a:3proxy:3proxy
+Maintainer: Tianling Shen <cnsztl@immortalwrt.org>
+Architecture: mips_24kc
+Installed-Size: 61440
+Filename: 3proxy-mod-udppm_0.9.5-r4_mips_24kc.ipk
+Size: 23884
+SHA256sum: 758d0f94c14ec4909f0ee03978579221e871b55cc1aa0159d4f2b2ed27414f55
+Description:  3Proxy standalone module - udppm.
+ This module can be used as a standalone program.
+
+Package: 3proxy
+Version: 0.9.5-r4
+Depends: libc
+Source: feeds/packages/net/3proxy
+SourceName: 3proxy
+License: 3proxy Apache-2.0 GPL-2.0-or-later LGPL-2.1-or-later
+LicenseFiles: copying
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://3proxy.ru/
+CPE-ID: cpe:/a:3proxy:3proxy
+Maintainer: Tianling Shen <cnsztl@immortalwrt.org>
+Architecture: mips_24kc
+Installed-Size: 245760
+Filename: 3proxy_0.9.5-r4_mips_24kc.ipk
+Size: 106670
+SHA256sum: 3e56f742bff139e4b022fd9f6a7fefde01e98eb117706f14f79ef772a5c85d20
+Description:  3Proxy tiny free proxy server is really tiny cross-platform (Win32/Win64&Unix)
+ freeware proxy servers set. It includes HTTP proxy with HTTPS and FTP support,
+ SOCKSv4/SOCKSv4.5/SOCKSv5 proxy (socks/socks.exe), POP3 proxy, SMTP proxy,
+ AIM/ICQ proxy (icqpr/icqpr.exe), MSN messenger / Live messenger proxy
+ (msnpr/msnpr.exe), FTP proxy, caching DNS proxy, TCP and UDP portmappers.
+ 
+ You can use every proxy as a standalone program (socks, proxy, tcppm, udppm,
+ pop3p) or use combined program (3proxy). Combined proxy additionally supports
+ features like access control, bandwidth limiting, limiting daily/weekly/monthly
+ traffic amount, proxy chaining, log rotation, syslog and ODBC logging, etc.
+ 
+ It's created to be small, simple and yet very functional.
+
+Package: 7z
+Version: 26.03-r1
+Depends: libc, libstdcpp6
+Source: feeds/packages/utils/7z
+SourceName: 7z
+License: LGPL-2.1-or-later BSD-3-Clause unRAR
+LicenseFiles: DOC/License.txt DOC/copying.txt DOC/unRarLicense.txt
+Section: utils
+SourceDateEpoch: 1791944183
+URL: https://7-zip.org/
+CPE-ID: cpe:/a:7-zip:7-zip
+Maintainer: Tianling Shen <cnsztl@immortalwrt.org>
+Architecture: mips_24kc
+Installed-Size: 2119680
+Filename: 7z_26.03-r1_mips_24kc.ipk
+Size: 1088314
+SHA256sum: e811e40be88e16dab8e55c711ca97cc0c503b994eb4cfa7e869f296ac062d204
+Description:  File archiver with a high compression ratio
+
+Package: ShadowVPN
+Version: 0.2.0-r4
+Depends: libc, kmod-tun, ip
+Source: feeds/packages/net/ShadowVPN
+SourceName: ShadowVPN
+License: GPL-3.0
+LicenseFiles: COPYING
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://github.com/clowwindy/ShadowVPN
+Maintainer: clowwindy <clowwindy42@gmail.com>
+Architecture: mips_24kc
+Installed-Size: 153600
+Filename: ShadowVPN_0.2.0-r4_mips_24kc.ipk
+Size: 34652
+SHA256sum: aa31df775e0fac7820f687abc7d16ea6d910467934452843a1b9964370f7c61c
+Description:  A fast, safe VPN based on libsodium
+
+Package: UDPspeeder
+Version: 20230206.0-r2
+Depends: libc, libstdcpp6, librt, libatomic1
+Source: feeds/packages/net/udpspeeder
+SourceName: UDPspeeder
+License: MIT
+LicenseFiles: LICENSE
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://github.com/wangyu-/UDPspeeder
+Maintainer: Nishant Sharma <nishant@hopbox.in>, Toni Uhlig <matzeton@googlemail.com>
+Architecture: mips_24kc
+Installed-Size: 194560
+Filename: UDPspeeder_20230206.0-r2_mips_24kc.ipk
+Size: 79646
+SHA256sum: 80b1639f8b05e1f7cd01df3980b99789b5fb9e457a58d9421ec880b0d5e92ac4
+Description:  A Tunnel which Improves your Network Quality on a High-latency Lossy Link by using Forward Error Correction,for All Traffics(TCP/UDP/ICMP)
+
+Package: aardvark-dns
+Version: 1.12.2-r1
+Depends: libc
+Source: feeds/packages/net/aardvark-dns
+SourceName: aardvark-dns
+License: Apache-2.0
+LicenseFiles: LICENSE
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://github.com/containers/aardvark-dns
+CPE-ID: cpe:/a:containers:aardvark-dns
+Maintainer: Oskari Rauta <oskari.rauta@gmail.com>
+Architecture: mips_24kc
+Installed-Size: 2037760
+Filename: aardvark-dns_1.12.2-r1_mips_24kc.ipk
+Size: 875063
+SHA256sum: ffec386a116478785f5b1d2169c06cb09780c59dac511695753e13610efff0f1
+Description:  Aardvark-dns is an authoritative dns server for A/AAAA container records.
+ It can forward other requests to configured resolvers.
+ 
+ It is mostly intended to be used with Netavark which will
+ launch it automatically if both are installed.
+
+Package: ack
+Version: 3.8.2.5.40-r1
+Depends: libc, perl, perl-ack
+Provides: ack-grep
+Source: feeds/packages/lang/perl-ack
+SourceName: perl-ack
+License: Artistic-2.0
+LicenseFiles: LICENSE.md
+Section: utils
+SourceDateEpoch: 1778299247
+URL: https://beyondgrep.com
+Maintainer: Tianling Shen <cnsztl@immortalwrt.org>
+Architecture: mips_24kc
+Installed-Size: 81920
+Filename: ack_3.8.2.5.40-r1_mips_24kc.ipk
+Size: 23455
+SHA256sum: 668a4fff0f63e9291d4a11efb74820b51de2d30a21ca5190293fcb218e9ae930
+Description:  A grep-like source code search tool
+
+Package: acl
+Version: 2.3.2-r2
+Depends: libc, libacl
+Source: feeds/packages/utils/acl
+SourceName: acl
+License: LGPL-2.1 GPL-2.0
+LicenseFiles: doc/COPYING doc/COPYING.LGPL
+Section: utils
+SourceDateEpoch: 1778299247
+URL: https://savannah.nongnu.org/projects/acl
+CPE-ID: cpe:/a:acl_project:acl
+Maintainer: Maxim Storchak <m.storchak@gmail.com>
+Architecture: mips_24kc
+Installed-Size: 204800
+Filename: acl_2.3.2-r2_mips_24kc.ipk
+Size: 20120
+SHA256sum: 8d9827f1ff487a311ddc34ab2b069dd84d73ab4006790c99267f5a1cb4309360
+Description:  Access control list support
+ This package provides ACL manipulation utilities
+ - chacl
+ - getfacl
+ - setfacl
+
+Package: acme-acmesh-dnsapi
+Version: 3.1.1-r1
+Depends: libc, acme-acmesh
+Source: feeds/packages/net/acme-acmesh
+SourceName: acme-acmesh
+License: GPL-3.0-only
+LicenseFiles: LICENSE.md
+Section: net
+SourceDateEpoch: 1778299247
+Maintainer: Toke Høiland-Jørgensen <toke@toke.dk>
+Architecture: all
+Installed-Size: 1024000
+Filename: acme-acmesh-dnsapi_3.1.1-r1_all.ipk
+Size: 176027
+SHA256sum: 7bc6ef8507f4773c6834906e31cfc81fa27789e442cee61e323866fdc00532c5
+Description:  This package provides DNS API integration for ACME (Letsencrypt) client.
+
+Package: acme-acmesh
+Version: 3.1.1-r1
+Depends: libc, acme-common, wget-ssl, ca-bundle, openssl-util, socat
+Provides: acme-client
+Source: feeds/packages/net/acme-acmesh
+SourceName: acme-acmesh
+License: GPL-3.0-only
+LicenseFiles: LICENSE.md
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://acme.sh
+Maintainer: Toke Høiland-Jørgensen <toke@toke.dk>
+Architecture: all
+Installed-Size: 235520
+Filename: acme-acmesh_3.1.1-r1_all.ipk
+Size: 54229
+SHA256sum: 7f2c2a931173701486f07aa7d35325ab767264c6219a5e31a4386a113fe2e1a1
+Description:  A client for issuing ACME (e.g, Letsencrypt) certificates.
+
+Package: acme-common
+Version: 1.4.3
+Depends: libc
+Source: feeds/packages/net/acme-common
+SourceName: acme-common
+License: GPL-3.0-only
+LicenseFiles: LICENSE.md
+Section: net
+SourceDateEpoch: 1778299247
+Maintainer: Toke Høiland-Jørgensen <toke@toke.dk>
+Architecture: all
+Installed-Size: 30720
+Filename: acme-common_1.4.3_all.ipk
+Size: 3743
+SHA256sum: 0069ab747a2b67cffd514ce5a2b7284e800d4e5f8b817a0de878aa7f892e17fc
+Description:  ACME client wrapper common files.
+
+Package: acme
+Version: 4.0.0
+Depends: libc, acme-acmesh
+Source: feeds/packages/net/acme
+SourceName: acme
+License: GPL-3.0-only
+LicenseFiles: LICENSE.md
+Section: net
+SourceDateEpoch: 1778299247
+Maintainer: Toke Høiland-Jørgensen <toke@toke.dk>
+Architecture: all
+Installed-Size: 10240
+Filename: acme_4.0.0_all.ipk
+Size: 836
+SHA256sum: 4316d7ca6317e00fd2ea425c807ff63916eaf7e56fe1426e9f805ad5a0659ced
+Description:  Shorthand package for acme-acmesh.
+
+Package: acpid
+Version: 2.0.34-r1
+Depends: libc, kmod-input-evdev
+Source: feeds/packages/utils/acpid
+SourceName: acpid
+License: GPL-2.0-or-later
+LicenseFiles: COPYING
+Section: utils
+SourceDateEpoch: 1778299247
+URL: https://sourceforge.net/projects/acpid2/
+CPE-ID: cpe:/a:tedfelix:acpid
+Maintainer: Thomas Heil <heil@terminal-consulting.de>
+Architecture: mips_24kc
+Installed-Size: 215040
+Filename: acpid_2.0.34-r1_mips_24kc.ipk
+Size: 21236
+SHA256sum: 872be480c56436a1cbd69d34efe3fec6998455a46886b67a001be6fe31d5010f
+Description:  The ACPI Daemon (acpid) With Netlink Support
+
+Package: acsccid
+Version: 1.1.8-r2
+Depends: libc, libusb-1.0-0, libpcsclite
+Source: feeds/packages/utils/acsccid
+SourceName: acsccid
+License: LGPL-2.1-or-later
+LicenseFiles: COPYING
+Section: libs
+SourceDateEpoch: 1778299247
+URL: https://github.com/acshk/acsccid
+Maintainer: Vincent JARDIN <vjardin@free.fr>
+Architecture: mips_24kc
+Installed-Size: 92160
+Filename: acsccid_1.1.8-r2_mips_24kc.ipk
+Size: 42031
+SHA256sum: 31448dac62be99a7d488d09d1ed8c1064c60446c6e162c2a964e6f90fb9b5c0f
+Description:  PCSC driver for ACS USB CCID (Chip/Smart Card Interface Devices)
+ smart card readers and ICCD (Integrated Circuit(s)
+ Card Devices).
+
+Package: adblock-fast
+Version: 1.2.4-r4
+Depends: libc, curl, resolveip, ucode, ucode-mod-fs, ucode-mod-uci, ucode-mod-ubus, ucode-mod-uloop
+Source: feeds/packages/net/adblock-fast
+SourceName: adblock-fast
+License: AGPL-3.0-or-later
+Section: net
+SourceDateEpoch: 1784458485
+URL: https://github.com/mossdef-org/adblock-fast/
+CPE-ID: cpe:/a:mossdef:adblock-fast
+Maintainer: Stan Grishin <stangri@melmac.ca>
+Architecture: all
+Installed-Size: 143360
+Filename: adblock-fast_1.2.4-r4_all.ipk
+Size: 31404
+SHA256sum: e10dbae0b02630c812b90208274da1dcac0d97848b1812ec01e384488d3d8910
+Description:  Fast AdBlocking script to block ad or abuse/malware domains with Dnsmasq, SmartDNS or Unbound.
+ Script supports local/remote list of domains and hosts-files for both block-listing and allow-listing.
+ Please see https://docs.mossdef.org/adblock-fast/ for more information.
+
+Package: adblock
+Version: 4.4.2-r4
+Depends: libc, jshn, jsonfilter, coreutils, coreutils-sort, gawk, ca-bundle, rpcd, rpcd-mod-rpcsys
+Source: feeds/packages/net/adblock
+SourceName: adblock
+License: GPL-3.0-or-later
+Section: net
+SourceDateEpoch: 1778299247
+Maintainer: Dirk Brenken <dev@brenken.org>
+Architecture: all
+Installed-Size: 102400
+Filename: adblock_4.4.2-r4_all.ipk
+Size: 20488
+SHA256sum: 61de8b9747ded78e452eec22e1d72e66fa27a9d7080699befddcc9b39bd3024c
+Description:  adblock blocks ad/abuse domains via dnsmasq, unbound, named, smartdns or kresd.
+ adblock consumes a minimum of memory, is very fast and supports many domain blocklist sites plus local block- and allowlist overrides.
+ Please see https://github.com/openwrt/packages/blob/master/net/adblock/files/README.md for further information.
+ 
+
+Package: addrwatch-mysql
+Version: 1.0.2-r3
+Depends: libc, addrwatch, libmariadb3
+Source: feeds/packages/net/addrwatch
+SourceName: addrwatch
+License: GPL-3.0-or-later
+LicenseFiles: COPYING
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://github.com/fln/addrwatch
+Maintainer: Ondrej Caletka <ondrej@caletka.cz>
+Architecture: mips_24kc
+Installed-Size: 71680
+Filename: addrwatch-mysql_1.0.2-r3_mips_24kc.ipk
+Size: 16014
+SHA256sum: d3d782f2932244172f58406429ff52d5c626d39a3badd064eb2696f1fc9894fc
+Description:  This is a tool similar to arpwatch. It main purpose is to monitor network and
+ log discovered ethernet/ip pairings. Addrwatch is extremely useful in networks
+ with IPv6 autoconfiguration (RFC4862) enabled. It allows to track IPv6
+ addresses of hosts using IPv6 privacy extensions (RFC4941).
+ 
+ This contains the MySQL output module.
+
+Package: addrwatch-stdout
+Version: 1.0.2-r3
+Depends: libc, addrwatch
+Source: feeds/packages/net/addrwatch
+SourceName: addrwatch
+License: GPL-3.0-or-later
+LicenseFiles: COPYING
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://github.com/fln/addrwatch
+Maintainer: Ondrej Caletka <ondrej@caletka.cz>
+Architecture: mips_24kc
+Installed-Size: 71680
+Filename: addrwatch-stdout_1.0.2-r3_mips_24kc.ipk
+Size: 2988
+SHA256sum: 8b0e255ac5ef45e24c8ba32330124ea682606e0bd839f29d4e2ac886cf1fc204
+Description:  This is a tool similar to arpwatch. It main purpose is to monitor network and
+ log discovered ethernet/ip pairings. Addrwatch is extremely useful in networks
+ with IPv6 autoconfiguration (RFC4862) enabled. It allows to track IPv6
+ addresses of hosts using IPv6 privacy extensions (RFC4941).
+ 
+ This contains the stdout output module.
+
+Package: addrwatch-syslog
+Version: 1.0.2-r3
+Depends: libc, addrwatch
+Source: feeds/packages/net/addrwatch
+SourceName: addrwatch
+License: GPL-3.0-or-later
+LicenseFiles: COPYING
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://github.com/fln/addrwatch
+Maintainer: Ondrej Caletka <ondrej@caletka.cz>
+Architecture: mips_24kc
+Installed-Size: 71680
+Filename: addrwatch-syslog_1.0.2-r3_mips_24kc.ipk
+Size: 3057
+SHA256sum: 34dfd119777c93a52a560df30a8a9190cd77d9030c28aadfba09abe98950813b
+Description:  This is a tool similar to arpwatch. It main purpose is to monitor network and
+ log discovered ethernet/ip pairings. Addrwatch is extremely useful in networks
+ with IPv6 autoconfiguration (RFC4862) enabled. It allows to track IPv6
+ addresses of hosts using IPv6 privacy extensions (RFC4941).
+ 
+ This contains the syslog output module.
+
+Package: addrwatch
+Version: 1.0.2-r3
+Depends: libc, libpcap1, libevent2-7
+Source: feeds/packages/net/addrwatch
+SourceName: addrwatch
+License: GPL-3.0-or-later
+LicenseFiles: COPYING
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://github.com/fln/addrwatch
+Maintainer: Ondrej Caletka <ondrej@caletka.cz>
+Architecture: mips_24kc
+Installed-Size: 81920
+Filename: addrwatch_1.0.2-r3_mips_24kc.ipk
+Size: 20889
+SHA256sum: 42d548f6e20755ac52d6281dfc02af553d68443ed7e424ab4d54deb941b9d72b
+Description:  This is a tool similar to arpwatch. It main purpose is to monitor network and
+ log discovered ethernet/ip pairings. Addrwatch is extremely useful in networks
+ with IPv6 autoconfiguration (RFC4862) enabled. It allows to track IPv6
+ addresses of hosts using IPv6 privacy extensions (RFC4941).
+ 
+ This contains the main addrwatch program.
+
+Package: adguardhome
+Version: 0.107.57-r1
+Depends: libc, ca-bundle
+Source: feeds/packages/net/adguardhome
+SourceName: adguardhome
+License: GPL-3.0-only
+LicenseFiles: LICENSE.txt
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://github.com/AdguardTeam/AdGuardHome
+CPE-ID: cpe:/a:adguard:adguardhome
+Maintainer: Dobroslaw Kijowski <dobo90@gmail.com>
+Architecture: mips_24kc
+Installed-Size: 33515520
+Filename: adguardhome_0.107.57-r1_mips_24kc.ipk
+Size: 10235901
+SHA256sum: 550f0d4de00c65dc1731fd9f4c4e3bd5dd9669dc860630755a77b3a3ba5387ca
+Description:  Free and open source, powerful network-wide ads and trackers blocking DNS server.
+
+Package: afuse
+Version: 0.4.1-r1
+Depends: libc, libfuse1, fuse-utils
+Source: feeds/packages/utils/afuse
+SourceName: afuse
+License: GPL-2.0-or-later
+LicenseFiles: COPYING
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://github.com/pcarrier/afuse
+Maintainer: Michal Hrusecky <michal@hrusecky.net>
+Architecture: mips_24kc
+Installed-Size: 71680
+Filename: afuse_0.4.1-r1_mips_24kc.ipk
+Size: 10328
+SHA256sum: 896aca8df53bff15651a21489fb13030f54c510355fc823a74201467fa92dd7a
+Description:  Automounting file system implemented in user-space using FUSE. It
+ implements the most basic functionality that can be expected by an
+ automounter; that is it manages a directory of virtual directories. If
+ one of these virtual directories is accessed and is not already
+ automounted, afuse will attempt to mount a filesystem onto that
+ directory. If the mount succeeds the requested access proceeds as
+ normal, otherwise it will fail with an error.
+
+Package: aggregate
+Version: 1.6-r3
+Depends: libc
+Source: feeds/packages/net/aggregate
+SourceName: aggregate
+License: ISC
+LicenseFiles: LICENSE
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://ftp.isc.org/isc/aggregate/
+Maintainer: Nikil Mehta <nikil.mehta@gmail.com>
+Architecture: mips_24kc
+Installed-Size: 71680
+Filename: aggregate_1.6-r3_mips_24kc.ipk
+Size: 4007
+SHA256sum: ad85aa1538909e9403055be9bb30cac38e7954fdeb92f1c080482b77e9a4dbcc
+Description:  takes a list of prefixes in conventional format on stdin, and performs two
+ optimisations to reduce the length of the prefix list. It removes any
+ supplied prefixes which are supurfluous because they are already included in
+ another supplied prefix (e.g., 203.97.2.0/24 would be removed if
+ 203.97.0.0/17 was also supplied), and identifies adjacent prefixes that can
+ be combined under a single, shorter-length prefix (e.g., 203.97.2.0/24 and
+ 203.97.3.0/24 can be combined into the single prefix 203.97.2.0/23).
+
+Package: aircrack-ng
+Version: 1.7-r1
+Depends: libc, libpcap1, libpcre2, libpthread, libstdcpp6, libopenssl3, libnl-core200, libnl-genl200, zlib
+Source: feeds/packages/net/aircrack-ng
+SourceName: aircrack-ng
+License: GPL-2.0-or-later
+LicenseFiles: LICENSE
+Section: net
+SourceDateEpoch: 1778299247
+URL: https://www.aircrack-ng.org/
+CPE-ID: cpe:/a:aircrack-ng:aircrack-ng
+Maintainer: Rick Farina <zerochaos@gentoo.org>
+Architecture: mips_24kc
+Installed-Size: 1812480
+Filename: aircrack-ng_1.7-r1_mips_24kc.ipk
+Size: 416588
+SHA256sum: 0efb40679bba1cfae242259820f30cc821ff756f1d2f03237339696954a8b477
+Description:  WLAN tools for breaking 802.11 WEP/WPA keys
+
+Package: airmon-ng
+Version: 1.7-r1
+Depends: libc, wireless-tools, ethtool, procps-ng
+Source: feeds/packages/net/aircrack-ng
+SourceName: aircrack-ng
+License: GPL-2.0-or-later
+LicenseFiles: LICENSE
+Section: net
+SourceDateEpoch: 1778299247
+URL: http://www.aircrack-ng.org/
+CPE-ID: cpe:/a:aircrack-ng:aircrack-ng
+Maintainer: Rick Farina <zerochaos@gentoo.org>
+Architecture: mips_24kc
+Installed-Size: 61440
+Filename: airmon-ng_1.7-r1_mips_24kc.ipk
+Size: 14920
+SHA256sum: f3dae765070b6e1b25242460b21ec3c31b70160ceaea5bc77d92fafa82bfead8
+Description:  Bash script designed to turn wireless cards into monitor mode.
+
+Package: airos-dfs-reset
+Version: 1-r1
+Depends: dropbear, libc
+Source: feeds/packages/utils/airos-dfs-reset
+SourceName: airos-dfs-reset
+License: GPL-2.0-only
+Section: utils
+SourceDateEpoch: 1778299247
+Maintainer: Simon Polack <spolack+git@mailbox.org>
+Architecture: all
+Installed-Size: 10240
+Filename: airos-dfs-reset_1-r1_all.ipk
+Size: 2513
+SHA256sum: 7d23b1178b3c728bef677aa9a82745a1bb0dd1ebb9cd3888242e5b406097833c
+Description:  Companion app for Ubiquity AirOS Gear to enforce fallback to original frequency after DFS event is over.
+ It works by soft-rebooting if running-frequency doesnt match the configured frequency.
+
+Package: curl
+Version: 8.22.0-r1
+Depends: libc, libcurl4
+Source: feeds/packages/net/curl
+SourceName: curl
+License: MIT
+LicenseFiles: COPYING
+Section: net
+SourceDateEpoch: 1790923180
+URL: https://curl.se/
+CPE-ID: cpe:/a:haxx:libcurl
+Maintainer: Aleksey Vasilenko <aleksey.vasilenko@gmail.com>
+Architecture: mips_24kc
+Installed-Size: 204800
+Filename: curl_8.22.0-r1_mips_24kc.ipk
+Size: 74260
+SHA256sum: 19f806e2c4447095063e00dd46503966a52a127bdf023db87fd660f8efd9a87f
+Description:  A client-side URL transfer utility

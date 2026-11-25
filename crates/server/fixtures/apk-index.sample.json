@@ -1,0 +1,11 @@
+{
+ "version": 2,
+ "architecture": "mips_24kc",
+ "packages": {
+  "3proxy": "0.9.5-r5",
+  "3proxy-lib-pam": "0.9.5-r5",
+  "3proxy-lib-pcre": "0.9.5-r5",
+  "3proxy-lib-ssl": "0.9.5-r5",
+  "3proxy-lib-strings": "0.9.5-r5"
+ }
+}

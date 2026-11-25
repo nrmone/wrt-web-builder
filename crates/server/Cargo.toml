@@ -1,0 +1,31 @@
+[package]
+name = "iwrt-builder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "iwrt_builder"
+path = "src/lib.rs"
+
+[[bin]]
+name = "iwrt-builder"
+path = "src/main.rs"
+
+[dependencies]
+salvo = { version = "1.2", features = ["logging", "catch-panic", "size-limiter", "serve-static"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "signal", "sync", "fs"] }
+# reqwest 0.13 已把默认 TLS 后端换成 rustls（default-tls = ["rustls"]），所以不用手写 rustls-tls
+reqwest = { version = "0.13", features = ["json", "gzip"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+bytes = "1"
+futures = "0.3"
+
+[dev-dependencies]

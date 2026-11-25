@@ -1,0 +1,15 @@
+# 构建产物
+/target
+**/*.rs.bk
+
+# 运行时数据（app.db、缓存的第三方包、构建产物），换机器不需要带走
+/data
+
+# 前端
+/node_modules
+/frontend/dist
+
+# 本地配置与密钥（SSH 口令只走 env，不许进 git）
+.env
+.env.*
+!.env.example

@@ -1,0 +1,18 @@
+//! ImmortalWrt 固件构建工具 —— 后端
+//!
+//! 模块划分（对应 docs/02-架构与技术选型.md）：
+//! - [`config`]  环境变量装配
+//! - [`db`]      SQLite（rusqlite bundled）+ 嵌入式迁移
+//! - [`meta`]    抓取 ImmortalWrt 官方元数据（版本/targets/profiles/包索引）
+//! - [`api`]     salvo handler
+//! - [`spec`]    构建配置（配方与构建共用同一结构）
+//! - [`error`]   统一错误 → JSON
+//! - [`app`]     进程内共享状态 + JSON 响应辅助
+
+pub mod api;
+pub mod app;
+pub mod config;
+pub mod db;
+pub mod error;
+pub mod meta;
+pub mod spec;
