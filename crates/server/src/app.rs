@@ -4,10 +4,14 @@ use std::sync::{Arc, OnceLock};
 use salvo::http::{Request, Response, StatusCode};
 use salvo::prelude::Json;
 
+use crate::build::events::BusRegistry;
+use crate::build::pipeline::SecretVault;
+use crate::build::queue::Wakeup;
 use crate::config::Config;
 use crate::db::Db;
 use crate::error::ApiError;
 use crate::meta::MetaService;
+use crate::runner::ssh::SshRunner;
 
 /// 进程内共享状态。
 ///
@@ -21,6 +25,16 @@ pub struct App {
     pub refreshing: Arc<AtomicBool>,
     /// 正在预取全部机型（"按厂商选机型"入口用）
     pub prefetching: Arc<AtomicBool>,
+    /// 构建机执行器（一条 SSH 连接多路复用，P2 全部远端操作都走它）
+    pub runner: Arc<SshRunner>,
+    /// 正在体检（体检要跑十几条远端命令，不让用户狂点）
+    pub envchecking: Arc<AtomicBool>,
+    /// 正在跑的构建 → 事件总线（SSE 靠它把实时日志接到浏览器）
+    pub buses: BusRegistry,
+    /// 构建口令表（root 明文 / PPPoE 口令 / WiFi 密钥）。**只在内存里**，构建跑完即删，见 `build::pipeline`
+    pub secrets: Arc<SecretVault>,
+    /// 唤醒构建 worker（入队后立刻去取，不用等 2 s 轮询）
+    pub wake: Wakeup,
 }
 
 static APP: OnceLock<Arc<App>> = OnceLock::new();

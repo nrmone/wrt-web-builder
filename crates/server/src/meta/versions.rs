@@ -72,10 +72,18 @@ fn snapshots_entry(download_base: &str) -> Option<VersionEntry> {
 /// 只要官方目录还在，就该能继续取它的机型数据。
 pub fn base_url_for(download_base: &str, version_number: &str) -> String {
     let base = download_base.trim_end_matches('/');
+    format!("{base}/{}", base_path_for(version_number).trim_end_matches('/'))
+}
+
+/// `base_url_for` 的"相对 download_base"形式，**带结尾斜杠**，便于后面直接拼子路径。
+///
+/// snapshots 不在 `releases/` 下（实测 `releases/snapshots/` 是 404，`snapshots/` 才是 200），
+/// 这个差别写死在一处，免得 P2 的工具链阶段又拼出一个 404。
+pub fn base_path_for(version_number: &str) -> String {
     if version_number == "snapshots" {
-        format!("{base}/snapshots")
+        "snapshots/".to_string()
     } else {
-        format!("{base}/releases/{version_number}")
+        format!("releases/{version_number}/")
     }
 }
 

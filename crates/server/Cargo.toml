@@ -13,7 +13,7 @@ name = "iwrt-builder"
 path = "src/main.rs"
 
 [dependencies]
-salvo = { version = "1.2", features = ["logging", "catch-panic", "size-limiter", "serve-static"] }
+salvo = { version = "1.2", features = ["logging", "catch-panic", "size-limiter", "serve-static", "sse"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "signal", "sync", "fs"] }
 # reqwest 0.13 已把默认 TLS 后端换成 rustls（default-tls = ["rustls"]），所以不用手写 rustls-tls
 reqwest = { version = "0.13", features = ["json", "gzip"] }
@@ -27,5 +27,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 bytes = "1"
 futures = "0.3"
+russh = "0.65"
+russh-sftp = "4"
+async-trait = "0.1.92"
+sha2 = "0.11.1"
 
 [dev-dependencies]

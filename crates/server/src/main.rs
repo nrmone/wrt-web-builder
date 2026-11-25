@@ -7,6 +7,7 @@ use iwrt_builder::app::{set_app, App};
 use iwrt_builder::config::Config;
 use iwrt_builder::db;
 use iwrt_builder::meta::MetaService;
+use iwrt_builder::runner::ssh::SshRunner;
 
 /// 定时刷新间隔的下限，避免把 IWRT_REFRESH_HOURS 写成 0 变成死循环打官方站
 const MIN_REFRESH_HOURS: u64 = 1;
@@ -47,6 +48,11 @@ async fn main() {
         meta,
         refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         prefetching: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        runner: Arc::new(SshRunner::new(cfg.ssh.clone())),
+        envchecking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        buses: iwrt_builder::build::events::BusRegistry::new(),
+        secrets: Arc::new(iwrt_builder::build::pipeline::SecretVault::new()),
+        wake: iwrt_builder::build::queue::Wakeup::default(),
     });
     set_app(app.clone());
 
@@ -55,6 +61,53 @@ async fn main() {
     } else {
         tracing::info!("IWRT_AUTO_REFRESH=0：跳过启动抓取，版本列表要手动 POST /api/refresh?scope=versions");
     }
+
+    // 上次进程退出时还在跑的构建：先标 interrupted，否则页面会永远显示"构建中"
+    match iwrt_builder::build::queue::recover_interrupted(&app.db).await {
+        Ok(ids) if ids.is_empty() => {}
+        Ok(ids) => tracing::warn!(count = ids.len(), ?ids, "上次有构建在跑，已标记为 interrupted（需要用户重新发起）"),
+        Err(e) => tracing::error!("标记中断构建失败：{e}"),
+    }
+
+    // 启动时也跑一遍保留策略：进程可能停了好几天，期间 data/builds 里可能堆了几十个固件，
+    // 等人点"开始构建"才清就晚了（磁盘写满的现象是 make 随机失败，很难联想到产物没清）。
+    {
+        let cfg2 = cfg.clone();
+        let db2 = app.db.clone();
+        let runner2 = app.runner.clone();
+        tokio::spawn(async move {
+            match iwrt_builder::build::retention::prune_local(&cfg2, &db2, cfg2.keep_build_artifacts).await {
+                Ok(p) if p.deleted.is_empty() && p.failed.is_empty() => {}
+                Ok(p) => tracing::info!(
+                    deleted = ?p.deleted,
+                    freed = iwrt_builder::runner::human_bytes(p.freed),
+                    failed = ?p.failed,
+                    "启动清理：删掉较早构建的产物文件（记录与日志保留）"
+                ),
+                Err(e) => tracing::warn!("启动清理本地产物失败：{}", e.message()),
+            }
+            let limit = cfg2.ib_max_gb.saturating_mul(1024 * 1024 * 1024);
+            match iwrt_builder::build::retention::evict_ib(&runner2, &cfg2.ssh.ib_cache_dir, limit).await {
+                Ok((deleted, freed)) if !deleted.is_empty() => {
+                    tracing::info!(deleted = ?deleted, freed = iwrt_builder::runner::human_bytes(freed), "{}",
+                        iwrt_builder::build::retention::describe_ib(&deleted, freed, freed));
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("启动检查 ib/ 缓存上限失败（不影响服务，构建时还会再试）：{e}"),
+            }
+        });
+    }
+
+    // 串行构建 worker（同一时刻最多一个构建在跑，见 build/queue.rs）
+    let job = Arc::new(iwrt_builder::build::pipeline::BuildJob {
+        cfg: cfg.clone(),
+        db: app.db.clone(),
+        meta: app.meta.clone(),
+        runner: app.runner.clone(),
+        buses: app.buses.clone(),
+        secrets: app.secrets.clone(),
+    });
+    let _worker = iwrt_builder::build::queue::start(app.db.clone(), job, app.wake.clone());
 
     let router = api::router();
     // salvo 要求地址是 'static 的 ToSocketAddrs，所以这里交一份 owned String

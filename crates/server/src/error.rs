@@ -39,6 +39,8 @@ pub enum Code {
     UpstreamParse,
     RecipeNotFound,
     RecipeNameConflict,
+    /// 构建 id 不存在（P2：查日志 / 下载产物时最常见的一种 404）
+    BuildNotFound,
     NotIndexed,
     Internal,
 }
@@ -52,6 +54,7 @@ impl Code {
             Code::UpstreamUnreachable => "upstream_unreachable",
             Code::UpstreamParse => "upstream_parse_error",
             Code::RecipeNotFound => "recipe_not_found",
+            Code::BuildNotFound => "build_not_found",
             Code::RecipeNameConflict => "recipe_name_conflict",
             Code::NotIndexed => "not_indexed",
             Code::Internal => "internal_error",

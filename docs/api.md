@@ -1,7 +1,7 @@
-# P1 后端接口说明（元数据 + 配方）
+# 后端接口说明（P1 元数据 + 配方 / P2 构建）
 
-> 面向 P3 前端对接。所有样例都是 2026-11-24 用本机实例对真实官方站跑出来的结果，不是手写的理想格式。
-> 代码位置：`crates/server/src/api/{meta.rs,recipes.rs}`。
+> 面向 P3 前端对接。所有样例都是真跑出来的结果，不是手写的理想格式（P1：2026-11-24 对真实官方站；P2 起：2026-11-25 对真实构建机 `builder.example:2223`）。
+> 代码位置：`crates/server/src/api/{meta.rs,recipes.rs,envcheck.rs}`。
 
 ## 0. 通用约定
 
@@ -322,3 +322,372 @@
 4. 配方面板要显示"本配方不含密码"的补填提示（来自 `warnings` 里的 `secrets_not_stored`）。
 5. 可选包下拉只放 `name + version`；`kmod-*` 之类的包在前端可以额外提示"内核模块需与内核版本匹配"。
 6. `total` / `has_more` 用来做"结果被截断"提示，`limit` 最大 1000。
+
+
+---
+
+# P2 新增接口
+
+## 9. 构建机体检 `GET /api/env-check`
+
+**用途**：把"构建一定会失败的前提条件"一次问清。构建流程在第一个阶段也会跑同一套检查，
+所以页面上这个按钮和构建开头的日志内容是一致的。
+
+- 代码：`crates/server/src/api/envcheck.rs`（handler）+ `crates/server/src/build/envcheck.rs`（检查项与文案）
+- **永远返回 200**，体检没过也是数据（`ok=false`），不是 HTTP 错误
+- 已经有一次体检在跑 → `409 invalid_request`（"已有一次体检在跑，请等它结束"）
+- 实测耗时：全绿 1.9s；SSH 不通 0.003s（后面的项直接 `skipped`，不会白等 8 次超时）
+
+### 真实响应（构建机正常，2026-11-25）
+
+```json
+{
+  "ok": true,
+  "checked_at": 1795570000,
+  "duration_ms": 1912,
+  "builder": "builder@builder.example:2223",
+  "workdir": "/opt/wrtbuilder",
+  "summary": { "ok": 8, "fixed": 0, "warn": 0, "error": 0, "info": 1, "skipped": 0 },
+  "items": [
+    { "key": "ssh",             "title": "SSH 可连接并通过密码认证",        "status": "ok",   "code": null, "detail": "已连上 builder.example:2223", "fix": null },
+    { "key": "outbound",        "title": "构建机能访问官方下载站",          "status": "ok",   "code": null, "detail": "https://downloads.immortalwrt.org/releases/ 可达（HTTP 200）", "fix": null },
+    { "key": "toolchain_tools", "title": "curl 与 CA 证书",         "status": "ok",   "code": null, "detail": "curl 在 PATH，/etc/ssl/certs/ca-certificates.crt 可读", "fix": null },
+    { "key": "arch",            "title": "构建机架构是 x86_64",            "status": "ok",   "code": null, "detail": "x86_64", "fix": null },
+    { "key": "disk",            "title": "工作区磁盘空间",                 "status": "ok",   "code": null, "detail": "/opt/wrtbuilder 剩余 1.7 TB（解压 ImageBuilder 约需 1.4 GB，构建再吃约 1 GB）", "fix": null },
+    { "key": "zstd",            "title": "zstd（解压 ImageBuilder 必需）", "status": "ok",   "code": null, "detail": "已安装", "fix": null },
+    { "key": "tools",           "title": "make/flock/tar/sha256sum 等构建依赖", "status": "ok", "code": null, "detail": "make flock tar sha256sum file openssl 全在", "fix": null },
+    { "key": "workdir",         "title": "工作目录可写",                   "status": "ok",   "code": null, "detail": "/opt/wrtbuilder 可写（属主 builder）", "fix": null },
+    { "key": "cache",           "title": "ImageBuilder 缓存与上次残留",     "status": "info", "code": null, "detail": "ImageBuilder 缓存 2 个已解压组合（含 2 个下载包，共 2.8 GB）", "fix": null }
+  ]
+}
+```
+
+### `items[].status`
+
+| status | 含义 | 前端怎么处理 |
+| --- | --- | --- |
+| `ok` | 通过 | 绿 |
+| `fixed` | 本来不满足，**体检已经自动修好**（目前只有 zstd 会走到这里） | 黄，把 `detail` 原样显示出来，让用户知道我们在他机器上装了东西 |
+| `warn` | 不挡构建，但该知道 | 黄 |
+| `error` | 会让构建失败 | 红；`ok=false` 时禁用"开始构建"按钮 |
+| `info` | 纯信息（缓存占用、残留） | 灰 |
+| `skipped` | 前面的硬性项失败，没跑 | 灰，不用逐条显示原因 |
+
+### `items[].code`（按它分支，不要按文案分支）
+
+| code | status | 现象 | 前端建议文案方向 |
+| --- | --- | --- | --- |
+| `ssh_connect_failed` | error | 端口没人监听 / 地址不可达 | "构建机没起或端口映射不对"，`fix` 里给了 `nc -zv` 这类查法 |
+| `ssh_auth_failed` | error | 连上了但口令被拒 | "口令不对"，**不要**让用户去查网络 |
+| `ssh_timeout` | error | TCP 连上但握手/执行超时 | "防火墙只放行了一半，或构建机负载过高" |
+| `no_outbound` | error | 构建机访问不了下载站 | `detail` 已按 curl 退出码分开写：`6`=解析不了域名、`7`=连不上、`28`=超时、`35`=TLS 被中间设备断开、`60`=证书链、`22`=HTTP 错误 |
+| `missing_curl_or_ca` | error | 没有 curl 或缺 CA 证书 | 给 `sudo apt-get install -y ca-certificates curl` |
+| `wrong_arch` | error | 不是 x86_64 | 换构建机（官方只有 Linux-x86_64 的 ImageBuilder） |
+| `disk_too_low` | error | 可用 < 5 GB | 清 `builds/` 与旧 `ib/` 组合 |
+| `disk_tight` | warn | 可用 5~10 GB | "能跑，但同盘再放第二个组合可能中途爆盘" |
+| `zstd_install_failed` | error | 自动安装 zstd 失败 | 给 `sudo apt-get update && sudo apt-get install -y zstd`（顺序不能反，见 `内部设计记录 04` §4.3 ①） |
+| `missing_tool` | error | 缺 make/flock/tar/sha256sum | 给整条 `apt-get install -y …` |
+| `missing_optional_tool` | warn | 缺 file / openssl | 说明缺 openssl 时 root 密码改走设备端设置 |
+| `workdir_not_writable` | error | 工作目录建不出文件 | `chown` 或改 `IWRT_SSH_WORKDIR` |
+| `check_failed` | warn | 探测命令本身没跑成 | 只显示 `detail`，不猜原因 |
+
+### 两个失败样例（实测）
+
+端口写错（`IWRT_SSH_PORT=2224`，该端口无监听）：
+
+```json
+{ "ok": false, "summary": { "ok": 0, "error": 1, "skipped": 8, "…": 0 },
+  "items": [ { "key": "ssh", "status": "error", "code": "ssh_connect_failed",
+    "detail": "连不上构建机 builder.example:2224：端口无人监听（Connection refused）：构建机没起、端口写错，或容器没映射这个端口",
+    "fix": "检查构建机是否在跑、builder.example:2224 端口是否映射对（docker compose ps / nc -zv）" } ] }
+```
+
+口令写错：
+
+```json
+{ "ok": false,
+  "items": [ { "key": "ssh", "status": "error", "code": "ssh_auth_failed",
+    "detail": "构建机认证失败（用户 builder）：服务器拒绝了这个口令（口令不对，或该账号不允许密码登录）",
+    "fix": "确认 IWRT_SSH_PASSWORD 是否与构建机 builder.example:2223 上 builder 账号的口令一致。容器重建后口令会回到 compose 的 .env 值" } ] }
+```
+
+这两条是刻意做成长的不一样的：**看到 `ssh_connect_failed` 去查网络和端口，看到 `ssh_auth_failed` 才去查口令**，混成一个"SSH 连接失败"就只能瞎试。
+
+### 前端对接注意（P2 部分）
+
+1. `ok === false` 时禁用"开始构建"；`warn` 只提示不禁用。
+2. `fixed` 必须显示（我们真的会往构建机上装 `zstd`，瞒着用户不合适）。
+3. 体检按钮要点一次就出结果，别做轮询；构建开始后的检查由流水线发事件，不重复调这个接口。
+
+---
+
+# P2 新增接口（续）
+
+## 10. 构建日志 `GET /api/builds/{id}/events`（SSE）
+
+一条长连接把构建日志推到底。**没有开始构建的接口也在这个路径族下，见 §11（task-2.7）。**
+
+### 请求
+
+| 位置 | 名称 | 说明 |
+|---|---|---|
+| path | `id` | 构建 id |
+| header | `Last-Event-ID` | 浏览器 `EventSource` 断线重连时自动带上；值就是上一帧的 `id:`。服务端从 `build_events` 里取 `seq > 它` 的行补发 |
+| query | `from` | 与 `Last-Event-ID` 等价的**人工排查入口**（`curl` 不能自动带头）。非法值按 `0`（从头）处理，不报 400 |
+
+响应头：`Content-Type: text/event-stream`、`Cache-Control: no-cache`（没有后者时 nginx/traefik 会把响应攒到缓冲区满才吐，日志就变成"一段一段"的）。
+
+### 帧格式（真实形态，由 `tests/sse_http.rs` 逐条断言）
+
+```text
+data: {"seq":1,"ts":1795576944,"level":"info","stage":"工具链","line":"ImageBuilder 已就绪（复用缓存）"}
+id: 1
+retry:2000
+
+data: {"seq":2,"ts":1795576945,"level":"info","stage":"make image","line":"…","progress":{"done":62914560,"total":125829120,"bytes_per_sec":8388608,"what":"下载 ImageBuilder"}}
+id: 2
+
+event: done
+data: {"build_id":"b-2026-11-25-01","status":"succeeded"}
+
+```
+
+- 每帧一个 `id:` = `build_events.seq`（同一次构建内从 1 连续递增，**不落库的进度帧也占号**）。
+- `retry:2000` 只在首帧发一次：断线后浏览器 2 s 重连。
+- `level` ∈ `info` / `warn` / `error`；`stage` 是当前阶段名（工具链 / 配置注入 / 第三方包 / make image / 产物 / 清理）。
+- 告警行文本前缀带固定 code，形如 `[factory_packages_missing] …`，纯文本回看也能定位规则。
+- `progress` 只在下载/回传这类有字节量的事件上出现，字段是**字节**；`total` 未知时省略该字段。
+- **`event: done` 一定会发**（流末尾，独立一帧）。前端收到它就该 `es.close()` 并再拉一次 `/api/builds/{id}` 拿最终状态 —— 不发这帧，浏览器会以为连接意外断开，每隔 `retry` 毫秒重连一次，永远停不下来。
+- 空闲每 15 s 发一行 SSE 注释（`:…`）作心跳：`make image` 偶尔会安静一两分钟（解压大 tar），没有心跳的话中间的代理会掐连接，浏览器就开始疯狂重连。
+
+### 错误
+
+| HTTP | `error.code` | 什么情况 |
+|---|---|---|
+| 404 | `build_not_found` | id 不存在。刻意**不给空流**：空流在浏览器里分不清是"id 打错"还是"这个构建确实还没日志" |
+
+实测（构建尚未落库时）：
+
+```console
+$ curl -s -i http://127.0.0.1:18777/api/builds/nope/events | head -1
+HTTP/1.1 404 Not Found
+$ curl -s http://127.0.0.1:18777/api/builds/nope/events
+{"error":{"code":"build_not_found","detail":null,"message":"没有 id 为 nope 的构建"}}
+```
+
+人工从头看某个构建的日志：
+
+```console
+$ curl -N -s "http://127.0.0.1:8080/api/builds/<id>/events"
+$ curl -N -s "http://127.0.0.1:8080/api/builds/<id>/events?from=120"   # 只看第 120 条之后
+```
+
+### 前端对接注意
+
+1. 用原生 `EventSource` 即可，不要自己 fetch 流：重连与 `Last-Event-ID` 它都替你处理好了。
+2. 补发靠 seq 去重，**不要**假设"实时帧一定接在历史帧后面且不重叠"：服务端是先订阅、再查库，中间重叠的那几条按 `seq <= 已显示最大值` 丢掉。
+3. 进度条读 `progress`（字节），文案用 `line`（已是"60.0 MB / 120.1 MB（50%，8.0 MB/s）"这种人话）。实时帧一条不少，但库里只留每 5% 一个拐点 —— 所以**回看历史日志时进度行比现场少**，这是设计，不是丢日志。
+4. 日志里的口令一律是 `***`（含 URL 里的 `user:***@host`）。前端不要尝试"还原"或再打码，直接原样显示。
+5. 断线重连后如果发现 `seq` 不连续（正常不会），提示用户刷新页面而不是静默接着显示。
+
+---
+
+# P2 新增接口（续 2）· 构建
+
+> 这一节是 task-2.7 的落地。四个接口：发起、列表、详情、下载产物；日志在 §10。
+> 全部由 `crates/server/tests/builds_http.rs` 起真服务逐条断言（含"库里不许有明文口令"）。
+
+## 11. 发起构建 `POST /api/builds`
+
+请求体就是 §7 那份 spec，字段完全一样 —— 配方可复用，所以**没有第二套字段**。
+
+```console
+$ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application/json' -d '{
+  "version": "24.10.7", "target": "ath79", "subtarget": "generic", "profile_key": "8dev_carambola2",
+  "hostname": "gw-home", "lan_ip": "192.168.1.50",
+  "pppoe": {"enabled": true, "username": "isp-user", "password": "ppp$ecret"},
+  "wifi":  {"ssid": "HomeAP", "key": "wifiK3y!"},
+  "root_password": "Adm$in'"'"'Pw`1",
+  "packages": ["curl"],
+  "thirdparty": [{"url": "https://repo.example.com/mytool_1.0_mips_24kc.ipk"}]
+}'
+```
+
+### 201 响应
+
+```json
+{
+  "id": "b-2026-11-25-0437-a1b2c3",
+  "status": "queued",
+  "queue_pos": 1,
+  "created_at": 1795581420,
+  "secret_flags": { "pppoe_password": true, "wifi_key": true, "root_password": true },
+  "warnings": [],
+  "log_url": "/api/builds/b-2026-11-25-0437-a1b2c3/events"
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `id` | 构建 id。后面 SSE、详情、下载全用它 |
+| `status` | 只能是 `queued`。真跑起来之后的状态变化去详情/列表看 |
+| `queue_pos` | 入队序号（单调递增，可能不连续）。给人看的第几名用 `queue_position` |
+| `secret_flags` | **三类口令填没填过**的标记。因为库里不存口令，前端要显示"root 口令：已设置（不保存）"只能靠它 |
+| `warnings` | 不拦但有风险的事项，见下表。`[{field, code, message}]` |
+| `log_url` | 直接给 `EventSource` 用的相对路径 |
+
+拿到 201 之后**必须马上开 `log_url`**：日志是唯一能看懂构建在干什么的东西，而且构建结束一段时间后事件仍可从库里补发（§10）。
+
+### 错误
+
+| HTTP | `error.code` | 什么情况 | 前端该怎么办 |
+|---|---|---|---|
+| 400 | `invalid_request` | 校验没过。`detail.errors[]` 是按字段的问题清单（`{field, code, message}`），`detail.warnings[]` 一并给出 | 逐字段标红，`message` 已是要素级中文，直接显示 |
+| 404 | `unknown_coordinate` | 官方元数据里没有这个机型 | 提示"先刷新该版本的机型列表"（§4），不要重试 |
+
+校验相关的 `errors[].code`（构建这条路径上会撞到的）：
+
+| code | 意思 | 为什么值得单独拦 |
+|---|---|---|
+| `required` / `invalid_version` | 坐标缺失 / 版本号不是官方格式 | 拼错的版本号会让后面的 `sha256sums` 404，报错离根因更远 |
+| `package_starts_with_dash` | 可选包名以 `-` 开头 | ImageBuilder 的 `PACKAGES` 语法里 `-包名` 表示**把这个包从固件里删掉**。写成 `-curl` 的现象是"构建成功但固件里没有 curl"，属于最难查的那类，所以当场拒 |
+| `package_name_has_space` | 一个包里写了空格（`"curl htop"`） | `PACKAGES` 是空白分隔的，一条里塞两个名字会被拆开，用户以为只装了一个 |
+| `newline_in_value` | 口令/SSID 里有换行 | 换行会把一行 uci 命令劈成两条，第二条是垃圾命令；这种值也没法安全引起来 |
+
+`warnings[].code`：
+
+| code | 意思 |
+|---|---|
+| `packages_not_in_official_index` | 可选包在官方包索引里找不到。**不硬拦**：它很可能来自你自己的第三方仓库（`thirdparty` 字段），只是我们无从证明 |
+| `package_index_unavailable` | 这个 (版本, arch) 的包索引还没建，包名没校验过。不建索引也能构建，代价是包名写错要等到 `make image` 才知道（§5 可以主动建） |
+| `open_network` | WiFi 填了 SSID 但密钥为空 → 开放网络 |
+
+### 三类口令到底去了哪（前端要能说清楚）
+
+1. **明文只活在进程内存里**：`POST` 成功后放进一张按 build id 索引的口令表，构建开始时取走一次，构建结束（成功或失败）立刻删。
+2. **库里那三份是空的**：`builds.spec_json` 里 `pppoe.password` / `wifi.key` / `root_password` 恒为 `""`；`builds.root_pw_hash` 只有 sha512-crypt 哈希（`$6$…`），是构建机上 `openssl passwd -6` 算出来的，服务端从没见过哈希以外的派生物。
+3. 所以**详情页回填不了口令**，这是刻意的。UI 上应该显示"已设置（不保存）"（读 `secret_flags`），点"另存为配方/重新构建"时要求用户重填。
+4. **排队期间服务重启**：口令表跟着进程没了，这条构建会以 `secrets_lost` 失败，文案直接说"口令不在内存里了，请重新提交"。为什么不做成"照常构建"：那会做出一块**没有 root 密码**的固件，而且没人知道。
+
+## 12. 构建列表 `GET /api/builds?limit=50`
+
+`limit` 默认 50，最大 500。按创建时间倒序。
+
+```json
+{
+  "count": 2,
+  "builds": [
+    {
+      "id": "b-2026-11-25-0437-a1b2c3", "status": "succeeded", "stage": "",
+      "version": "24.10.7", "target": "ath79", "subtarget": "generic", "profile_key": "8dev_carambola2",
+      "created_at": 1795581420, "started_at": 1795581422, "finished_at": 1795581510,
+      "err_code": null, "err_text": null,
+      "queue_pos": 1, "queue_position": null,
+      "artifacts_kept": true, "artifact_count": 2,
+      "duration_secs": 88, "first_boot_install": false,
+      "warning_codes": [{"code": "ib_does_not_produce", "level": "warn"}]
+    }
+  ],
+  "queue": {
+    "running": { "id": "b-2026-11-25-0440-x", "stage": "make image", "started_at": 1795581600 },
+    "queued": [ { "id": "b-2026-11-25-0441-y", "queue_pos": 2 } ]
+  }
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `status` | `queued` / `running` / `succeeded` / `failed` / `interrupted` |
+| `stage` | 当前阶段名（`running` 时非空，其它时候是空串）。阶段名见 §10 |
+| `queue_position` | 只有 `queued` 才有值：把 `queued` 那批按 `queue_pos` 排出来的名次（1 起）。**现算不写回**，所以同一条构建前后两次问可能变化 —— 这正是你要的语义 |
+| `artifacts_kept` | `false` 表示产物文件已按保留策略删掉（记录、日志、sha256 都还在）。列表里就该显示"产物已清理" |
+| `artifact_count` | `present=1` 的产物个数，用来判断"能不能下载" |
+| `duration_secs` | 来自构建摘要；没跑完的构建是 `null` |
+| `first_boot_install` | `true` = 第三方包走"首次开机安装"（构建期没校验装得上），详见 §13 的 `summary` |
+| `queue.running` / `queue.queued` | 同一份队列快照，页头上"正在构建 X，后面还排着 N 个"直接用它，不用自己扫列表 |
+
+**串行**：`running` 最多一条。两条 `make image` 共用一份 ImageBuilder 会互相污染（A 上传的 ipk 会混进 B 的固件），所以队列一次只放一个 —— 排队不是限流，是正确性要求。
+
+## 13. 构建详情 `GET /api/builds/{id}`
+
+```json
+{
+  "id": "b-2026-11-25-0437-a1b2c3", "status": "succeeded", "stage": "",
+  "version": "24.10.7", "target": "ath79", "subtarget": "generic", "profile_key": "8dev_carambola2",
+  "created_at": 1795581420, "started_at": 1795581422, "finished_at": 1795581510,
+  "queue_pos": 1, "queue_position": null,
+  "err_code": null, "err_text": null,
+  "spec": { "...": "脱敏后的 spec，三类口令是空串" },
+  "secret_flags": { "pppoe_password": true, "wifi_key": true, "root_password": true },
+  "root_pw_hash_set": true,
+  "artifacts": [
+    { "name": "immortalwrt-24.10.7-ath79-generic-8dev_carambola2-squashfs-sysupgrade.bin",
+      "kind": "sysupgrade", "filesystem": "squashfs", "size": 8126464,
+      "sha256": "…64 位…", "present": true, "url": "/api/builds/…/artifacts/…" }
+  ],
+  "artifacts_kept": true,
+  "event_count": 214,
+  "summary": {
+    "duration_secs": 88,
+    "ib": { "key": "24.10.7-ath79-generic", "reused": true },
+    "overlay_sections": ["hostname", "lan_ip", "pppoe", "ipv6_off", "wifi", "root_password"],
+    "root_password_set": true,
+    "packages_requested": ["curl"],
+    "thirdparty_packages": ["mytool"],
+    "manifest_packages": 214,
+    "artifacts": [ { "name": "…", "kind": "sysupgrade", "size": 8126464, "sha256": "…" } ],
+    "missing_official_images": ["immortalwrt-…-initramfs-kernel.bin"],
+    "first_boot_install": false,
+    "artifacts_pruned": ["b-2026-11-24-…"],
+    "ib_evicted": ["23.05.5-x86-64"],
+    "warnings": [ { "code": "ib_does_not_produce", "level": "warn" } ]
+  },
+  "log_url": "/api/builds/…/events"
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `err_text` | 失败详情。`make image` 失败时是**三段式**：`{阶段} 失败（退出码 N）` / `执行的命令：…` / `第一条报错：…`。直接 `<pre>` 显示，不要折行 |
+| `spec` | 脱敏后的配置，可以直接回填表单（除了三类口令） |
+| `root_pw_hash_set` | 构建机上算过 root 哈希没有。排队中的构建是 `false`（还没算），别当成"没设密码" |
+| `artifacts[].present` | 只有 `true` 的才能下载；`false` 的下载接口回 409 |
+| `artifacts[].kind` | `sysupgrade` / `factory` / `kernel` / `manifest` / `other`，用来分图标。`manifest` 是 ImageBuilder 生成的包清单（官方发布时会剥掉它，但它是"包到底装没装进去"的唯一凭据），可以下载 |
+| `artifacts[].url` | 该产物的下载地址，直接用，别自己拼 |
+| `summary.overlay_sections` | 这次真写进 uci-defaults 的配置块（机器名，顺序即脚本里的顺序）：`hostname` 主机名 / `lan_ip` LAN IPv4 / `pppoe` WAN 改 PPPoE / `ipv6_off` 关 IPv6 / `wifi` SSID+PSK / `root_password` root 口令。没填的项不会出现在这里 —— 空数组是"你什么都没配"，不是"注入失败" |
+| `summary.missing_official_images` | 官方 `images[]` 里列了、但这次 ImageBuilder 没产出的文件名。**不等于构建失败**（ImageBuilder 对某些机型不产 `initramfs-kernel.bin`），但要在页面上说明白，否则用户会以为少了固件 |
+| `summary.ib.reused` | 这次有没有命中 `ib/` 缓存（`false` = 真下了一次） |
+| `summary.artifacts_pruned` / `summary.ib_evicted` | 这次收尾时保留策略删了什么：前者是被清掉产物文件的**其它**构建 id（`IWRT_KEEP_BUILD_ARTIFACTS`，默认 10），后者是被 LRU 淘汰的 `ib/` 组合目录（`IWRT_IB_MAX_GB`，默认 20 GB）。两者都只是"发生了什么"的记录，**不影响本次构建结论**；对应的人话说明在同一次构建的日志 `stage=清理` 里 |
+| `summary.first_boot_install` | `true` 表示第三方包**没有**烘进固件，改成首次开机安装；同时意味着**构建期没有验证过它能装上**（离线装 apk 这条路在 ImageBuilder 里不通，见 `内部设计记录 04` §4）。前端要把这句话原样显示出来 |
+
+失败态的取数建议：`status` 变成 `failed` 后，页面显示 `err_code` + `err_text`，并把 `GET /api/builds/{id}/events?from=<最后一条>` 的尾巴也拉一次 —— 三段式摘要之外，用户往往还要看上下文才知道怎么改。
+
+## 14. 下载产物 `GET /api/builds/{id}/artifacts/{name}`
+
+`name` 用详情接口里 `artifacts[].name` 的**原值**（URL 编码一下即可），不要自己拼：文件名来自官方 `sha256sums`，多一个字就 404。
+
+```console
+$ curl -OJ http://127.0.0.1:8080/api/builds/<id>/artifacts/immortalwrt-24.10.7-ath79-generic-8dev_carambola2-squashfs-sysupgrade.bin
+$ sha256sum immortalwrt-…-squashfs-sysupgrade.bin      # 应与下面这个头一致
+```
+
+响应头：
+
+| 头 | 说明 |
+|---|---|
+| `Content-Type` | `application/octet-stream` |
+| `Content-Disposition` | `attachment; filename="<name>"`，`curl -OJ` / 浏览器另存为都靠它 |
+| `X-Sha256` | 该产物的 sha256（构建机上算的，回传后又用本地文件复核过一次） |
+| `X-Artifact-Size` | 字节数，前端画进度条用 |
+
+### 五种结果（刻意分开，不要合并成"下载失败"）
+
+| HTTP | 情况 | 文案要点 |
+|---|---|---|
+| 200 | 正常 | — |
+| 400 | 产物名不合法（含 `/`、`..`、非白名单字符） | 拼路径之前就被白名单挡掉，与"文件不存在"分开报 |
+| 404 `build_not_found` | id 不存在，或该构建的产物清单里没有这个名字 | 区分"没这个构建"和"这个构建没这个产物" |
+| 409 | `present=0`：这次没产出（构建失败，或文件对不上官方清单） | "{name} 没有产出，不能下载" |
+| 409 | 产物文件已按保留策略清理（`artifacts_kept=0`） | "记录与日志还在，需要的话请重新构建" |
+
+**为什么只允许下载官方清单里出现过的名字**：`BIN_DIR` 里可能出现我们认不出来源的文件（例如 ImageBuilder 自己留下的临时物）。把来路不明的字节当成"你的固件"发给用户，比拒绝下载更糟。对不齐的文件会以 `present=0` 记录在产物清单里，看得到、下不了。

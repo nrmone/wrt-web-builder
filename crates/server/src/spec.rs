@@ -141,11 +141,19 @@ impl BuildSpec {
     pub fn check(&self) -> SpecCheck {
         let mut c = SpecCheck::default();
         let mut err = |field: &str, code: &'static str, msg: String| {
-            c.errors.push(Problem { field: field.into(), code, message: msg })
+            c.errors.push(Problem {
+                field: field.into(),
+                code,
+                message: msg,
+            })
         };
 
         if self.version != "snapshots" && !is_plain_version(&self.version) {
-            err("version", "invalid_version", "版本必须是 snapshots 或 x.y.z 正式版".into());
+            err(
+                "version",
+                "invalid_version",
+                "版本必须是 snapshots 或 x.y.z 正式版".into(),
+            );
         }
         for (field, value) in [
             ("target", &self.target),
@@ -155,16 +163,28 @@ impl BuildSpec {
             if value.trim().is_empty() {
                 err(field, "required", "必须先选定机型（此项为空）".into());
             } else if !crate::meta::dirindex::is_safe_component(value) {
-                err(field, "illegal_characters", format!("{field} 含有非法字符：{value}"));
+                err(
+                    field,
+                    "illegal_characters",
+                    format!("{field} 含有非法字符：{value}"),
+                );
             }
         }
 
         if !is_ipv4(&self.lan_ip) {
-            err("lan_ip", "invalid_ipv4", format!("LAN IPv4 地址不合法：{}", self.lan_ip));
+            err(
+                "lan_ip",
+                "invalid_ipv4",
+                format!("LAN IPv4 地址不合法：{}", self.lan_ip),
+            );
         }
 
         if self.pppoe.enabled && self.pppoe.username.trim().is_empty() {
-            err("pppoe.username", "required", "启用了 PPPoE 就必须填账号".into());
+            err(
+                "pppoe.username",
+                "required",
+                "启用了 PPPoE 就必须填账号".into(),
+            );
         }
 
         for (i, tp) in self.thirdparty.iter().enumerate() {
@@ -197,7 +217,11 @@ impl BuildSpec {
         // 现象是"刷完机能连网线但 WiFi 列表里没有这个 SSID"，所以在这里就拦住
         let klen = self.wifi.key.chars().count();
         if (1..8).contains(&klen) {
-            err("wifi.key", "psk_too_short", format!("WiFi 密码至少 8 位（当前 {klen} 位），留空表示不加密"));
+            err(
+                "wifi.key",
+                "psk_too_short",
+                format!("WiFi 密码至少 8 位（当前 {klen} 位），留空表示不加密"),
+            );
         }
         if self.wifi.key.is_empty() && !self.wifi.ssid.trim().is_empty() {
             c.warnings.push(Problem {
@@ -208,11 +232,56 @@ impl BuildSpec {
         }
 
         if !self.hostname.is_empty() && !is_hostname(&self.hostname) {
-            err("hostname", "invalid_hostname", format!("主机名只能含字母/数字/-，且不能以 - 开头或结尾：{}", self.hostname));
+            err(
+                "hostname",
+                "invalid_hostname",
+                format!(
+                    "主机名只能含字母/数字/-，且不能以 - 开头或结尾：{}",
+                    self.hostname
+                ),
+            );
+        }
+
+        // uci 的配置值是单行的（`option x '...'`）。libuci 的 uci_validate_text 并不拦 `\n`，
+        // 于是带换行的值会先被写进配置文件、下次读回就断了 —— 静默改写比直接报错难查得多，
+        // 而且这种输入几乎总是复制粘贴带进来的，当场拦住最省事。
+        for (field, v) in [
+            ("pppoe.username", self.pppoe.username.as_str()),
+            ("pppoe.password", self.pppoe.password.as_str()),
+            ("wifi.ssid", self.wifi.ssid.as_str()),
+            ("wifi.key", self.wifi.key.as_str()),
+        ] {
+            if v.contains('\n') || v.contains('\r') {
+                err(field, "newline_in_value", format!("{field} 里不能有换行（多半是复制粘贴带进来的）：uci 的配置值是单行的，含换行会被静默改写"));
+            }
         }
 
         if self.packages.iter().any(|p| p.trim().is_empty()) {
             err("packages", "empty_package", "可选包列表里有空名字".into());
+        }
+        // ImageBuilder 的 PACKAGES 语法里 `-包名` 表示**从镜像里删掉这个包**
+        // （例：PACKAGES="-wpad-openssl hostapd"）。用户写 "-curl" 想表达的肯定是"加 curl"，
+        // 真跑起来是把 curl 删掉（或者删一个根本不存在的包），现象是"构建成功但固件里没这个包"。
+        // 所以在这里就拒掉，而不是等到 make 之后去猜。
+        let dash: Vec<&String> = self.packages.iter().filter(|p| p.trim().starts_with('-')).collect();
+        if !dash.is_empty() {
+            err(
+                "packages",
+                "package_starts_with_dash",
+                format!(
+                    "可选包名不能以 - 开头：{}。在 ImageBuilder 的语法里 -包名 表示\"从固件里删掉它\"，不是\"删掉这个包\"",
+                    dash.iter().map(|s| s.trim()).collect::<Vec<_>>().join("、")
+                ),
+            );
+        }
+        // 空格会把一个名字拆成两个包名（PACKAGES 是空白分隔的列表），引号则会把引号本身带进包名
+        let spacey: Vec<&String> = self.packages.iter().filter(|p| p.split_whitespace().count() > 1).collect();
+        if !spacey.is_empty() {
+            err(
+                "packages",
+                "package_name_has_space",
+                format!("可选包名里不能有空格：{}（多个包请分开填，不要写在一条里）", spacey.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join("、")),
+            );
         }
 
         c
@@ -262,7 +331,11 @@ impl BuildSpec {
 }
 
 fn mask(empty: bool) -> &'static str {
-    if empty { "" } else { "***" }
+    if empty {
+        ""
+    } else {
+        "***"
+    }
 }
 
 /// x.y.z
@@ -340,9 +413,17 @@ mod tests {
     #[test]
     fn thirdparty_name_without_url_is_error() {
         let mut s = ok_spec();
-        s.thirdparty.push(ThirdParty { name: "mihomo".into(), url: String::new(), note: String::new() });
+        s.thirdparty.push(ThirdParty {
+            name: "mihomo".into(),
+            url: String::new(),
+            note: String::new(),
+        });
         let c = s.check();
-        assert!(c.errors.iter().any(|e| e.code == "url_required"), "{:?}", c.errors);
+        assert!(
+            c.errors.iter().any(|e| e.code == "url_required"),
+            "{:?}",
+            c.errors
+        );
     }
 
     #[test]
@@ -350,7 +431,14 @@ mod tests {
         for ok in ["192.168.1.1", "10.0.0.255", "0.0.0.0"] {
             assert!(is_ipv4(ok), "{ok} 应合法");
         }
-        for bad in ["192.168.1", "192.168.1.1.1", "192.168.1.256", "abc", "", "1.2.3.04x"] {
+        for bad in [
+            "192.168.1",
+            "192.168.1.1.1",
+            "192.168.1.256",
+            "abc",
+            "",
+            "1.2.3.04x",
+        ] {
             assert!(!is_ipv4(bad), "{bad} 应被拒");
         }
         assert!(is_hostname("my-router"));
@@ -362,8 +450,15 @@ mod tests {
     #[test]
     fn recipe_sanitize_removes_every_secret() {
         let mut s = ok_spec();
-        s.pppoe = Pppoe { enabled: true, username: "宽带账号".into(), password: "拨号口令".into() };
-        s.wifi = Wifi { ssid: "MyHome".into(), key: "wifi密码12345".into() };
+        s.pppoe = Pppoe {
+            enabled: true,
+            username: "宽带账号".into(),
+            password: "拨号口令".into(),
+        };
+        s.wifi = Wifi {
+            ssid: "MyHome".into(),
+            key: "wifi密码12345".into(),
+        };
         s.root_password = "路由器口令".into();
 
         let (clean, flags) = s.sanitized_for_recipe();
@@ -402,7 +497,8 @@ mod tests {
     #[test]
     fn missing_ipv6_field_defaults_to_on() {
         // 前端只递必填字段时，IPv6 仍必须是勾选（与 Default 路径一致）
-        let s: BuildSpec = serde_json::from_str(r#"{"version":"24.10.7","profile_key":"x"}"#).unwrap();
+        let s: BuildSpec =
+            serde_json::from_str(r#"{"version":"24.10.7","profile_key":"x"}"#).unwrap();
         assert!(s.ipv6);
         assert_eq!(s.lan_ip, DEFAULT_LAN_IP);
         assert!(!s.pppoe.enabled, "PPPoE 默认关闭");

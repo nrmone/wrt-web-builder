@@ -105,16 +105,44 @@ impl Http {
         Err(last_err.unwrap_or_else(|| FetchError::Unreachable { url: url.to_string(), reason: "未知错误".into() }))
     }
 
-    pub async fn text(&self, path: &str) -> Result<String, FetchError> {
+    /// 读响应体，读坏了重试一次。
+    ///
+    /// 为什么单独重试：`get_checked` 只管"连不上/状态码不对"，而真机实测会撞到
+    /// **连接建立、状态码 200、但响应体读到一半断掉**（`error decoding response body`，
+    /// 官方站走代理时出现过）。这种错重试一次基本就好；不重试的话，一次构建里
+    /// 抓 sha256sums 抖一下就整条失败，用户看到的是一条跟配置无关的错误。
+    async fn read_with_retry<T, F, Fut>(&self, path: &str, read: F) -> Result<T, FetchError>
+    where
+        F: Fn(reqwest::Response) -> Fut,
+        Fut: std::future::Future<Output = Result<T, reqwest::Error>>,
+    {
         let url = self.url(path);
-        let resp = self.get_checked(&url).await?;
-        resp.text().await.map_err(|e| FetchError::Parse { url, reason: e.to_string() })
+        let mut last: Option<FetchError> = None;
+        for attempt in 0..2u32 {
+            let resp = match self.get_checked(&url).await {
+                Ok(r) => r,
+                Err(e) => {
+                    last = Some(e);
+                    continue;
+                }
+            };
+            match read(resp).await {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    tracing::warn!(url, attempt, error = %e, "响应体读取失败，准备重试");
+                    last = Some(FetchError::Parse { url: url.clone(), reason: e.to_string() });
+                }
+            }
+        }
+        Err(last.expect("至少尝试过一次，必有错误"))
+    }
+
+    pub async fn text(&self, path: &str) -> Result<String, FetchError> {
+        self.read_with_retry(path, |r| async move { r.text().await }).await
     }
 
     pub async fn bytes(&self, path: &str) -> Result<Bytes, FetchError> {
-        let url = self.url(path);
-        let resp = self.get_checked(&url).await?;
-        resp.bytes().await.map_err(|e| FetchError::Parse { url, reason: e.to_string() })
+        self.read_with_retry(path, |r| async move { r.bytes().await }).await
     }
 
     pub async fn json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, FetchError> {
@@ -150,5 +178,40 @@ mod tests {
         assert_eq!(h.url("releases/"), "https://example.invalid/base/releases/");
         assert_eq!(h.url("/releases/"), "https://example.invalid/base/releases/");
         assert_eq!(h.base, "https://example.invalid/base");
+    }
+
+    /// 第 1 次连接只回半截 body（ Content-Length 说 20 字节、实际发 5 字节就断），
+    /// 第 2 次回完整。真机撞到过这种抖（官方站走代理），不重试就会把整条构建判失败。
+    #[tokio::test]
+    async fn truncated_body_is_retried() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let counter = hits.clone();
+        std::thread::spawn(move || {
+            for stream in l.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nabc");
+                } else {
+                    let body = "完整的校验清单内容";
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = s.write_all(head.as_bytes());
+                    let _ = s.write_all(body.as_bytes());
+                }
+                let _ = s.flush();
+            }
+        });
+
+        let h = Http::new(&format!("http://{addr}"));
+        let got = h.text("releases/24.10.7/sha256sums").await.expect("半截 body 应该重试而不是报错");
+        assert_eq!(got, "完整的校验清单内容");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "第一次读坏、第二次读好");
     }
 }

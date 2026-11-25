@@ -13,8 +13,12 @@ use crate::error::ApiError;
 pub type Db = Arc<Mutex<Connection>>;
 
 const MIGRATION_001: &str = include_str!("migrations/001_init.sql");
-/// 当前 schema 版本；以后加迁移就追加常量 + 分支
-const SCHEMA_VERSION: i32 = 1;
+const MIGRATION_002: &str = include_str!("migrations/002_build_summary.sql");
+const MIGRATION_003: &str = include_str!("migrations/003_build_secret_flags.sql");
+const MIGRATION_004: &str = include_str!("migrations/004_artifact_origin.sql");
+/// 当前 schema 版本；以后加迁移就追加常量 + 一条 `if current < N` 分支。
+/// 注意分支要**逐级**跑（不能一次跳到最新版），否则从 v1 升上来会漏掉中间的 ALTER。
+const SCHEMA_VERSION: i32 = 4;
 
 pub async fn open_shared(path: &Path) -> Result<Db, ApiError> {
     if let Some(parent) = path.parent() {
@@ -51,18 +55,27 @@ fn migrate(conn: &Connection) -> Result<(), ApiError> {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap_or(0);
 
-    if current < 1 {
-        conn.execute_batch("BEGIN;")
-            .and_then(|_| conn.execute_batch(MIGRATION_001))
-            .map_err(|e| ApiError::internal(format!("执行迁移 001 失败：{e}")))?;
-        conn.execute_batch("COMMIT;").ok();
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
-            .map_err(|e| ApiError::internal(format!("写入 schema 版本失败：{e}")))?;
-        tracing::info!("已应用迁移 001_init.sql");
-    } else if current < SCHEMA_VERSION {
+    if current > SCHEMA_VERSION {
+        // 库比程序新（例如回滚了二进制）：不动它，只报清楚，避免把新列当不存在写坏数据
         return Err(ApiError::internal(format!(
-            "数据库 schema 版本 {current} 低于程序要求的 {SCHEMA_VERSION}，请先升级"
+            "数据库 schema 版本 {current} 比本程序（{SCHEMA_VERSION}）还新，请升级程序后再启动"
         )));
+    }
+    for (target, name, sql) in [
+        (1, "001_init.sql", MIGRATION_001),
+        (2, "002_build_summary.sql", MIGRATION_002),
+        (3, "003_build_secret_flags.sql", MIGRATION_003),
+        (4, "004_artifact_origin.sql", MIGRATION_004),
+    ] {
+        if current < target {
+            conn.execute_batch("BEGIN;")
+                .and_then(|_| conn.execute_batch(sql))
+                .map_err(|e| ApiError::internal(format!("执行迁移 {name} 失败：{e}")))?;
+            conn.execute_batch("COMMIT;").ok();
+            conn.pragma_update(None, "user_version", target)
+                .map_err(|e| ApiError::internal(format!("写入 schema 版本失败：{e}")))?;
+            tracing::info!(file = name, version = target, "已应用迁移");
+        }
     }
     Ok(())
 }

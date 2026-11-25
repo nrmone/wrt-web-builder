@@ -7,12 +7,15 @@
 //! - [`api`]     salvo handler
 //! - [`spec`]    构建配置（配方与构建共用同一结构）
 //! - [`error`]   统一错误 → JSON
+//! - [`runner`]  在构建机上跑命令/传文件（本期只有 SSH 实现）
 //! - [`app`]     进程内共享状态 + JSON 响应辅助
 
 pub mod api;
 pub mod app;
+pub mod build;
 pub mod config;
 pub mod db;
 pub mod error;
 pub mod meta;
+pub mod runner;
 pub mod spec;

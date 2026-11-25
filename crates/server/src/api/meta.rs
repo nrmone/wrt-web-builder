@@ -6,7 +6,11 @@ use serde_json::{json, Value};
 use crate::app::{app, ok_created, ok_json, query, route};
 use crate::error::{ApiError, Code};
 
-/// `/api/**` 路由表
+/// `/api/**` 里属于元数据层的那部分路由。
+///
+/// 注意这里**不含** `/api/{**rest}` 兜底：salvo 匹配是"先匹配先赢"的深度优先，
+/// 兜底一旦挂在本节点上，就会把同级后面所有 `/api/*` 节点（recipes、builds）整个吞掉
+/// —— 表现是那些接口全返回"没有这个接口"。兜底由 [`super::router`] 统一挂在最末尾。
 pub fn api_router() -> Router {
     Router::with_path("api")
         .push(Router::with_path("health").get(health))
@@ -24,14 +28,11 @@ pub fn api_router() -> Router {
         )
         .push(Router::with_path("prefetch").post(prefetch_profiles))
         .push(Router::with_path("meta-status").get(meta_status))
-        // 未知 /api/* 路径也回 JSON：salvo 默认给 HTML 404 页，前端 JSON.parse 会直接爆，
-        // 报错现场会变成“Unexpected token < in JSON”这种完全看不出哪里写错了的信息。
-        // 静态路由优先于通配子路由，所以这个兵后只能当兵尾——必须放在最后。
-        .push(Router::with_path("{**rest}").get(not_found))
+        .push(Router::with_path("env-check").get(super::envcheck::handle))
 }
 
 #[handler]
-async fn not_found(req: &Request, res: &mut Response) {
+pub(crate) async fn not_found(req: &Request, res: &mut Response) {
     let path = req.uri().path().to_string();
     crate::app::fail(
         res,

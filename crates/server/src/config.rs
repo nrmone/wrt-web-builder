@@ -18,6 +18,8 @@ pub struct Config {
     pub snapshots_ttl_hours: i64,
     /// 保留最近多少个构建的产物，更早的只留日志
     pub keep_build_artifacts: usize,
+    /// 构建机 `ib/` 缓存总量上限（GB）。超了按 LRU 删整个组合目录（见 `build::retention`）
+    pub ib_max_gb: u64,
     pub ssh: SshConfig,
 }
 
@@ -77,6 +79,7 @@ impl Config {
             refresh_interval_hours: env_parse("IWRT_REFRESH_HOURS", 6),
             snapshots_ttl_hours: env_parse("IWRT_SNAPSHOT_TTL_HOURS", 24),
             keep_build_artifacts: env_parse("IWRT_KEEP_BUILD_ARTIFACTS", 10),
+            ib_max_gb: env_parse("IWRT_IB_MAX_GB", 20),
             ssh: SshConfig {
                 host: env_str("IWRT_SSH_HOST", "builder.example"),
                 port: env_parse("IWRT_SSH_PORT", 2223u16),

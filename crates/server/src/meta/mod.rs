@@ -822,6 +822,21 @@ impl MetaService {
 
     /// 该子目标的出厂包（镜像默认部分）。
     /// 出厂包按 subtarget 一致，所以取该子目标任意一行的 default_packages 即可，不必全表扫。
+    /// 某机型的官方 `images[]` 原始 JSON（产物对齐与下载列表的数据源）。
+    /// 返回 `"[]"` 表示库里没有这个机型；调用方应先 `device_exists` 拦住。
+    pub async fn device_images_json(&self, version: &str, target: &str, subtarget: &str, profile: &str) -> Result<String, ApiError> {
+        self.ensure_profiles(version, target, subtarget).await?;
+        let db = self.db.lock().await;
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT images FROM meta_devices WHERE version=?1 AND target=?2 AND subtarget=?3 AND profile_key=?4",
+                params![version, target, subtarget, profile],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.unwrap_or_else(|| "[]".into()))
+    }
+
     pub async fn factory_packages(&self, version: &str, target: &str, subtarget: &str) -> Vec<String> {
         let db = self.db.lock().await;
         let raw: Option<String> = db
