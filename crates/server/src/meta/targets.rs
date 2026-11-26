@@ -2,6 +2,8 @@
 //!
 //! `releases/<版本>/targets/` 下每个目录是一个 target，再下一层是 subtarget，实测 24.10.7 有 39 个 target。
 
+use rusqlite::{params, Connection};
+
 use super::dirindex::dir_names;
 
 /// 解析 targets 目录 → target 名列表（去重、排序，保证前端顺序稳定）
@@ -17,10 +19,40 @@ pub fn parse_subtargets(index_html: &str) -> Vec<String> {
     parse_targets(index_html)
 }
 
+/// 把一份 (target, subtarget) 列表写进 `meta_targets`，整版重建。
+///
+/// `arch_packages` / `profile_count` 从已入库的 `meta_devices` 派生，**不要写 NULL**：
+/// `meta_targets.arch_packages` 是包搜索定位索引的唯一入口（`MetaService::arch_for`），
+/// 而本函数会先 `DELETE` 整版。之前重插 NULL，就把抓 profiles.json 时写回的 arch 一并抹掉了；
+/// profiles 有缓存不会重抓，于是 `/api/packages/search` 永久报“没有 arch 信息”
+/// （25.12.2/ath79/generic 实测踩过：meta_devices 里 364 个机型都是 mips_24kc，那行却是 NULL）。
+/// `meta_devices` 不受本次删除影响、且本来就是 arch 的出处，从它派生既不会再丢，
+/// 也能把已经坏掉的历史行在下一次刷新时自动救回来。
+pub fn store_subtargets(
+    conn: &Connection,
+    version: &str,
+    pairs: &[(String, String)],
+    ts: i64,
+) -> Result<usize, rusqlite::Error> {
+    conn.execute("DELETE FROM meta_targets WHERE version = ?1", params![version])?;
+    for (target, subtarget) in pairs {
+        conn.execute(
+            "INSERT OR REPLACE INTO meta_targets(version,target,subtarget,arch_packages,profile_count,fetched_at)
+             SELECT ?1, ?2, ?3,
+                    (SELECT NULLIF(MAX(d.arch_packages), '') FROM meta_devices d
+                      WHERE d.version = ?1 AND d.target = ?2 AND d.subtarget = ?3),
+                    (SELECT NULLIF(COUNT(*), 0) FROM meta_devices d
+                      WHERE d.version = ?1 AND d.target = ?2 AND d.subtarget = ?3),
+                    ?4",
+            params![version, target, subtarget, ts],
+        )?;
+    }
+    Ok(pairs.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
     const ATH79: &str = r#"<html>
       <a href="../">..</a>
       <a href="generic/">generic</a>/

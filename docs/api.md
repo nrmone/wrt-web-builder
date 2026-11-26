@@ -42,7 +42,7 @@
 `GET /api/health`
 
 ```json
-{ "ok": true, "part": "P1-元数据层", "service": "immortalwrt-web-builder", "time": 1795541478 }
+{ "ok": true, "part": "P1-元数据层 + P2-构建引擎", "service": "immortalwrt-web-builder", "time": 1795541478 }
 ```
 
 ## 2. 版本
@@ -448,7 +448,7 @@ data: {"seq":2,"ts":1795576945,"level":"info","stage":"make image","line":"…",
 id: 2
 
 event: done
-data: {"build_id":"b-2026-11-25-01","status":"succeeded"}
+data: {"build_id":"b20261125-013712-0a1b2c","status":"succeeded"}
 
 ```
 
@@ -517,19 +517,19 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
 
 ```json
 {
-  "id": "b-2026-11-25-0437-a1b2c3",
+  "id": "b20261125-043712-a1b2c3",
   "status": "queued",
   "queue_pos": 1,
   "created_at": 1795581420,
   "secret_flags": { "pppoe_password": true, "wifi_key": true, "root_password": true },
   "warnings": [],
-  "log_url": "/api/builds/b-2026-11-25-0437-a1b2c3/events"
+  "log_url": "/api/builds/b20261125-043712-a1b2c3/events"
 }
 ```
 
 | 字段 | 说明 |
 |---|---|
-| `id` | 构建 id。后面 SSE、详情、下载全用它 |
+| `id` | 构建 id，格式固定 `b<yyyyMMdd>-<HHmmss>-<6 位十六进制>`（如 `b20261125-183411-fc9f4c`，长 23）。日期在前是为了人工翻产物目录时按时间排序直观，后缀防同秒撞车。后面 SSE、详情、下载全用它；**要拼正则的话只校验这个形状，别假设中间有 `2026-11-25` 这种带横杠的日期** |
 | `status` | 只能是 `queued`。真跑起来之后的状态变化去详情/列表看 |
 | `queue_pos` | 入队序号（单调递增，可能不连续）。给人看的第几名用 `queue_position` |
 | `secret_flags` | **三类口令填没填过**的标记。因为库里不存口令，前端要显示"root 口令：已设置（不保存）"只能靠它 |
@@ -578,7 +578,7 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
   "count": 2,
   "builds": [
     {
-      "id": "b-2026-11-25-0437-a1b2c3", "status": "succeeded", "stage": "",
+      "id": "b20261125-043712-a1b2c3", "status": "succeeded", "stage": "",
       "version": "24.10.7", "target": "ath79", "subtarget": "generic", "profile_key": "8dev_carambola2",
       "created_at": 1795581420, "started_at": 1795581422, "finished_at": 1795581510,
       "err_code": null, "err_text": null,
@@ -589,8 +589,8 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
     }
   ],
   "queue": {
-    "running": { "id": "b-2026-11-25-0440-x", "stage": "make image", "started_at": 1795581600 },
-    "queued": [ { "id": "b-2026-11-25-0441-y", "queue_pos": 2 } ]
+    "running": { "id": "b20261125-044011-x1y2z3", "stage": "make image", "started_at": 1795581600 },
+    "queued": [ { "id": "b20261125-044133-q4w5e6", "queue_pos": 2 } ]
   }
 }
 ```
@@ -612,7 +612,7 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
 
 ```json
 {
-  "id": "b-2026-11-25-0437-a1b2c3", "status": "succeeded", "stage": "",
+  "id": "b20261125-043712-a1b2c3", "status": "succeeded", "stage": "",
   "version": "24.10.7", "target": "ath79", "subtarget": "generic", "profile_key": "8dev_carambola2",
   "created_at": 1795581420, "started_at": 1795581422, "finished_at": 1795581510,
   "queue_pos": 1, "queue_position": null,
@@ -623,7 +623,12 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
   "artifacts": [
     { "name": "immortalwrt-24.10.7-ath79-generic-8dev_carambola2-squashfs-sysupgrade.bin",
       "kind": "sysupgrade", "filesystem": "squashfs", "size": 8126464,
-      "sha256": "…64 位…", "present": true, "url": "/api/builds/…/artifacts/…" }
+      "sha256": "…64 位…", "present": true, "origin": "build", "built_here": true,
+      "url": "/api/builds/…/artifacts/…" },
+    { "name": "immortalwrt-24.10.7-ath79-generic-8dev_carambola2-initramfs-kernel.bin",
+      "kind": "kernel", "filesystem": "initramfs", "size": 8446979,
+      "sha256": "b7365aca…75fef", "present": true, "origin": "official", "built_here": false,
+      "url": "/api/builds/…/artifacts/…" }
   ],
   "artifacts_kept": true,
   "event_count": 214,
@@ -637,8 +642,9 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
     "manifest_packages": 214,
     "artifacts": [ { "name": "…", "kind": "sysupgrade", "size": 8126464, "sha256": "…" } ],
     "missing_official_images": ["immortalwrt-…-initramfs-kernel.bin"],
+    "official_reference_artifacts": ["immortalwrt-…-initramfs-kernel.bin"],
     "first_boot_install": false,
-    "artifacts_pruned": ["b-2026-11-24-…"],
+    "artifacts_pruned": ["b20261124-221005-9f8e7d"],
     "ib_evicted": ["23.05.5-x86-64"],
     "warnings": [ { "code": "ib_does_not_produce", "level": "warn" } ]
   },
@@ -654,13 +660,20 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
 | `artifacts[].present` | 只有 `true` 的才能下载；`false` 的下载接口回 409 |
 | `artifacts[].kind` | `sysupgrade` / `factory` / `kernel` / `manifest` / `other`，用来分图标。`manifest` 是 ImageBuilder 生成的包清单（官方发布时会剥掉它，但它是"包到底装没装进去"的唯一凭据），可以下载 |
 | `artifacts[].url` | 该产物的下载地址，直接用，别自己拼 |
+| `artifacts[].origin` / `built_here` | `build`=本次 ImageBuilder 做出来的；`official`=**官方原始文件**，因为 ImageBuilder 根本不产出这类文件（不重编内核），我们按官方 `sha256sums` 校验后附进来给救砖用。`origin=official` 的文件里**没有**用户加的包、也没有他填的配置，前端必须显式标注，否则用户会以为自己的 curl 在这份固件里 |
 | `summary.overlay_sections` | 这次真写进 uci-defaults 的配置块（机器名，顺序即脚本里的顺序）：`hostname` 主机名 / `lan_ip` LAN IPv4 / `pppoe` WAN 改 PPPoE / `ipv6_off` 关 IPv6 / `wifi` SSID+PSK / `root_password` root 口令。没填的项不会出现在这里 —— 空数组是"你什么都没配"，不是"注入失败" |
 | `summary.missing_official_images` | 官方 `images[]` 里列了、但这次 ImageBuilder 没产出的文件名。**不等于构建失败**（ImageBuilder 对某些机型不产 `initramfs-kernel.bin`），但要在页面上说明白，否则用户会以为少了固件 |
+| `summary.official_reference_artifacts` | 上表里 `origin=official` 那几个文件名（= 本机没做、附的官方原件）。空数组说明官方列的文件 ImageBuilder 全做出来了 |
 | `summary.ib.reused` | 这次有没有命中 `ib/` 缓存（`false` = 真下了一次） |
 | `summary.artifacts_pruned` / `summary.ib_evicted` | 这次收尾时保留策略删了什么：前者是被清掉产物文件的**其它**构建 id（`IWRT_KEEP_BUILD_ARTIFACTS`，默认 10），后者是被 LRU 淘汰的 `ib/` 组合目录（`IWRT_IB_MAX_GB`，默认 20 GB）。两者都只是"发生了什么"的记录，**不影响本次构建结论**；对应的人话说明在同一次构建的日志 `stage=清理` 里 |
+| `summary.thirdparty_packages` | 本次实际处处理的第三方**包名**（不是文件名）：ipk 读 `control` 里的 `Package`，apk 读 `.PKGINFO` 的 `pkgname`，25.12 官方 apk 是 ADB 二进制格式读不到字段时按文件名切（`htop-3.5.3-r1.apk` → `htop`）。这些名字会被一并送进 `make image` 的 `PACKAGES`，并且逐个到 manifest 里核对 —— 没对上就判失败（`thirdparty_not_in_manifest`） |
 | `summary.first_boot_install` | `true` 表示第三方包**没有**烘进固件，改成首次开机安装；同时意味着**构建期没有验证过它能装上**（离线装 apk 这条路在 ImageBuilder 里不通，见 `内部设计记录 04` §4）。前端要把这句话原样显示出来 |
 
 失败态的取数建议：`status` 变成 `failed` 后，页面显示 `err_code` + `err_text`，并把 `GET /api/builds/{id}/events?from=<最后一条>` 的尾巴也拉一次 —— 三段式摘要之外，用户往往还要看上下文才知道怎么改。
+
+错误只有一个：404 `build_not_found`（id 不存在，同 §10）。`status=failed` 不是 404 —— 失败的构建也要能拿到详情、日志与（若还在的）产物清单。
+
+> 没有“取消构建”“删除构建”接口（P2 未实现）。队列是串行的，要中止只能等它跑完或重启服务（重启会把 `running` 标成 `interrupted`，见 §15 的 `server_restarted`）。前端不要自己猜一个 `DELETE /api/builds/{id}`。
 
 ## 14. 下载产物 `GET /api/builds/{id}/artifacts/{name}`
 
@@ -677,7 +690,7 @@ $ sha256sum immortalwrt-…-squashfs-sysupgrade.bin      # 应与下面这个头
 |---|---|
 | `Content-Type` | `application/octet-stream` |
 | `Content-Disposition` | `attachment; filename="<name>"`，`curl -OJ` / 浏览器另存为都靠它 |
-| `X-Sha256` | 该产物的 sha256（构建机上算的，回传后又用本地文件复核过一次） |
+| `X-Sha256` | 该产物的 sha256。`origin=build` 的是构建机上算的、回传后又用本地文件复核过一次；`origin=official` 的是官方 `sha256sums` 里的值（我们抓到本地重算并比对通过才发出去） |
 | `X-Artifact-Size` | 字节数，前端画进度条用 |
 
 ### 五种结果（刻意分开，不要合并成"下载失败"）
@@ -687,7 +700,61 @@ $ sha256sum immortalwrt-…-squashfs-sysupgrade.bin      # 应与下面这个头
 | 200 | 正常 | — |
 | 400 | 产物名不合法（含 `/`、`..`、非白名单字符） | 拼路径之前就被白名单挡掉，与"文件不存在"分开报 |
 | 404 `build_not_found` | id 不存在，或该构建的产物清单里没有这个名字 | 区分"没这个构建"和"这个构建没这个产物" |
-| 409 | `present=0`：这次没产出（构建失败，或文件对不上官方清单） | "{name} 没有产出，不能下载" |
+| 409 | `present=0`、`origin=build`：这次没产出（构建失败，或文件对不上官方清单） | "{name} 没有产出，不能下载" → 引导去看构建日志 |
+| 409 | `present=0`、`origin=official`：ImageBuilder 不产出这个文件，我们代抓官方原件也失败了 | "…本次抓取失败，原因见构建日志「产物/回传」阶段" → 与上一行的下一步动作不同，别合并 |
 | 409 | 产物文件已按保留策略清理（`artifacts_kept=0`） | "记录与日志还在，需要的话请重新构建" |
 
 **为什么只允许下载官方清单里出现过的名字**：`BIN_DIR` 里可能出现我们认不出来源的文件（例如 ImageBuilder 自己留下的临时物）。把来路不明的字节当成"你的固件"发给用户，比拒绝下载更糟。对不齐的文件会以 `present=0` 记录在产物清单里，看得到、下不了。
+
+## 15. 构建相关 code 全表（前端按 code 分支，别按文案）
+
+失败看 `GET /api/builds/{id}` 的 `err_code`（`status=failed|interrupted` 时有值）；
+过程中冒出来的告警看 `summary.warnings[].code` 和 SSE 帧里的 `code`。
+
+### `err_code`
+
+| code | 阶段 | 用户下一步该查什么 |
+|---|---|---|
+| `env_check_failed` | 体检 | 构建机不满足条件（SSH、出网、磁盘、缺工具、目录不可写）。同 §9 的 `items[].code` 有更细的原因 |
+| `unknown_coordinate` | 工具链 | 版本/target/subtarget 不在官方元数据里，先刷新（§2/§3） |
+| `toolchain_failed` | 工具链 | `sha256sums` 或 ImageBuilder 包下载/校验失败：多半是构建机出网或官方站抖动 |
+| `overlay_failed` | 配置注入 | 生成/上传 uci-defaults 脚本失败（构建机目录不可写、`openssl` 缺失） |
+| `wgetrc_failed` | `make image` | 写 wget 重试配置失败（构建目录不可写） |
+| `make_image_failed` | `make image` | 真正做镜像失败。`err_text` 是三段式：阶段 / 执行的命令 / 第一条报错 |
+| `repo_bad_url` | 第三方包 | 链接不是 http(s) 或后缀不支持（只收 `.ipk`/`.apk`/`.tar.gz`/`.tgz`/`.zip`） |
+| `repo_download_failed` | 第三方包 | 下载非 2xx（404 会写明 URL 与状态码）或超限 |
+| `repo_too_large` | 第三方包 | 单个包超过 200 MiB |
+| `repo_unpack_failed` | 第三方包 | 归档解不开 |
+| `repo_no_valid_package` | 第三方包 | 解开以后一个 `.ipk`/`.apk` 都没有 |
+| `repo_invalid_package` | 第三方包 | 包本身不能用：ipk 缺 `control`/必填字段；apk 用构建机上的 `apk mkndx` 验失败（25.12 的官方包是 ADB 格式，见 `内部设计记录 04` §4.5） |
+| `thirdparty_not_in_manifest` | 产物 | `make image` 退出码 0，但固件的 manifest 里没有指定的第三方包 —— 固件不是用户要的东西，**故意判失败**（与 `packages_not_in_manifest` 的区别见 `内部设计记录 04` §8.2）。下一步：检查这个包是不是匹配机型的 arch |
+| `repo_deploy_failed` | 第三方包 | 复制进 `<IB>/packages/` 失败（构建机侧） |
+| `artifact_failed` / `artifact_missing` | 产物 | 算 sha256 失败，或 `make image` 退出码 0 但产物目录空/对不上官方清单 |
+| `fetch_failed` | 回传 | SFTP 回传失败或本地写入失败 |
+| `ssh_failed` | 任意 | SSH 会话本身挂了（网络/构建机重启），日志里最后一段能看到断在哪 |
+| `secrets_lost` | 取配置 | 排队期间服务重启，明文口令只活在内存里 → 必须重新提交（不能"照常构建"，那会做出没有 root 口令的固件） |
+| `server_restarted` | 任意 | 构建跑到一半进程被杀，重启后由 `recover_interrupted()` 标成 `interrupted`（不是卡死） |
+
+### 告警 / 错误行 `code`
+
+| code | 级别 | 意思 |
+|---|---|---|
+| `ib_does_not_produce` | warn | 官方 `images[]` 里的这个文件 ImageBuilder 不产出（典型是 `initramfs-kernel.bin`）；回传阶段会补官方原件并标 `origin=official` |
+| `official_reference_unverifiable` | warn | 官方清单里没有该文件的 sha256，没法证明抓到的原件没坏，所以**不附** |
+| `package_format_mismatch` | warn | 第三方包格式和该版本的官方包管理器不符（24.x 期望 ipk、25.x 期望 apk）。不硬拦：混用有时确实装得上 |
+| `manifest_missing` | warn | 产物里没有 `.manifest`，没法核对固件到底装了哪些包 |
+| `packages_not_in_manifest` | error | 指定的可选包不在 manifest 里 —— 固件很可能没装上它们 |
+| `factory_packages_missing` | error/warn | 出厂包不见了；缺 Web UI / WiFi / 首刷默认设置这类是 error，其它多半是官方改了包名（加 ABI 后缀） |
+| `unexpected_packages` | warn | manifest 里出现了预期之外的包（缓存没清干净或 profile 变了） |
+| `disk_low` / `disk_critical` / `disk_unknown` | warn/error | 构建机磁盘水位 |
+| `transient_retry` | warn | `make image` 撞到网络类报错，整条命令重跑一次 |
+| `cores_unknown` | warn | 读不到 `nproc`，按 4 路并发跑 |
+| `too_large` / `symlink_skipped` | warn/info | 第三方归档里的超限文件 / 软链接（软链接只列出不部署，防穿越） |
+| `residue_left` | warn | 收尾没删干净的东西（远端构建目录或 IB 里上传的包）。只说明"有残留"，不改变构建结论 |
+| `first_boot_install` | warn | 第三方包走"首次开机安装"（构建期没验证过能装上） |
+| `env_fixed` | info | 体检顺手修好了什么（实测：缺 `zstd` 时 `sudo apt-get install -y zstd`） |
+| `package_index_info` | info | 包索引信息（包数、抓取时间） |
+| `wifi_open_network` / `wifi_key_without_ssid` | warn | WiFi 配置不完整或开放网络 |
+
+注：`warnings[].code` 是**去重后**的集合（同一 code 发多次只记一次），所以它能回答"这次构建遇到过哪类问题"，
+不能回答"发生了几次"。次数在日志行里。

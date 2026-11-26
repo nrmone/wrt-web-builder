@@ -28,7 +28,7 @@ async fn main() {
         data_dir = %cfg.data_dir.display(),
         download_base = %cfg.download_base,
         builder = %format!("{}@{}:{}", cfg.ssh.user, cfg.ssh.host, cfg.ssh.port),
-        "启动 ImmortalWrt 固件构建工具（P1：元数据层）"
+        "启动 ImmortalWrt 固件构建工具（P1 元数据层 + P2 构建引擎）"
     );
     if cfg.ssh.password.is_empty() {
         tracing::warn!("IWRT_SSH_PASSWORD 未设置：P2 的构建功能连不上构建机（元数据功能不受影响）");

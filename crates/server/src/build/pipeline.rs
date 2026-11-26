@@ -112,8 +112,11 @@ pub fn first_problem_line(lines: &[String]) -> String {
 /// 这次失败像不像"重跑一次就好"的网络问题。命中就返回那句特征原文（要进日志给用户看）。
 pub fn transient_signal(lines: &[String]) -> Option<String> {
     const TRANSIENT: &[&str] = &[
-        "wget returned 4", // 网络故障
+        "wget returned 4", // 网络故障（24.10 的 opkg 写法）
         "wget returned 8", // 服务器内部错误
+        "wget: exited with error 4", // 25.12 的 apk 自己拉包的写法（实测：kmod-nft-fullcone 下一半就断了）
+        "wget: exited with error 8",
+        "unexpected end of file", // 同一个抖动的下一句：文件截断了
         "Failed to download",
         "Temporary failure in name resolution",
         "Could not resolve host",
@@ -1012,6 +1015,23 @@ mod tests {
         // 后缀只允许数字或 -：允许字母的话 libc 会被 libcap 顶掉，就成了"看着在、其实没有"
         let with_cap: Vec<String> = ["libcap".to_string()].to_vec();
         assert!(!provides(&with_cap, "libc"), "libcap 不该顶掉 libc");
+    }
+
+    /// 实测 25.12.2 ath79/generic 冷缓存构建：apk 自己拉包的报错写法与 24.10 的 opkg 不一样。
+    /// 只写 `wget returned 4` 的话，这类抖动不会被判成「重跑就好」，用户白等 8 分钟拿到一条红字。
+    #[test]
+    fn apk_style_network_failure_is_retried() {
+        let lines = [
+            "Installing packages...".to_string(),
+            "( 77/178) Installing kmod-nft-fullcone (6.12.103.2023.05.17~07d93b62-r3)".to_string(),
+            "ERROR: wget: exited with error 4".to_string(),
+            "ERROR: kmod-nft-fullcone-6.12.103.2023.05.17~07d93b62-r3: unexpected end of file".to_string(),
+            "1 error; 20.0 MiB in 177 packages".to_string(),
+            "make[2]: *** [Makefile:254: package_install] Error 1".to_string(),
+            "make: *** [Makefile:357: image] Error 2".to_string(),
+        ];
+        let sig = transient_signal(&lines).expect("25.12 的 apk 网络抖动没认出来");
+        assert!(sig.contains("wget: exited with error 4"), "{sig}");
     }
 
     #[test]

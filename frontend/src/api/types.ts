@@ -1,0 +1,421 @@
+/**
+ * 后端响应类型。字段一律照抄 `docs/api.md`，没在文档里出现过的字段不写进类型
+ * （接后端时以真实响应为准，缺就补，不要凭想象加字段）。
+ */
+
+// ---------- 健康检查 ----------
+export interface HealthResponse {
+  ok: boolean
+  part: string
+  service: string
+  time: number
+}
+
+// ---------- 版本 ----------
+export interface VersionInfo {
+  /** 提交构建 / 存配方用的值；snapshots 就是字符串 "snapshots" */
+  version_number: string
+  /** 下拉框直接显示的文案 */
+  display: string
+  channel: 'snapshots' | 'release' | string
+  /** snapshots 为 null；正式版形如 "24.10"（保留前导零） */
+  series: string | null
+  base_url: string
+  fetched_at: number
+}
+
+export interface VersionsResponse {
+  count: number
+  versions: VersionInfo[]
+}
+
+/** `POST /api/refresh?scope=versions` */
+export interface RefreshVersionsResponse {
+  refreshed: boolean
+  count: number
+  versions: VersionInfo[]
+}
+
+/** `POST /api/refresh?scope=targets&version=` */
+export interface RefreshTargetsResponse {
+  refreshed: boolean
+  version: string
+  subtarget_count: number
+}
+
+// ---------- target / subtarget ----------
+export interface TargetInfo {
+  target: string
+  subtarget_count: number
+}
+
+export interface TargetsResponse {
+  version: string
+  targets: TargetInfo[]
+}
+
+export interface SubtargetInfo {
+  subtarget: string
+  /** 没抓过 profiles.json 时后端给 null（不是空串），前端不能拼成 "null" 显示 */
+  arch_packages: string | null
+  profile_count: number | null
+  fetched_at: number
+}
+
+export interface SubtargetsResponse {
+  version: string
+  target: string
+  subtargets: SubtargetInfo[]
+}
+
+// ---------- 机型 ----------
+export interface DeviceListItem {
+  target: string
+  subtarget: string
+  profile_key: string
+  model: string
+  vendor: string
+  arch_packages: string
+}
+
+export interface DevicesResponse {
+  version: string
+  devices: DeviceListItem[]
+  returned: number
+  /** 过滤后的总数（不是本页条数） */
+  total: number
+  limit: number
+  has_more: boolean
+  coverage?: { subtargets_with_profiles: number; subtargets_total: number }
+}
+
+/** 官方 profiles.json 声明的产物条目 */
+export interface OfficialImage {
+  type?: string
+  filesystem?: string
+  name?: string
+  sha256?: string
+  [key: string]: unknown
+}
+
+export interface DeviceDetail {
+  version: string
+  target: string
+  subtarget: string
+  profile_key: string
+  model: string
+  vendor: string
+  arch_packages: string
+  images: OfficialImage[]
+  /** 镜像默认出厂包 */
+  default_packages: string[]
+  /** 机型专属出厂包 */
+  device_packages: string[]
+  /** 灰显用的合并清单，source 区分来源 */
+  factory_packages: { name: string; source: 'image_default' | 'device' | string }[]
+  factory_package_count: number
+  supported_devices: string[]
+  profiles_fetched_at: number
+}
+
+// ---------- 厂商 / 预取 ----------
+export interface VendorInfo {
+  vendor: string
+  device_count: number
+}
+
+export interface MetaCoverage {
+  subtargets_with_profiles: number
+  subtargets_total: number
+  complete?: boolean
+}
+
+export interface VendorsResponse {
+  version: string
+  count: number
+  vendors: VendorInfo[]
+  coverage: MetaCoverage
+  /** 覆盖不完整时的提示文案（文档要求必须显示） */
+  hint: string | null
+}
+
+/** `POST /api/prefetch?version=` */
+export interface PrefetchResponse {
+  started: boolean
+  version: string
+  hint: string | null
+}
+
+export interface MetaStatusResponse {
+  version: string
+  coverage: MetaCoverage
+  entries: { kind: string; updated_at: number; data?: unknown }[]
+}
+
+// ---------- 可选包 ----------
+export interface PackageItem {
+  feed: string
+  name: string
+  /** 版本串；24.10 是 ipk 风格、25.12 是 apk 风格，只用于展示 */
+  version: string
+}
+
+export interface PackageSearchResponse {
+  version: string
+  arch: string
+  query: string
+  /** 索引里的命中数；**不剔出厂包**，所以可能 packages 为空而这里 > 0 */
+  matched_total: number
+  packages: PackageItem[]
+}
+
+/** `POST /api/packages/index?version=&arch=` —— 预热包索引 */
+export interface PackageIndexResponse {
+  count: number
+  /** false = 这次真的下了一轮索引（首次可能几十秒），UI 要据此提示 */
+  cached: boolean
+  /**
+   * 以下字段只在真的重建索引（cached=false）时才回。后端 cached 命中走的是
+   * `ensure_pkg_index()` 里的 `json!({"count":…, "cached":true})` 那条早退分支，
+   * 不带 version/feeds/failed_feeds —— 当成必有字段读就会 TypeError（真机跑出来过）。
+   */
+  version?: string
+  arch?: string
+  feeds?: string[]
+  indexed_at?: number
+  /** 抓取失败的 feed，元素是对象不是字符串 */
+  failed_feeds?: { feed: string; error?: string }[]
+  summary?: { packages: number; feeds: number }[]
+}
+
+// ---------- 构建 spec（配方与构建同构） ----------
+export interface PppoeSpec {
+  enabled: boolean
+  username: string
+  password: string
+}
+
+export interface WifiSpec {
+  ssid: string
+  key: string
+}
+
+export interface ThirdpartySpec {
+  name: string
+  url: string
+  note?: string
+}
+
+/** 提交构建 / 存配方用的同一份结构。 */
+export interface BuildSpec {
+  version: string
+  target: string
+  subtarget: string
+  profile_key: string
+  packages: string[]
+  thirdparty: ThirdpartySpec[]
+  pppoe: PppoeSpec
+  lan_ip: string
+  hostname: string
+  wifi: WifiSpec
+  root_password: string
+  ipv6: boolean
+}
+
+export const DEFAULT_SPEC: BuildSpec = {
+  version: '',
+  target: '',
+  subtarget: '',
+  profile_key: '',
+  packages: [],
+  thirdparty: [],
+  pppoe: { enabled: false, username: '', password: '' },
+  lan_ip: '192.168.1.1',
+  hostname: '',
+  wifi: { ssid: '', key: '' },
+  root_password: '',
+  ipv6: true,
+}
+
+export interface SecretFlags {
+  pppoe_password?: boolean
+  wifi_key?: boolean
+  root_password?: boolean
+}
+
+// ---------- 配方 ----------
+export interface Warning {
+  code: string
+  field?: string
+  message: string
+}
+
+/** 后端 `Problem`：前端校验与后端 check() 用同一形状，方便一套代码挂错误 */
+export interface SpecProblem {
+  field: string
+  code: string
+  message: string
+}
+
+export interface Recipe {
+  id: string
+  name: string
+  note: string
+  /** 列表页直接用来显示坐标，不用解 spec */
+  version: string
+  target: string
+  subtarget: string
+  profile_key: string
+  /** 已脉敏：三个口令字段一定是空串 */
+  spec: BuildSpec
+  secret_flags: SecretFlags
+  created_at: number
+  updated_at: number
+  last_used_at: number | null
+}
+
+export interface RecipesResponse {
+  count: number
+  recipes: Recipe[]
+}
+
+/** apply 返回的"哪些东西没了" */
+export interface ApplyMissing {
+  scope: { target: string; subtarget: string } | null
+  profile: string | null
+  packages: string[]
+}
+
+export interface ApplyResponse {
+  recipe_id: string
+  name: string
+  resolved_version: string
+  spec: BuildSpec
+  /** 注意：missing 里的东西**不会**从 spec 里剔掉，复核只负责告知，取舍交给用户 */
+  missing: ApplyMissing
+  /** 只给"官方数据漂了"这类警告 */
+  warnings: Warning[]
+  /** spec 自身的校验结果（open_network 等在这里，不在 warnings 里） */
+  spec_check?: { errors?: SpecProblem[]; warnings?: SpecProblem[] }
+}
+
+// ---------- 构建（docs/api.md §10~§14） ----------
+
+/** SSE 帧里的字节进度；total 未知时后端省略该字段 */
+export interface ByteProgress {
+  done: number
+  total?: number
+  bytes_per_sec?: number
+  what?: string
+}
+
+/** SSE 的一行日志（= build_events 表的一行） */
+export interface LogEvent {
+  seq: number
+  ts: number
+  level: 'info' | 'warn' | 'error'
+  stage: string
+  line: string
+  progress?: ByteProgress
+}
+
+/** POST /api/builds 的 201 响应 */
+export interface BuildCreated {
+  id: string
+  status: 'queued'
+  queue_pos: number
+  created_at: number
+  secret_flags: SecretFlags
+  warnings: SpecProblem[]
+  log_url: string
+}
+
+export type ArtifactKind = 'sysupgrade' | 'factory' | 'kernel' | 'manifest' | 'other'
+
+export interface Artifact {
+  name: string
+  kind: ArtifactKind
+  filesystem: string | null
+  size: number | null
+  sha256: string | null
+  present: boolean
+  /** official = 官方原始文件（ImageBuilder 不产这类），里面没有用户加的包和配置 */
+  origin: 'build' | 'official'
+  built_here: boolean
+  url: string
+}
+
+export interface BuildSummary {
+  duration_secs: number | null
+  ib?: { key: string; reused: boolean }
+  overlay_sections?: string[]
+  root_password_set?: boolean
+  packages_requested?: string[]
+  thirdparty_packages?: string[]
+  manifest_packages?: number
+  artifacts?: { name: string; kind: string; size: number | null; sha256: string | null }[]
+  missing_official_images?: string[]
+  official_reference_artifacts?: string[]
+  first_boot_install?: boolean
+  artifacts_pruned?: string[]
+  ib_evicted?: string[]
+  warnings?: { code: string; level: string }[]
+}
+
+export type BuildStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'interrupted'
+
+export interface BuildDetail {
+  id: string
+  status: BuildStatus
+  stage: string
+  version: string
+  target: string
+  subtarget: string
+  profile_key: string
+  created_at: number
+  started_at: number | null
+  finished_at: number | null
+  queue_pos: number
+  queue_position: number | null
+  err_code: string | null
+  err_text: string | null
+  spec: BuildSpec
+  secret_flags: SecretFlags
+  root_pw_hash_set: boolean
+  artifacts: Artifact[]
+  artifacts_kept: boolean
+  event_count: number
+  summary: BuildSummary | null
+  log_url: string
+}
+
+export interface BuildListItem {
+  id: string
+  status: BuildStatus
+  stage: string
+  version: string
+  target: string
+  subtarget: string
+  profile_key: string
+  created_at: number
+  started_at: number | null
+  finished_at: number | null
+  err_code: string | null
+  err_text: string | null
+  queue_pos: number
+  queue_position: number | null
+  artifacts_kept: boolean
+  artifact_count: number
+  duration_secs: number | null
+  first_boot_install: boolean
+  warning_codes?: { code: string; level: string }[]
+}
+
+export interface BuildsResponse {
+  count: number
+  builds: BuildListItem[]
+  queue: {
+    running: { id: string; stage: string; started_at: number } | null
+    queued: { id: string; queue_pos: number }[]
+  }
+}

@@ -47,7 +47,7 @@ async fn health(res: &mut Response) {
         &json!({
             "ok": true,
             "service": "immortalwrt-web-builder",
-            "part": "P1-元数据层",
+            "part": "P1-元数据层 + P2-构建引擎",
             "time": crate::db::now_ts(),
         }),
     );

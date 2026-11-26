@@ -165,19 +165,13 @@ impl MetaService {
 
         let ts = now_ts();
         let db = self.db.lock().await;
-        db.execute("DELETE FROM meta_targets WHERE version = ?1", params![version])?;
-        for (t, s) in &pairs {
-            db.execute(
-                "INSERT OR REPLACE INTO meta_targets(version,target,subtarget,arch_packages,profile_count,fetched_at)
-                 VALUES(?1,?2,?3,NULL,NULL,?4)",
-                params![version, t, s, ts],
-            )?;
-        }
+        // arch / 机型数由 store_subtargets 从 meta_devices 派生，在这里写 NULL 会把包搜索弄坏（见该函数注释）
+        let stored = targets::store_subtargets(&db, version, &pairs, ts)?;
         drop(db);
-        self.set_status(version, "targets", json!({ "fetched_at": ts, "count": pairs.len() }))
+        self.set_status(version, "targets", json!({ "fetched_at": ts, "count": stored }))
             .await?;
-        tracing::info!(version, subtargets = pairs.len(), "target 列表已刷新");
-        Ok(pairs.len())
+        tracing::info!(version, subtargets = stored, "target 列表已刷新");
+        Ok(stored)
     }
 
     /// 库里有就用库里的，没有才抓
