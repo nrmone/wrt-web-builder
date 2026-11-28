@@ -34,6 +34,16 @@ async fn main() {
         tracing::warn!("IWRT_SSH_PASSWORD 未设置：P2 的构建功能连不上构建机（元数据功能不受影响）");
     }
 
+    // 前端在哪：release 构建是"二进制里有多少个文件"，debug 构建是"磁盘上 dist 里有多少个"
+    // （rust-embed 的 debug 模式运行时读盘，见 src/web.rs）。打这条是为了部署完能一眼确认
+    // "这个二进制里真的带了前端"，而不是等浏览器白屏再回头查。
+    let assets = iwrt_builder::web::asset_count();
+    if assets == 0 {
+        tracing::error!("内嵌前端里一个文件都没有：浏览器会拿到空白页。先跑 cd frontend && npm run build 再重编后端");
+    } else {
+        tracing::info!(assets, "前端静态资源已就绪（release=已内嵌进二进制，debug=运行时读磁盘上的 dist）");
+    }
+
     let db = match db::open_shared(&cfg.db_path()).await {
         Ok(d) => d,
         Err(e) => {

@@ -1,0 +1,60 @@
+# ImmortalWrt 固件构建工具 —— 部署（P4）
+#
+# 这个 compose **只跑本工具**。构建固件的那台机器（wrt-imagebuilder，SSH 2223）
+# 是另一台机器上的容器，故意不放进来做 depends_on：
+# 它不在同一台机器上也不在同一份 compose 里，硬绑只会让这边起不来时看不出来是谁的问题。
+# 连不上构建机的表现是页面「构建机体检」报 ssh_connect_failed，元数据功能不受影响。
+#
+# 用之前：cp .env.example .env，把 IWRT_SSH_PASSWORD 填上。
+
+name: iwrt-web-builder
+
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: iwrt-web-builder:0.1.0
+    container_name: iwrt-web-builder
+    restart: unless-stopped
+    ports:
+      - "8080:8080"        # 浏览器访问 http://<宿主机>:8080
+    volumes:
+      # 元数据库 + 第三方包缓存 + 最近 N 个固件产物都在这。
+      # 删掉这个目录等于清空构建历史与配方，别在升级时顺手删。
+      - ./data:/data
+    # 如果 ./data 在这台机器上写不进去（现象：启动日志里「数据库初始化失败，退出」），
+    # 按需覆盖运行用户，例如 Unraid 上常见的 99:100：
+    # user: "99:100"
+    environment:
+      IWRT_LISTEN: 0.0.0.0:8080
+      IWRT_DATA_DIR: /data
+
+      # ── 构建机（唯一必填项）──
+      # 口令缺失时 compose 直接拒绝启动并打印下面这句话，
+      # 而不是等到点「开始构建」才报 ssh_auth_failed —— 那离原因太远。
+      IWRT_SSH_HOST: ${IWRT_SSH_HOST:-builder.example}
+      IWRT_SSH_PORT: ${IWRT_SSH_PORT:-2223}
+      IWRT_SSH_USER: ${IWRT_SSH_USER:-builder}
+      IWRT_SSH_PASSWORD: ${IWRT_SSH_PASSWORD:?构建机口令没填：cp .env.example .env 再填 IWRT_SSH_PASSWORD}
+
+      # 构建机上的工作根目录与 ImageBuilder 缓存目录（一般不用改）
+      IWRT_SSH_WORKDIR: ${IWRT_SSH_WORKDIR:-/opt/wrtbuilder}
+      IWRT_IB_CACHE_DIR: ${IWRT_IB_CACHE_DIR:-/opt/wrtbuilder/ib}
+
+      # ── 官方源与缓存策略（都有可用默认值）──
+      # 换内网镜像只改这一项；用自签证书的话还要把 CA 放进运行镜像的信任库，见 README
+      IWRT_DOWNLOAD_BASE: ${IWRT_DOWNLOAD_BASE:-https://downloads.immortalwrt.org}
+      IWRT_AUTO_REFRESH: ${IWRT_AUTO_REFRESH:-1}
+      IWRT_REFRESH_HOURS: ${IWRT_REFRESH_HOURS:-6}
+      IWRT_SNAPSHOT_TTL_HOURS: ${IWRT_SNAPSHOT_TTL_HOURS:-24}
+      IWRT_KEEP_BUILD_ARTIFACTS: ${IWRT_KEEP_BUILD_ARTIFACTS:-10}
+      IWRT_IB_MAX_GB: ${IWRT_IB_MAX_GB:-20}
+
+      # 日志级别（tracing env-filter 语法）。排查构建机连接问题时用 debug
+      RUST_LOG: ${RUST_LOG:-info,reqwest=warn,hyper=warn}
+      # 连接构建机的超时（秒）
+      IWRT_SSH_CONNECT_TIMEOUT: ${IWRT_SSH_CONNECT_TIMEOUT:-15}
+      # 时区只影响容器内其它程序：本工具的日志时间戳固定是 UTC（tracing 默认），
+      # 看日志记得 +8。真要改日志时区得改代码，不是改这个变量。
+      TZ: ${TZ:-Asia/Shanghai}

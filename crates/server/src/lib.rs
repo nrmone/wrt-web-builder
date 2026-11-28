@@ -9,6 +9,7 @@
 //! - [`error`]   统一错误 → JSON
 //! - [`runner`]  在构建机上跑命令/传文件（本期只有 SSH 实现）
 //! - [`app`]     进程内共享状态 + JSON 响应辅助
+//! - [`web`]     内嵌的前端静态资源 + SPA fallback（P4）
 
 pub mod api;
 pub mod app;
@@ -19,3 +20,4 @@ pub mod error;
 pub mod meta;
 pub mod runner;
 pub mod spec;
+pub mod web;

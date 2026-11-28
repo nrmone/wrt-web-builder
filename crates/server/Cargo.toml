@@ -13,7 +13,9 @@ name = "iwrt-builder"
 path = "src/main.rs"
 
 [dependencies]
-salvo = { version = "1.2", features = ["logging", "catch-panic", "size-limiter", "serve-static", "sse"] }
+# serve-static 是 P1 给"内嵌前端"预留的，P4 走的是 rust-embed + 自写的 handler
+# （要按路径区分缓存策略、要做 SPA fallback，ServeDir 那套磁盘语义用不上），所以这里不再开
+salvo = { version = "1.2", features = ["logging", "catch-panic", "size-limiter", "sse"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "signal", "sync", "fs"] }
 # reqwest 0.13 已把默认 TLS 后端换成 rustls（default-tls = ["rustls"]），所以不用手写 rustls-tls
 reqwest = { version = "0.13", features = ["json", "gzip"] }
@@ -31,5 +33,6 @@ russh = "0.65"
 russh-sftp = "4"
 async-trait = "0.1.92"
 sha2 = "0.11.1"
+rust-embed = { version = "8.14.0", features = ["mime-guess", "interpolate-folder-path"] }
 
 [dev-dependencies]

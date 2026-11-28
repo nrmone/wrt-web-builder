@@ -1,0 +1,31 @@
+# 构建上下文瘦身 + 防泄漏（P4）
+#
+# 不写这个文件的后果：`docker build` 会把整个仓库（含 target/ 约 12 GB、data/ 里的固件、
+# node_modules、.git）当上下文打包发给 daemon —— 第一次构建会卡在 "Sending build context"
+# 好几分钟，而且 data/ 里可能有口令相关的历史。
+
+# Rust / Node 产物：镜像内部自己编，不带进来
+target/
+frontend/node_modules/
+frontend/dist/
+**/*.rs.bk
+
+# 运行时数据（数据库、第三方包缓存、构建出来的固件）
+data/
+
+# 版本库与本地会话状态
+.git/
+.pi/
+
+# 口令一律不进上下文：一旦 COPY 进镜像，就跟着镜像推到 registry，删提交也洗不掉
+.env
+.env.local
+.env.*.local
+# 模板本身无害，留着方便在容器里对照（虽然 Dockerfile 并没有 COPY 它）
+!.env.example
+
+# 走查截图与临时文件（e2e 的 .mjs 脚本留着，体积小且能复现验收）
+frontend/e2e/shots/
+*.log
+*.tmp
+.DS_Store
