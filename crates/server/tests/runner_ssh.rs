@@ -39,8 +39,6 @@ fn config(port: u16, password: &str) -> Option<SshConfig> {
         },
         user,
         password: password.into(),
-        workdir: "/opt/wrtbuilder".into(),
-        ib_cache_dir: "/opt/wrtbuilder/ib".into(),
         connect_timeout_secs: 15,
     })
 }
@@ -290,8 +288,6 @@ async fn wrong_password_reports_auth_not_connect() {
         port,
         user: "builder".into(),
         password: "definitely-not-the-password".into(),
-        workdir: "/opt/wrtbuilder".into(),
-        ib_cache_dir: "/opt/wrtbuilder/ib".into(),
         connect_timeout_secs: 15,
     });
     let err = bad_pw.exec("echo hi").await.expect_err("错口令必须报错");
@@ -308,8 +304,6 @@ async fn wrong_password_reports_auth_not_connect() {
         port: 2224, // 实测该端口在这台机器上没有监听
         user: "builder".into(),
         password: "whatever".into(),
-        workdir: "/opt/wrtbuilder".into(),
-        ib_cache_dir: "/opt/wrtbuilder/ib".into(),
         connect_timeout_secs: 10,
     });
     let err = bad_port.exec("echo hi").await.expect_err("错端口必须报错");

@@ -7,7 +7,10 @@ use iwrt_builder::app::{set_app, App};
 use iwrt_builder::config::Config;
 use iwrt_builder::db;
 use iwrt_builder::meta::MetaService;
+use iwrt_builder::config::BuilderMode;
+use iwrt_builder::runner::local::LocalRunner;
 use iwrt_builder::runner::ssh::SshRunner;
+use iwrt_builder::runner::Runner;
 
 /// 定时刷新间隔的下限，避免把 IWRT_REFRESH_HOURS 写成 0 变成死循环打官方站
 const MIN_REFRESH_HOURS: u64 = 1;
@@ -23,15 +26,28 @@ async fn main() {
         .init();
 
     let cfg = Config::from_env();
+    // 执行器按模式选：local 就在本容器里跑 make image，ssh 走另一台构建机（内部决策记录 05 Q1）
+    let runner: Arc<dyn Runner> = match cfg.builder_mode {
+        BuilderMode::Local => Arc::new(LocalRunner::new()),
+        BuilderMode::Ssh => Arc::new(SshRunner::new(cfg.ssh.clone())),
+    };
     tracing::info!(
         listen = %cfg.listen,
         data_dir = %cfg.data_dir.display(),
         download_base = %cfg.download_base,
-        builder = %format!("{}@{}:{}", cfg.ssh.user, cfg.ssh.host, cfg.ssh.port),
-        "启动 ImmortalWrt 固件构建工具（P1 元数据层 + P2 构建引擎）"
+        builder_mode = cfg.builder_mode.as_str(),
+        builder = %runner.display(),
+        workdir = %cfg.workdir,
+        ib_cache_dir = %cfg.ib_cache_dir,
+        build_jobs = cfg.build_jobs.map(|n| n.to_string()).unwrap_or_else(|| "nproc".into()),
+        "启动 ImmortalWrt 固件构建工具（元数据 + 构建引擎 + 内嵌前端）"
     );
-    if cfg.ssh.password.is_empty() {
-        tracing::warn!("IWRT_SSH_PASSWORD 未设置：P2 的构建功能连不上构建机（元数据功能不受影响）");
+    if cfg.builder_mode == BuilderMode::Ssh && cfg.ssh.password.is_empty() {
+        // 本机模式不需要口令；只有 ssh 模式缺口令才是"构建一定失败"，所以用 error 级别，
+        // 而不是等用户点"开始构建"才在日志里看到 ssh_auth_failed。
+        tracing::error!(
+            "IWRT_BUILDER_MODE=ssh 但 IWRT_SSH_PASSWORD 为空：构建会全部失败（体检会报 ssh_auth_failed）。要么填口令，要么改用 IWRT_BUILDER_MODE=local 让构建就在本容器里跑",
+        );
     }
 
     // 前端在哪：release 构建是"二进制里有多少个文件"，debug 构建是"磁盘上 dist 里有多少个"
@@ -58,7 +74,7 @@ async fn main() {
         meta,
         refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         prefetching: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        runner: Arc::new(SshRunner::new(cfg.ssh.clone())),
+        runner,
         envchecking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         buses: iwrt_builder::build::events::BusRegistry::new(),
         secrets: Arc::new(iwrt_builder::build::pipeline::SecretVault::new()),
@@ -97,7 +113,7 @@ async fn main() {
                 Err(e) => tracing::warn!("启动清理本地产物失败：{}", e.message()),
             }
             let limit = cfg2.ib_max_gb.saturating_mul(1024 * 1024 * 1024);
-            match iwrt_builder::build::retention::evict_ib(&runner2, &cfg2.ssh.ib_cache_dir, limit).await {
+            match iwrt_builder::build::retention::evict_ib(&*runner2, &cfg2.ib_cache_dir, limit).await {
                 Ok((deleted, freed)) if !deleted.is_empty() => {
                     tracing::info!(deleted = ?deleted, freed = iwrt_builder::runner::human_bytes(freed), "{}",
                         iwrt_builder::build::retention::describe_ib(&deleted, freed, freed));

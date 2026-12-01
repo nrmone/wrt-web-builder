@@ -204,6 +204,20 @@ impl BuildSpec {
                     format!("第三方包地址必须以 http:// 或 https:// 开头：{url}"),
                 );
             }
+            // 地址“形状”直接复用构建期的 [`crate::build::repo::safe_filename`]：
+            // 它的报错已经写清了“要填成什么样”，两份校验不可能说出不一样的人话。
+            // 不这样做的后果（实测 2026-11-30）：填了目录/发布页地址也能提交，
+            // 排队 → 下载 → 跑一分多钟才在 repo 阶段报 `repo_bad_url`，日志里根本看不出是地址填错。
+            if !url.is_empty() {
+                if let Err(e) = crate::build::repo::safe_filename(url) {
+                    let code = match e {
+                        // 后缀不支持单独一个 code：前端要能分辨“后缀不对”与“根本不是文件地址”
+                        crate::build::repo::RepoError::UnsupportedExt { .. } => "unsupported_suffix",
+                        _ => "bad_url_shape",
+                    };
+                    err(&format!("thirdparty[{i}].url"), code, e.to_string());
+                }
+            }
             if name.is_empty() && url.is_empty() {
                 c.warnings.push(Problem {
                     field: format!("thirdparty[{i}]"),
@@ -424,6 +438,52 @@ mod tests {
             "{:?}",
             c.errors
         );
+    }
+
+    /// 地址“根本不是个文件”要在提交时就拒（实测 2026-11-30 有人填了目录/发布页）。
+    /// 不拦的话：排队 → 下载 → 跑一分多钟才在 repo 阶段报 `repo_bad_url`，日志里看不出是地址填错。
+    #[test]
+    fn thirdparty_directory_or_release_page_is_rejected_at_submit() {
+        for (url, want_code) in [
+            ("https://downloads.example.com/packages/", "bad_url_shape"),
+            ("https://github.com/ddosify/ddns-go/releases", "unsupported_suffix"),
+            ("https://downloads.example.com", "bad_url_shape"),
+            ("https://x.example.com/tool.exe", "unsupported_suffix"),
+        ] {
+            let mut s = ok_spec();
+            s.thirdparty.push(ThirdParty {
+                name: "ddns-go".into(),
+                url: url.into(),
+                note: String::new(),
+            });
+            let c = s.check();
+            let hit = c.errors.iter().find(|e| e.field == "thirdparty[0].url");
+            let Some(e) = hit else {
+                panic!("{url} 应该被拒，实际 errors={:?}", c.errors);
+            };
+            assert_eq!(e.code, want_code, "{url} → {:?}", e);
+            // 报错要能告诉用户“该填成什么样”，而不是只说“不对”
+            assert!(e.message.contains("releases/download"), "{url} 的报错缺直链示例：{}", e.message);
+        }
+    }
+
+    /// 真直链不能误拒：归档和带 query 的地址都是实际用法。
+    #[test]
+    fn thirdparty_direct_links_still_pass() {
+        for url in [
+            "https://github.com/x/y/releases/download/v1.7.7/luci-app-ddns-go_1.7.7_aarch64_cortex-a53.apk",
+            "http://host/htop_3.3_mips_24kc.ipk",
+            "https://host/files.tar.gz?token=abc",
+        ] {
+            let mut s = ok_spec();
+            s.thirdparty.push(ThirdParty {
+                name: String::new(),
+                url: url.into(),
+                note: String::new(),
+            });
+            let c = s.check();
+            assert!(c.is_valid(), "{url} 不该报错：{:?}", c.errors);
+        }
     }
 
     #[test]

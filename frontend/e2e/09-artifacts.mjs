@@ -19,7 +19,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { BASE, focusShot, openPage, report, selectCombo, shot } from './helpers.mjs'
+import { BASE, focusShot, openPage, pageApiError, pageImport, report, selectCombo, shot } from './helpers.mjs'
 
 const API = process.env.E2E_API ?? 'http://127.0.0.1:8080'
 const VERSION = '25.12.2'
@@ -186,6 +186,12 @@ try {
     { row: ker, label: 'initramfs（官方原件）' },
   ]
   for (const { row, label } of targets) {
+    // 不写死"三件一定能点"：initramfs 那件是官方代抓，官方站此刻不让抓就 present=0、按钮不出现。
+    // 那是上游链路的问题，不该让整条走查卡在"等一个不存在的按钮"上（P4 实测遇到过一次）。
+    if (!(await page.locator(`[data-testid="artifact-download"][data-name="${row.name}"]`).count())) {
+      log(`（${label} 这次 present=0：官方代抓没成功或本次没产出，跳过 sha 对账，行内说明已在上面验过）`)
+      continue
+    }
     const dl = page.waitForEvent('download', { timeout: 120_000 })
     await page.locator(`[data-testid="artifact-download"][data-name="${row.name}"]`).click()
     const download = await dl
@@ -252,6 +258,8 @@ try {
   ok.v &= /保留策略/.test(prunedText) && prunedRows > 0 && prunedDisabled === prunedRows
     ? log(`产物已清理的构建（${pruned.id}）：横幅说明"记录与日志还在，要文件请重新构建"，${prunedDisabled}/${prunedRows} 行按钮全部置灰`)
     : fail(`已清理构建的提示不对：横幅="${prunedText.slice(0, 80)}" 行 ${prunedRows} 置灰 ${prunedDisabled}`)
+  // 面板顶上只会显示"已经回来的那一条"，所以等到它等于目标 id 才算切过去（新详情还在飞时不读）
+  await page.getByTestId('artifact-build-id').filter({ hasText: pruned.id }).waitFor({ timeout: 30_000 })
   ok.v &= (await page.getByTestId('artifact-build-id').innerText()).trim() === pruned.id
     ? log('?build=<id> 深链接能把产物区指向任意一条历史构建')
     : fail('?build= 深链接没生效')
@@ -261,23 +269,34 @@ try {
     : fail(`已清理构建的行内文案不统一：${JSON.stringify(prunedNotes).slice(0, 200)}`)
   await focusShot(page, 'artifact-panel', '09-artifact-pruned.png')
 
-  // ---------- 5. 真请求后端：非法名字 400 与 present=0 的 409，文案必须不同 ----------
-  const codes = await page.evaluate(async ({ id, name }) => {
-    const m = await import('/src/lib/artifacts.ts')
-    const grab = async (url) => {
+  // ---------- 5. 真请求后端：非法名字 400 与 present=0 的 404，文案必须不同 ----------
+  // 这里不 import 前端源模块：那只有 vite dev 才有 /src/**，对着二进制内嵌的产物会整条崩。
+  // 要验的是"后端三种下不了的情形给出不同状态码和不同说法"，直接在页面上打接口就够了；
+  // 有源模块时（dev）再顺手对一遍前端 fetchArtifact 抛出的形状是否同构。
+  const badUrl = `/api/builds/${buildId}/artifacts/..%2f..%2fetc%2fpasswd`
+  const codes = {
+    bad: await pageApiError(page, badUrl),
+    unknown: await pageApiError(page, `/api/builds/${buildId}/artifacts/nope.bin`),
+    // 这条构建的产物清单里没这个名字
+    missingRow: await pageApiError(page, `/api/builds/${buildId}/artifacts/immortalwrt-does-not-exist.bin`),
+  }
+  const artMod = await pageImport(page, '/src/lib/artifacts.ts')
+  if (artMod) {
+    const viaModule = await page.evaluate(async (url) => {
+      const m = await import('/src/lib/artifacts.ts')
       try {
         await m.fetchArtifact({ name: 'x', url })
         return { status: 200, message: '（下载成功）' }
       } catch (e) {
         return { status: e.status, code: e.code, message: e.message }
       }
-    }
-    return {
-      bad: await grab(`/api/builds/${id}/artifacts/..%2f..%2fetc%2fpasswd`),
-      unknown: await grab(`/api/builds/${id}/artifacts/nope.bin`),
-      missingRow: await grab(`/api/builds/${id}/artifacts/${name}`), // 这条构建的产物清单里没这个名字
-    }
-  }, { id: buildId, name: 'immortalwrt-does-not-exist.bin' })
+    }, badUrl)
+    ok.v &= viaModule.status === codes.bad.status && viaModule.message === codes.bad.message
+      ? log('前端 fetchArtifact 抛的 status/message 与裸请求一致（错误不用在前端二次翻译）')
+      : fail(`前端 fetchArtifact 与裸请求不一致：${JSON.stringify({ viaModule, bare: codes.bad }).slice(0, 240)}`)
+  } else {
+    log('（内嵌产物里没有 /src 源模块：fetchArtifact 那一层的比对只在 vite dev 下做，错误语义已直接对着后端验）')
+  }
 
   ok.v &= codes.bad.status === 400 && /不合法/.test(codes.bad.message)
     ? log(`非法名字（../）→ HTTP ${codes.bad.status}：${codes.bad.message}`)
@@ -290,36 +309,38 @@ try {
     : fail('400 和 404 的文案撞成同一句')
 
   // 保留策略那条 409 用真后端拿（已清理的历史构建）
-  const conflict = await page.evaluate(async (id) => {
-    const m = await import('/src/lib/artifacts.ts')
+  const prunedLiveUrl = await page.evaluate(async (id) => {
     const d = await fetch(`/api/builds/${id}`).then((r) => r.json())
-    const live = d.artifacts.find((a) => a.present)
-    try {
-      await m.fetchArtifact(live)
-      return { status: 200 }
-    } catch (e) {
-      return { status: e.status, code: e.code, message: e.message }
-    }
+    return d.artifacts.find((a) => a.present)?.url ?? null
   }, pruned.id)
+  const conflict = prunedLiveUrl
+    ? await pageApiError(page, prunedLiveUrl)
+    : { status: 0, message: '（这条历史构建连 present=1 的行都没有）' }
   ok.v &= conflict.status === 409 && /保留策略/.test(conflict.message)
     ? log(`已清理产物真去下载 → HTTP ${conflict.status}：${conflict.message}`)
     : fail(`已清理产物没拿到 409：${JSON.stringify(conflict).slice(0, 200)}`)
 
   // present=0 的两种 origin（官方没抓到 / 这次没产出）与 kind=other 必须是三句不同的话
-  const views = await page.evaluate(async () => {
-    const m = await import('/src/lib/artifacts.ts')
-    const base = { filesystem: '', size: 1, sha256: '', present: false, url: '/x' }
-    return {
-      officialMiss: m.artifactView({ ...base, name: 'o.bin', kind: 'kernel', origin: 'official' }, true),
-      buildMiss: m.artifactView({ ...base, name: 'b.bin', kind: 'sysupgrade', origin: 'build' }, true),
-      extra: m.artifactView({ ...base, name: 'sha256sums', kind: 'other', origin: 'build' }, true),
-      pruned: m.artifactView({ ...base, name: 'p.bin', kind: 'sysupgrade', origin: 'build' }, false),
-    }
-  })
-  const notes4 = [views.officialMiss.note, views.buildMiss.note, views.extra.note, views.pruned.note]
-  ok.v &= new Set(notes4).size === 4 && notes4.every((t) => t && !t.includes('下载失败')) && notes4.every((v) => views && v)
-    ? log(`present=0 / 已清理 四种情形各有各的说法：${notes4.map((t) => t.slice(0, 14) + '…').join(' | ')}`)
-    : fail(`"下不了"的文案被合并了：${JSON.stringify(notes4).slice(0, 300)}`)
+  // 这一段调的是前端自己的 artifactView，只有 vite dev 能 import 到源模块；
+  // 内嵌产物下跳过，但页面上每一行的行内文案已按真构建逐行验过（上面几步）。
+  if (artMod) {
+    const views = await page.evaluate(async () => {
+      const m = await import('/src/lib/artifacts.ts')
+      const base = { filesystem: '', size: 1, sha256: '', present: false, url: '/x' }
+      return {
+        officialMiss: m.artifactView({ ...base, name: 'o.bin', kind: 'kernel', origin: 'official' }, true),
+        buildMiss: m.artifactView({ ...base, name: 'b.bin', kind: 'sysupgrade', origin: 'build' }, true),
+        extra: m.artifactView({ ...base, name: 'sha256sums', kind: 'other', origin: 'build' }, true),
+        pruned: m.artifactView({ ...base, name: 'p.bin', kind: 'sysupgrade', origin: 'build' }, false),
+      }
+    })
+    const notes4 = [views.officialMiss.note, views.buildMiss.note, views.extra.note, views.pruned.note]
+    ok.v &= new Set(notes4).size === 4 && notes4.every((t) => t && !t.includes('下载失败'))
+      ? log(`present=0 / 已清理 四种情形各有各的说法：${notes4.map((t) => t.slice(0, 14) + '…').join(' | ')}`)
+      : fail(`"下不了"的文案被合并了：${JSON.stringify(notes4).slice(0, 300)}`)
+  } else {
+    log('（内嵌产物：artifactView 的四种文案比对只在 vite dev 下做，页面上真构建的行内文案已逐行验过）')
+  }
 
   // ---------- 6. 兜底：页面加载之后文件才没了（按钮还亮着）→ 前端要把后端原文显示出来 ----------
   // 只拦截这一条 URL，用后端真实的 409 响应体；不改后端、不动 data/builds 目录。

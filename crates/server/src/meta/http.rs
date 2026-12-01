@@ -154,11 +154,35 @@ impl Http {
 
     /// 探一个文件在不在（给"先试 Packages.manifest，404 再试 index.json"用）
     pub async fn head_len(&self, path: &str) -> Option<u64> {
+        let (len, _) = self.head_meta(path).await;
+        len
+    }
+
+    /// HEAD 同时拿 `Content-Length` 与 `Last-Modified`。
+    /// 后者对官方下载站（静态目录）就是那份文件的**构建时间**，用来判断
+    /// target 索引与 arch 索引是不是同一次构建出来的（见 [`crate::build::index_fresh`]）。
+    pub async fn head_meta(&self, path: &str) -> (Option<u64>, Option<chrono::DateTime<chrono::Utc>>) {
         let url = self.url(path);
-        match self.client.head(&url).send().await {
-            Ok(r) if r.status().is_success() => r.headers().get("content-length").and_then(|v| v.to_str().ok())?.parse().ok(),
-            _ => None,
-        }
+        let resp = match self.client.head(&url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            _ => return (None, None),
+        };
+        let len = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok());
+        let mtime = resp
+            .headers()
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_http_date);
+        (len, mtime)
+    }
+
+    /// 探一个索引文件的 `Last-Modified`（拿不到返回 None，镜像站不给这个头时就只能跳过）。
+    pub async fn head_modified(&self, path: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.head_meta(path).await.1
     }
 
     /// 探存在性（不区分原因，只回答"能不能拿到"）
@@ -168,9 +192,38 @@ impl Http {
     }
 }
 
+/// HTTP 日期（RFC 7231 IMF-fixdate）→ `DateTime<Utc>`。
+/// 先试 `rfc2822`（nginx 默认就是这种），再兜几种少前导零 / 时区写法。
+/// 解析不了就返回 None —— 宁可跳过这项判断，也不要拿一个猜的日期去警告用户。
+pub fn parse_http_date(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::{DateTime, Utc};
+    let s = s.trim();
+    if let Ok(d) = DateTime::parse_from_rfc2822(s) {
+        return Some(d.with_timezone(&Utc));
+    }
+    for fmt in ["%a, %d %b %Y %H:%M:%S %Z", "%a, %d %b %Y %H:%M:%S GMT", "%A, %d-%b-%Y %H:%M:%S %Z"] {
+        if let Ok(d) = DateTime::parse_from_str(s, fmt) {
+            return Some(d.with_timezone(&Utc));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_dates_parse_the_headers_servers_actually_send() {
+        // nginx（downloads.immortalwrt.org 实测原样）
+        let a = parse_http_date("Tue, 17 Nov 2026 14:36:39 GMT").expect("nginx 日期解析不了");
+        assert_eq!(a.format("%Y-%m-%d").to_string(), "2026-11-17");
+        // 没有前导零 + 数字时区
+        let b = parse_http_date("Mon, 26 Oct 2026 17:11:39 +0800").expect("带时区的日期解析不了");
+        assert_eq!(b.format("%Y-%m-%d").to_string(), "2026-10-26");
+        // 认不出的写法只能返回 None，不能猜
+        assert!(parse_http_date("昨天").is_none());
+    }
 
     #[test]
     fn url_join_never_double_slash() {

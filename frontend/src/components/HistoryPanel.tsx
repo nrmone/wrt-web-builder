@@ -98,8 +98,11 @@ export function HistoryPanel({ openId, onOpen, liveId }: { openId: string | null
           </p>
         ) : null}
 
-        {/* 表格下面放完整回放：把 SSE 组件塞进表格单元格会把表格挤烂 */}
-        {openId ? <HistoryWatch buildId={openId} live={openId === liveId} /> : null}
+        {/* 表格下面放完整回放：把 SSE 组件塞进表格单元格会把表格挤烂。
+            key={openId} 是必须的：换一条历史时组件位置没变，React 会复用同一个实例，
+            于是新详情还在飞、日志流还没接上，屏幕上仍是**上一条**的日志行（实测 313 行的那条
+            一瞬间显示的是上一条刚跑完的 357 行）。不 remount 就会让用户把上一条的日志当成这条的。 */}
+        {openId ? <HistoryWatch key={openId} buildId={openId} live={openId === liveId} /> : null}
       </CardContent>
     </Card>
   )

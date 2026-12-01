@@ -18,13 +18,15 @@ fn cfg(data: &Path, keep: usize) -> Config {
         snapshots_ttl_hours: 24,
         keep_build_artifacts: keep,
         ib_max_gb: 20,
+        builder_mode: iwrt_builder::config::BuilderMode::Ssh,
+        workdir: "/opt/wrtbuilder".into(),
+        ib_cache_dir: "/opt/wrtbuilder/ib".into(),
+        build_jobs: None,
         ssh: SshConfig {
             host: "127.0.0.1".into(),
             port: 2223,
             user: "builder".into(),
             password: String::new(),
-            workdir: "/opt/wrtbuilder".into(),
-            ib_cache_dir: "/opt/wrtbuilder/ib".into(),
             connect_timeout_secs: 5,
         },
     }

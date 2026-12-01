@@ -25,7 +25,6 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::error::ApiError;
 use crate::meta::http::Http;
-use crate::runner::ssh::SshRunner;
 use crate::runner::{human_bytes, Runner, TransferProgress};
 use crate::spec::sh_quote;
 
@@ -177,12 +176,12 @@ pub fn align(official: &[OfficialImage], produced: &[Produced], out_dir: &str) -
     plan
 }
 
-pub async fn out_dir_exists(runner: &SshRunner, dir: &str) -> Result<bool, ArtifactError> {
+pub async fn out_dir_exists(runner: &dyn Runner, dir: &str) -> Result<bool, ArtifactError> {
     Ok(runner.remote_exists(dir).await?)
 }
 
 /// 列出 BIN_DIR 里的普通文件（名字 + 字节数）。
-pub async fn list_dir(runner: &SshRunner, dir: &str) -> Result<Vec<Produced>, ArtifactError> {
+pub async fn list_dir(runner: &dyn Runner, dir: &str) -> Result<Vec<Produced>, ArtifactError> {
     // -printf '%s\t%p\0'：用 NUL 分隔，文件名里有空格也不会拆错
     let cmd = format!(
         "find {} -maxdepth 1 -type f -printf '%s\\t%p\\0' 2>/dev/null",
@@ -212,7 +211,7 @@ pub async fn list_dir(runner: &SshRunner, dir: &str) -> Result<Vec<Produced>, Ar
 }
 
 /// 在构建机上算 sha256（大文件不回传前算，省一次往返）。
-pub async fn sha256(runner: &SshRunner, path: &str) -> Result<String, ArtifactError> {
+pub async fn sha256(runner: &dyn Runner, path: &str) -> Result<String, ArtifactError> {
     let out = runner
         .exec(&format!("sha256sum {}", sh_quote(path)))
         .await
@@ -269,7 +268,7 @@ pub fn local_path(cfg: &Config, build_id: &str, name: &str) -> PathBuf {
 /// 不该把几十 MB 再拉一遍。
 pub async fn fetch(
     cfg: &Config,
-    runner: &SshRunner,
+    runner: &dyn Runner,
     build_id: &str,
     rows: &mut [Row],
     // Arc 而不是 &dyn：进度要边下边推，得把 sink 交给一个并发任务（tokio::spawn 要求 'static）
@@ -316,7 +315,7 @@ pub async fn fetch(
         if !row.sha256.is_empty() && got != row.sha256 {
             return Err(ArtifactError::Fetch {
                 file: row.name.clone(),
-                reason: format!("回传后本地 sha256 与构建机不一致（构建机 {}，本地 {got}）", row.sha256),
+                reason: format!("回传后本地 sha256 与产物记录不一致（记录 {expected}，本地 {got}）", expected = row.sha256),
             });
         }
         row.sha256 = got;
@@ -635,13 +634,15 @@ mod tests {
             snapshots_ttl_hours: 6,
             keep_build_artifacts: 10,
             ib_max_gb: 20,
+            builder_mode: crate::config::BuilderMode::Ssh,
+            workdir: "/tmp/nobody".into(),
+            ib_cache_dir: "/tmp/nobody/ib".into(),
+            build_jobs: None,
             ssh: crate::config::SshConfig {
                 host: "127.0.0.1".into(),
                 port: 22,
                 user: "nobody".into(),
                 password: String::new(),
-                workdir: "/tmp/nobody".into(),
-                ib_cache_dir: "/tmp/nobody/ib".into(),
                 connect_timeout_secs: 5,
             },
         }

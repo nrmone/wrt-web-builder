@@ -37,6 +37,10 @@ fn env_cfg() -> Option<(Config, SshRunner)> {
         snapshots_ttl_hours: 24,
         keep_build_artifacts: 10,
         ib_max_gb: 20,
+        builder_mode: iwrt_builder::config::BuilderMode::Ssh,
+        workdir: "/opt/wrtbuilder".into(),
+        ib_cache_dir: "/opt/wrtbuilder/ib".into(),
+        build_jobs: None,
         ssh: SshConfig {
             host,
             port: std::env::var("IWRT_SSH_PORT")
@@ -45,8 +49,6 @@ fn env_cfg() -> Option<(Config, SshRunner)> {
                 .unwrap_or(2223),
             user: std::env::var("IWRT_SSH_USER").unwrap_or_else(|_| "builder".into()),
             password,
-            workdir: "/opt/wrtbuilder".into(),
-            ib_cache_dir: "/opt/wrtbuilder/ib".into(),
             connect_timeout_secs: 15,
         },
     };
@@ -179,10 +181,10 @@ async fn cold_download_reports_mb_percent_then_second_call_reuses() {
     // 删掉本组合缓存，强制走"真下载"路径 —— 成功标准 5 要看的就是这条
     let dir = format!(
         "{}/{}",
-        cfg.ssh.ib_cache_dir,
+        cfg.ib_cache_dir,
         toolchain::ib_key("25.12.2", "ath79", "generic")
     );
-    runner.rm_rf(&dir, &cfg.ssh.workdir).await.unwrap();
+    runner.rm_rf(&dir, &cfg.workdir).await.unwrap();
 
     let first = CollectProgress::default();
     let t0 = Instant::now();

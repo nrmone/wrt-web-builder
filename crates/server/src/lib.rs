@@ -7,7 +7,7 @@
 //! - [`api`]     salvo handler
 //! - [`spec`]    构建配置（配方与构建共用同一结构）
 //! - [`error`]   统一错误 → JSON
-//! - [`runner`]  在构建机上跑命令/传文件（本期只有 SSH 实现）
+//! - [`runner`]  跑命令/传文件的抽象：本机（`local`）与 SSH 远程（`ssh`）两种实现
 //! - [`app`]     进程内共享状态 + JSON 响应辅助
 //! - [`web`]     内嵌的前端静态资源 + SPA fallback（P4）
 

@@ -26,14 +26,13 @@ use rusqlite::params;
 use serde_json::{json, Value};
 
 use crate::build::warn;
-use crate::build::{artifact, envcheck, events, queue, retention, Bridge, Tee, Level, Progress};
+use crate::build::{artifact, envcheck, events, index_fresh, queue, retention, Bridge, Tee, Level, Progress};
 use crate::build::events::EventBus;
 use crate::build::{overlay, repo, toolchain};
-use crate::config::Config;
+use crate::config::{BuilderMode, Config};
 use crate::db::Db;
 use crate::meta::http::Http;
 use crate::meta::MetaService;
-use crate::runner::ssh::SshRunner;
 use crate::runner::{human_bytes, is_known_noise, RunError, Runner};
 use crate::spec::{sh_quote, BuildSpec};
 
@@ -68,16 +67,34 @@ pub fn provides(manifest: &[String], want: &str) -> bool {
     })
 }
 
+/// "依赖解不开"的特征（apk 与 opkg 两种写法）。
+///
+/// 为什么要单独列一类：这类报错**一行没有信息量**。apk 只说 `ERROR: unable to select packages:`，
+/// 缺哪个包、谁要它，全在接下来缩进的几行里。实测 snapshots/airoha/an7583 那次（2026-11-30）：
+/// 这三行一个老特征都没命中，`first_problem_line` 退化到挑中记账行
+/// `make[2]: *** [Makefile:266: package_install] Error 5`，用户看到的就只有 `Error 5`。
+const SOLVER_MARKS: &[&str] = &[
+    "unable to select packages", // apk 3.x（25.12 / snapshots）实测写法
+    "no such package",           // apk 的下一行：`libubox20261103 (no such package):`
+    "pkg_hash_check_unresolved", // opkg（24.10）同类写法：`cannot find dependency libubox...`
+    "satisfy_dependencies_for",  // opkg：`Cannot satisfy the following dependencies for ...`
+    "unable to satisfy",
+];
+
 /// 从 `make image` 的输出里挑"第一条真正的报错"。
 ///
 /// 为什么要挑：make 的输出末尾通常是 `make: *** [Makefile:337: image] Error 2` 这种
 /// 记账行，看的人只知道"挂了"。真正的根因在它上面几行（比如 opkg 下载失败的具体 URL）。
 /// 按出现顺序取第一条命中的，因为越靠前越接近根因。
+///
+/// 命中 [`SOLVER_MARKS`] 时返回**一整段**（标题行 + 后面的依赖行，最多 8 行）：
+/// 只给 `ERROR: unable to select packages:` 等于什么也没说，必须带上"缺哪个包、谁依赖它"。
 pub fn first_problem_line(lines: &[String]) -> String {
     // 不含 "Collected errors:"：那是 opkg 的小标题，本身没信息量，它下面那行才有
     const MARKS: &[&str] = &[
         "Failed to download",
         "wget returned",
+        "wget: exited with error",
         "Cannot install",
         "opkg_",
         "No space left",
@@ -86,6 +103,7 @@ pub fn first_problem_line(lines: &[String]) -> String {
         "Could not resolve host",
         "error:",
         "Error:",
+        "ERROR:",
         "*** [",
         "No rule to make target",
         "not found",
@@ -93,10 +111,13 @@ pub fn first_problem_line(lines: &[String]) -> String {
         "invalid",
         "Invalid",
     ];
-    for l in lines {
+    for (i, l) in lines.iter().enumerate() {
         let t = l.trim();
         if t.is_empty() || is_known_noise(t) || t.starts_with("Downloading ") || t.starts_with("Signature check") {
             continue;
+        }
+        if let Some(block) = solver_block(lines, i) {
+            return block;
         }
         if MARKS.iter().any(|m| t.contains(m)) {
             return t.to_string();
@@ -105,8 +126,32 @@ pub fn first_problem_line(lines: &[String]) -> String {
     // 一条特征都没命中：退而求其次给最后一行非空输出，并说明这是兜底
     match lines.iter().rev().find(|l| !l.trim().is_empty() && !is_known_noise(l.trim())) {
         Some(l) => format!("（没认出典型报错特征，下面是输出的最后一行）{}", l.trim()),
-        None => "make 没有任何输出就退出了（可能是构建机磁盘满或进程被杀），请看 /opt/wrtbuilder 下的日志".to_string(),
+        None => "make 没有任何输出就退出了（可能是磁盘满、内存不够把进程杀了，或工具链解压失败）".to_string(),
     }
+}
+
+/// 依赖解不开的报错块，最多 8 行。段尾判定：碰到 make 记账行或新的 `ERROR:` 就停，
+/// 免得把后面无关的记账行也塞进给用户的那段。
+fn solver_block(lines: &[String], from: usize) -> Option<String> {
+    const MAX_LINES: usize = 8;
+    let head = lines.get(from)?.trim();
+    if !SOLVER_MARKS.iter().any(|m| head.contains(m)) {
+        return None;
+    }
+    let mut out = vec![head.to_string()];
+    for l in lines[from + 1..].iter() {
+        let t = l.trim();
+        if out.len() >= MAX_LINES {
+            break;
+        }
+        // make 的记账行、`make[1]: Leaving`、空行都不算内容；
+        // 第二个 `ERROR:` 说明这段已经结束（apk 会连续报好几类问题）
+        if t.is_empty() || t.starts_with("make") || t.starts_with("*** [") || t.contains("ERROR:") {
+            break;
+        }
+        out.push(t.to_string());
+    }
+    Some(out.join("\n"))
 }
 
 /// 这次失败像不像"重跑一次就好"的网络问题。命中就返回那句特征原文（要进日志给用户看）。
@@ -131,6 +176,240 @@ pub fn transient_signal(lines: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+/// `make image` 失败怎么归类。三种处置方式完全不同，所以先分类再报错。
+#[derive(Debug)]
+pub enum ImageFailure {
+    /// 依赖解不开：重跑一次结果一模一样，要用户改包名/版本
+    Solver(SolverFailure),
+    /// 网络抖动：原样重跑一次往往就好
+    Transient(String),
+    /// 认不出来：把第一条报错原样交给用户
+    Plain,
+}
+
+/// 判定顺序有实测原因：apk **连官方包索引都没拉到**时（`WARNING: updating and opening …：unexpected end of file`），
+/// 输出里同样是一大片 `(no such package)`，看起来像"你加的包不存在"。
+/// 先判依赖就会把一次下载抖动报成配置错误，并且不会自动重试（第一轮本机实测就是这条）。
+/// 自证一行有多长留多长（URL 本身就可能 100+ 字符），超出就掐掉尾巴加省略号。
+fn clip_probe_line(line: &str, max: usize) -> String {
+    if line.chars().count() <= max {
+        return line.to_string();
+    }
+    let mut head: String = line.chars().take(max).collect();
+    head.push('…');
+    head
+}
+
+/// wget 读不到 `WGETRC` 时的报错特征。措辞是实测出来的（GNU Wget 1.21.3：
+/// `wget: WGETRC points to <路径>, which couldn't be accessed because of error: Permission denied.`），
+/// 不是猜的。这条必须单独认，否则它会被几百行 apk 警告埋掉，最后只剩一句"make image 失败（退出码 2）"，
+/// 而真正要修的是目录属主/权限。
+const WGETRC_SIG: &str = "WGETRC points to";
+
+fn wgetrc_problem(lines: &[String]) -> Option<String> {
+    lines.iter().find(|l| l.contains(WGETRC_SIG)).cloned()
+}
+
+fn wgetrc_fail(line: &str, code: i32) -> Fail {
+    Fail::new(
+        STAGE_IMAGE,
+        "wgetrc_unreadable",
+        format!(
+            "make 里调用的 wget 读不到我们写的 WGETRC 配置文件（退出码 {code}）：\n{line}\n\
+                这条会连锁：wget 直接失败 → apk 拿不到索引（`unexpected end of file`）→ 所有包显示“不存在” → 看起来像网络问题。\
+                实测原因：`make image` 里 apk 的取包助手跑在 ImageBuilder 的 fakeroot 里（自认为是 uid 0），那个状态下的 wget 读不动 0600 的配置文件。\
+                本仓库已改成用 0644 写这个文件（`Runner::write_public`）；若仍出现，看日志里 `wgetrc 就位` 那行的权限位与 euid。"
+        ),
+    )
+}
+
+/// 跑 `make image` 之前自己先看一眼 wgetrc：在不在、这个身份读不读得动、执行身份是谁。
+/// 多这一次 exec 换到的是"错误当场命名"，而不是等 make 跑完几百行才发现。
+fn wgetrc_probe_command(path: &str) -> String {
+    format!(
+        "ls -l {} 2>&1; test -r {} && echo IWRT_READABLE || echo IWRT_NOT_READABLE; \
+         printf 'euid=%s egid=%s' \"$(id -u)\" \"$(id -g)\"",
+        sh_quote(path),
+        sh_quote(path)
+    )
+}
+
+/// `IWRT_READABLE` 与 `IWRT_NOT_READABLE` 只差一个 `NOT`，所以判的是完整 token。
+fn probe_says_readable(out: &str) -> bool {
+    out.split_whitespace().any(|t| t == "IWRT_READABLE")
+}
+
+/// 网络抖动重试前等多久。太短（原来的"立刻再跑一次"）等于没等：官方站/CDN 的抖动一般几秒到几十秒。
+const RETRY_DELAY_SECS: u64 = 10;
+/// 第二次重试等更久一点（第三次已经是"最后一次机会"，等 10 s 不够换一个新边缘节点）。
+const RETRY_DELAY_SECS2: u64 = 30;
+/// 一次 `make image` 低于这个耗时就算"挂在开头"（拉索引阶段），重试算便宜。
+const FAST_FAIL_SECS: u64 = 120;
+
+/// 对 `<IB>/repositories` 里每个地址做一次 curl 自证的命令。
+/// `%{http_code} %{size_download} %{time_total}`：000 = 连不上/解析不了，
+/// 200 但 size_download 明显偏小 = 中途断，正常 = 地址没问题（那就是 apk 的取法问题）。
+fn repos_probe_command(repos_file: &str) -> String {
+    format!(
+        "while read -r u; do [ -n \"$u\" ] || continue; \
+         printf '%s -> %s\\n' \"$u\" \"$(curl -s -o /dev/null -m 25 -w '%{{http_code}} %{{size_download}}B %{{time_total}}s' \"$u\" 2>&1)\"; \
+         done < {} 2>&1",
+        sh_quote(repos_file)
+    )
+}
+
+pub fn classify_image_failure(lines: &[String], requested: &[String]) -> ImageFailure {
+    if let Some(sig) = transient_signal(lines) {
+        return ImageFailure::Transient(sig);
+    }
+    match solver_failure(lines, requested) {
+        Some(f) => ImageFailure::Solver(f),
+        None => ImageFailure::Plain,
+    }
+}
+
+/// 依赖解不开的结构化结果（从 `make image` 输出里抽出来）。
+///
+/// 为什么要拆成结构体而不只给一段文本：这三类信息的**处置方式不同** ——
+/// 缺的包如果是用户自己加的，那是“这个包在这个版本下不存在”；
+/// 如果是机型默认包（`procd-ujail`、`mtd`），那是上游快照仓库自己对不上，用户改不了。
+/// 不分开的话两种情况只能给同一句“装不上”，用户会去改一个本来没错的包名。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SolverFailure {
+    /// 缺的包（按出现顺序、去重）
+    pub missing: Vec<String>,
+    /// 依赖它们的包（已去掉版本号）
+    pub required_by: Vec<String>,
+    /// `required_by` 里“是用户主动加的”那部分（官方可选包 + 第三方包）
+    pub requested_involved: Vec<String>,
+    /// 给用户看的原文那一段
+    pub block: String,
+}
+
+impl SolverFailure {
+    /// 是不是“全是机型默认包在挂”——也就是用户改包名也修不好的那种。
+    pub fn only_factory_packages(&self) -> bool {
+        self.requested_involved.is_empty()
+    }
+}
+
+/// 从 `make image` 输出里认出“依赖解不开”并把缺什么、谁依赖它抽出来。
+/// `requested` 是用户选的官方包 + 第三方包名（用来判定“这不是你加的包”）。
+///
+/// 不靠正则 crate，只靠两个包管理器各自固定的写法（都是实测原文）：
+/// - apk 3.x：`ERROR: unable to select packages:` / `  libubox20261103 (no such package):` /
+///   `    required by: procd-ujail-2026.11.03~fb611687-r2[libubox20261103]`（后续行只是缩进对齐）
+/// - opkg：` * pkg_hash_check_unresolved: cannot find dependency libubox20240329 for block-mount` /
+///   ` * satisfy_dependencies_for: Cannot satisfy the following dependencies for automount:`
+pub fn solver_failure(lines: &[String], requested: &[String]) -> Option<SolverFailure> {
+    let head = lines.iter().position(|l| SOLVER_MARKS.iter().any(|m| l.contains(m)))?;
+    let block = solver_block(lines, head)?;
+
+    let mut missing: Vec<String> = Vec::new();
+    let mut required_by: Vec<String> = Vec::new();
+    // apk 把多个依赖方写成多行：第一行带 `required by:`，后面的只缩进对齐。
+    // 不记这个状态就会漏掉后面的（实测 `mtd-29[libubox20261103]` 就是这么没的）。
+    let mut in_required_by = false;
+    // 扫描整段（包括标题后面的部分），碰到 make 记账行就停
+    for l in lines[head..].iter().take_while(|l| !l.trim().starts_with("make")) {
+        let t = l.trim();
+        // apk：“缺的包名”在这一行开头
+        if t.contains("(no such package)") {
+            push_unique(&mut missing, t.split_whitespace().next().unwrap_or("").trim_matches(':'));
+            in_required_by = false;
+            continue;
+        }
+        // apk：“谁要它”在 `required by:` 后面，后面可能跟好几个（每个一行）
+        if let Some(rest) = t.strip_prefix("required by:").or_else(|| t.split_once("required by:").map(|(_, r)| r)) {
+            in_required_by = true;
+            for tok in rest.split_whitespace() {
+                let name = tok.split('[').next().unwrap_or(tok);
+                push_unique(&mut required_by, &strip_pkg_version(name));
+            }
+            continue;
+        }
+        if in_required_by && t.contains('[') {
+            for tok in t.split_whitespace() {
+                let name = tok.split('[').next().unwrap_or(tok);
+                push_unique(&mut required_by, &strip_pkg_version(name));
+            }
+            continue;
+        }
+        in_required_by = false;
+        // opkg：一行里同时有缺的包与依赖方
+        if let Some(rest) = t.split_once("cannot find dependency ").map(|(_, r)| r) {
+            if let Some((dep, user)) = rest.split_once(" for ") {
+                push_unique(&mut missing, dep.trim().trim_end_matches('.'));
+                push_unique(&mut required_by, &strip_pkg_version(user.trim().trim_end_matches('.')));
+            }
+        }
+        // opkg：“Cannot satisfy the following dependencies for X:” → 依赖方是 X，
+        // 下面几行 ` * NAME`（不带冒号、不带下划线）就是缺的包
+        if let Some(user) = t
+            .split_once("dependencies for ")
+            .map(|(_, r)| r.trim().trim_end_matches(':'))
+        {
+            push_unique(&mut required_by, &strip_pkg_version(user));
+        } else if t.starts_with("* ") && !t.contains(':') && !t.contains('_') {
+            push_unique(&mut missing, t[2..].trim());
+        }
+    }
+
+    if missing.is_empty() && required_by.is_empty() {
+        return None;
+    }
+    let requested_involved = required_by
+        .iter()
+        .filter(|pkg| provides(requested, pkg) || requested.iter().any(|r| r == *pkg))
+        .cloned()
+        .collect();
+    Some(SolverFailure { missing, required_by, requested_involved, block })
+}
+
+/// `procd-ujail-2026.11.03~fb611687-r2` → `procd-ujail`；`mtd-29` → `mtd`；`libc` 不动。
+/// 划分点只能是“减号紧跟数字”：按第一个减号切会把 `procd-ujail` 自身切碎。
+fn strip_pkg_version(s: &str) -> String {
+    let bytes = s.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'-' && bytes.get(i + 1).is_some_and(|n| n.is_ascii_digit()) {
+            return s[..i].to_string();
+        }
+    }
+    s.to_string()
+}
+
+fn push_unique(v: &mut Vec<String>, s: &str) {
+    let s = s.trim();
+    if !s.is_empty() && !v.iter().any(|x| x == s) {
+        v.push(s.to_string());
+    }
+}
+
+/// “依赖解不开”的结论部分（接在报错块后面）。
+///
+/// 关键区分：挂的是**机型默认包**（`procd-ujail`、`mtd` 这种）还是**用户自己加的包**。
+/// 前者是上游官方仓库自己对不上，用户改包名、重试都没用（实测重试也是同样报错），
+/// 不说清楚的话他会去改一个本来没错的配置。
+/// `freshness` 是 [`super::index_fresh`] 测到的两个包索引日期，有就一并写进去（第 6 步接上）。
+pub fn solver_conclusion(f: &SolverFailure, freshness: Option<&str>) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("缺的包：{}", f.missing.join("、")));
+    if !f.required_by.is_empty() {
+        out.push_str(&format!("；依赖它们的是：{}", f.required_by.join("、")));
+    }
+    out.push('\n');
+    if f.only_factory_packages() {
+        out.push_str("这些是机型默认包，不是你加的包 —— 它们在官方仓库里依赖的库在包索引里不存在，属于上游仓库自己对不上（重跑不会变好，改包名也修不了）。");
+    } else {
+        out.push_str(&format!("这里涉及你加的包：{} —— 先确认这些包在该版本下真的存在。", f.requested_involved.join("、")));
+    }
+    if let Some(fresh) = freshness {
+        out.push('\n');
+        out.push_str(fresh);
+    }
+    out
 }
 
 /// 一次构建要用的"不能落库的输入"（root 明文、PPPoE 口令、WiFi 密钥）放这儿。
@@ -201,7 +480,7 @@ pub struct BuildJob {
     pub cfg: Config,
     pub db: Db,
     pub meta: Arc<MetaService>,
-    pub runner: Arc<SshRunner>,
+    pub runner: Arc<dyn Runner>,
     pub buses: events::BusRegistry,
     pub secrets: Arc<SecretVault>,
 }
@@ -288,9 +567,9 @@ impl BuildJob {
             Err(e) => r.lines.push(format!("[retention_local_failed] 本地产物保留策略没跑成：{}", e.message())),
         }
         let limit = self.cfg.ib_max_gb.saturating_mul(1024 * 1024 * 1024);
-        match retention::evict_ib(&self.runner, &self.cfg.ssh.ib_cache_dir, limit).await {
+        match retention::evict_ib(&*self.runner, &self.cfg.ib_cache_dir, limit).await {
             Ok((deleted, freed)) if !deleted.is_empty() => {
-                let total = retention::ib_total(&self.runner, &self.cfg.ssh.ib_cache_dir)
+                let total = retention::ib_total(&*self.runner, &self.cfg.ib_cache_dir)
                     .await
                     .unwrap_or(freed);
                 r.lines.push(retention::describe_ib(&deleted, freed, total.max(freed)));
@@ -344,12 +623,21 @@ impl BuildJob {
         cleanup: &mut Cleanup,
         started: std::time::Instant,
     ) -> Result<Value, Fail> {
-        let build_dir = format!("{}/builds/{}", self.cfg.ssh.workdir.trim_end_matches('/'), build_id);
+        let build_dir = format!("{}/builds/{}", self.cfg.workdir.trim_end_matches('/'), build_id);
         cleanup.build_dir = Some(build_dir.clone());
 
         // ── 1. 体检 ────────────────────────────────────────────────
-        self.enter(build_id, bus, STAGE_ENV, "开始构建（先体检构建机）").await?;
-        let report = envcheck::run(&self.cfg, &self.runner).await;
+        self.enter(build_id, bus, STAGE_ENV, &format!("开始构建（先体检{where_}）", where_ = BuilderMode::where_label(self.cfg.builder_mode))).await?;
+        // 官方包索引预检：必须在下载工具链**之前**。那一步最贵（实测 47.9 MB，慢线 40 分钟起），
+        // 而两侧索引不同期几乎必挂在最后的装包上 —— 先比两个表头就能避开整轮白跑。
+        let fresh = index_fresh::probe(&self.meta, &self.cfg, &plain.version, &plain.target, &plain.subtarget).await;
+        let idx = match &fresh {
+            Some(f) => envcheck::IndexCheck::Done(f),
+            None => envcheck::IndexCheck::Skipped(
+                "查不到这个机型的 arch_packages，没法比较 target / arch 两侧的包索引",
+            ),
+        };
+        let report = envcheck::run(&self.cfg, &*self.runner, idx).await;
         for it in &report.items {
             let fix = it.fix.as_deref().map(|f| format!("（修法：{f}）")).unwrap_or_default();
             let line = format!("[{}] {}：{}{fix}", it.key, it.title, it.detail);
@@ -367,16 +655,24 @@ impl BuildJob {
                 .find(|i| i.status == envcheck::CheckStatus::Error)
                 .map(|i| format!("{}：{}{}", i.title, i.detail, i.fix.as_deref().map(|f| format!("（修法：{f}）")).unwrap_or_default()))
                 .unwrap_or_else(|| "见上面体检明细".to_string());
-            return Err(Fail::new(STAGE_ENV, "env_check_failed", format!("构建机体检没通过：{first}")));
+            return Err(Fail::new(STAGE_ENV, "env_check_failed", format!("{}体检没通过：{first}", BuilderMode::where_label(self.cfg.builder_mode))));
         }
         if report.summary.fixed > 0 {
-            bus.warn_line(STAGE_ENV, "env_fixed", format!("本次体检在构建机上自动修了 {} 项（见上面明细）", report.summary.fixed));
+            bus.warn_line(STAGE_ENV, "env_fixed", format!("本次体检自动修了 {} 项（见上面明细）", report.summary.fixed));
+        }
+        // 带机器可读码的告警：前端按 code 分支，不靠文案匹配（docs/api.md 的约定）。
+        // 这里**不中断**：两侧不同期不一定真的对不上（只装依赖自洽的包仍可能成功），
+        // 但能让用户在下载工具链之前就知道这次为什么可能挂。
+        if let Some(f) = &fresh {
+            if f.skewed {
+                bus.warn_line(STAGE_ENV, "repo_index_skew", format!("官方包索引可能不一致：{}", f.detail));
+            }
         }
 
         // ── 2. 工具链 ──────────────────────────────────────────────
         self.enter(build_id, bus, STAGE_IB, "准备 ImageBuilder 工具链").await?;
         let http = Http::new(&self.cfg.download_base);
-        let ib = toolchain::prepare(&self.cfg, &http, &self.runner, &plain.version, &plain.target, &plain.subtarget, sink.as_ref())
+        let ib = toolchain::prepare(&self.cfg, &http, &*self.runner, &plain.version, &plain.target, &plain.subtarget, sink.as_ref())
             .await
             .map_err(|e| Fail::new(STAGE_IB, "toolchain_failed", e.to_string()))?;
         {
@@ -392,7 +688,7 @@ impl BuildJob {
             bus.info(STAGE_OVERLAY, "未填 root 口令：保持固件出厂状态");
             None
         } else {
-            let hash = overlay::hash_root_password(&self.runner, &build_dir, &full.root_password)
+            let hash = overlay::hash_root_password(&*self.runner, &build_dir, &full.root_password)
                 .await
                 .map_err(|e| Fail::new(STAGE_OVERLAY, "overlay_failed", e.to_string()))?;
             {
@@ -400,7 +696,13 @@ impl BuildJob {
                 g.execute("UPDATE builds SET root_pw_hash=?2 WHERE id=?1", params![build_id, hash])
                     .map_err(|e| Fail::internal(STAGE_OVERLAY, e))?;
             }
-            bus.info(STAGE_OVERLAY, "root 口令已在构建机上算成 crypt 哈希（$6$…），命令行、日志和数据库里都没有明文");
+            bus.info(
+                STAGE_OVERLAY,
+                format!(
+                    "root 口令已在{}上算成 crypt 哈希（$6$…），命令行、日志和数据库里都没有明文",
+                    BuilderMode::where_label(self.cfg.builder_mode)
+                ),
+            );
             Some(hash)
         };
         let ov = overlay::render(full, root_pw_hash.as_deref());
@@ -411,7 +713,7 @@ impl BuildJob {
         self.runner
             .write_text(&script_path, &ov.script)
             .await
-            .map_err(|e| Fail::new(STAGE_OVERLAY, "overlay_failed", format!("把配置脚本传上构建机失败：{e}")))?;
+            .map_err(|e| Fail::new(STAGE_OVERLAY, "overlay_failed", format!("写入配置脚本失败：{e}")))?;
         let sections = if ov.sections.is_empty() { "无（全部沿用出厂配置）".to_string() } else { ov.sections.join("、") };
         bus.info(STAGE_OVERLAY, format!("已生成 {script_path}（生效段落：{sections}）"));
 
@@ -422,19 +724,19 @@ impl BuildJob {
         } else {
             self.enter(build_id, bus, STAGE_REPO, &format!("准备 {} 个第三方包来源", full.thirdparty.len())).await?;
             let dirs = repo::RepoDirs::new(&build_dir, &ib.root);
-            repo::prepare_dirs(&self.runner, &dirs).await.map_err(repo_fail)?;
+            repo::prepare_dirs(&*self.runner, &dirs).await.map_err(repo_fail)?;
             for tp in &full.thirdparty {
                 bus.info(STAGE_REPO, format!("处理「{}」：{}", tp.name, tp.url));
-                let (path, status, size) = repo::download(&self.runner, &dirs, &tp.url).await.map_err(repo_fail)?;
+                let (path, status, size) = repo::download(&*self.runner, &dirs, &tp.url).await.map_err(repo_fail)?;
                 bus.info(STAGE_REPO, format!("已下载 {}（HTTP {status}，{}）", base_name(&path), human_bytes(size)));
                 if repo::classify(&tp.url) == repo::ArtifactKind::Archive {
-                    repo::unpack(&self.runner, &dirs, &path).await.map_err(repo_fail)?;
+                    repo::unpack(&*self.runner, &dirs, &path).await.map_err(repo_fail)?;
                     bus.info(STAGE_REPO, format!("已解包 {}", base_name(&path)));
                 }
             }
             let mut entries = Vec::new();
             for dir in [&dirs.dl, &dirs.unpacked] {
-                entries.extend(repo::list_tree(&self.runner, dir).await.map_err(repo_fail)?);
+                entries.extend(repo::list_tree(&*self.runner, dir).await.map_err(repo_fail)?);
             }
             let scan = repo::require_packages(repo::scan_entries(&entries), STAGE_REPO).map_err(repo_fail)?;
             for s in &scan.symlinks {
@@ -460,7 +762,7 @@ impl BuildJob {
             for p in &scan.packages {
                 // 按后缀选解析器；apk 读不到 .PKGINFO 时用 IB 自带的 apk 工具验（25.12 的官方 apk 是 ADB 格式）
                 let apk_tool = format!("{}/staging_dir/host/bin/apk", ib.root);
-                let meta = repo::read_meta(&self.runner, &p.path, Some(&apk_tool)).await.map_err(repo_fail)?;
+                let meta = repo::read_meta(&*self.runner, &p.path, Some(&apk_tool)).await.map_err(repo_fail)?;
                 let ctl = meta.control.clone();
                 let missing = if meta.fields_read { ctl.missing_required_for(meta.format) } else { Vec::new() };
                 if !missing.is_empty() {
@@ -470,12 +772,12 @@ impl BuildJob {
                         format!("{} 缺少必填字段 {}（{} 包），这种包 IB 装不进固件", p.path, missing.join("、"), meta.format.as_str()),
                     ));
                 }
-                let (sha, size) = repo::sha256_and_size(&self.runner, &p.path).await.map_err(repo_fail)?;
+                let (sha, size) = repo::sha256_and_size(&*self.runner, &p.path).await.map_err(repo_fail)?;
                 bus.info(STAGE_REPO, format!("包 {} v{}（{}，sha256 {}…）", ctl.get("Package").unwrap_or("?"), ctl.get("Version").unwrap_or("?"), human_bytes(size), &sha[..12]));
                 files.push(p.path.clone());
                 names.push(ctl.get("Package").unwrap_or("?").to_string());
             }
-            let deployed = repo::deploy(&self.runner, &dirs, &files).await.map_err(repo_fail)?;
+            let deployed = repo::deploy(&*self.runner, &dirs, &files).await.map_err(repo_fail)?;
             bus.info(STAGE_REPO, format!("已放入 {}（共 {} 个包；IB 会自己重建索引，构建结束删掉）", dirs.ib_packages, files.len()));
             cleanup.deployed = Some(deployed);
             thirdparty = names;
@@ -485,31 +787,29 @@ impl BuildJob {
         self.enter(build_id, bus, STAGE_IMAGE, "开始生成镜像").await?;
         let out_dir = format!("{build_dir}/out");
         let cores = self.cores(bus).await;
-        let wgetrc = format!("{build_dir}/wgetrc");
-        self.runner
-            .write_text(&wgetrc, WGETRC_CONTENT)
-            .await
-            .map_err(|e| Fail::new(STAGE_IMAGE, "wgetrc_failed", format!("写 wget 重试配置 {wgetrc} 失败：{e}")))?;
+        // wgetrc 走的是"写完当场验可读，读不动就换到 /tmp 再试"：
+        // 这文件不含秘密，放在数据目录只是为了好排查；真被目录权限挡住时没必要让整场构建失败。
+        let wgetrc = self.prepare_wgetrc(&build_dir, bus).await?;
         // overlay 目录只在真有话可说时才传：没有任何配置项要改时，FILES 指向空目录没有意义
         let overlay_arg = if ov.sections.is_empty() { None } else { Some(format!("{build_dir}/overlay")) };
         let img_packages = image_packages(&full.packages, &thirdparty);
         let cmd = make_image_command(&ib.root, &full.profile_key, &img_packages, &out_dir, cores, &wgetrc, overlay_arg.as_deref());
         bus.info(STAGE_IMAGE, format!("执行：{cmd}"));
-        self.run_image(&cmd, sink, bus).await?;
+        self.run_image(&cmd, &ib.root, &img_packages, fresh.as_ref(), sink, bus).await?;
         bus.info(STAGE_IMAGE, format!("make image 完成（累计用时 {:.0} s）", started.elapsed().as_secs_f64()));
 
         // ── 6. 产物发现 + 与官方 images[] 对齐 ──────────────────────
         self.enter(build_id, bus, STAGE_ARTIFACT, "查找产物并与官方清单对齐").await?;
         let official = artifact::parse_images(&self.official_images_json(plain).await?);
         artifact::seed(&self.db, build_id, &official, &out_dir).await.map_err(|e| Fail::internal(STAGE_ARTIFACT, e))?;
-        if !artifact::out_dir_exists(&self.runner, &out_dir).await.map_err(|e| Fail::new(STAGE_ARTIFACT, "artifact_failed", e.to_string()))? {
+        if !artifact::out_dir_exists(&*self.runner, &out_dir).await.map_err(|e| Fail::new(STAGE_ARTIFACT, "artifact_failed", e.to_string()))? {
             return Err(Fail::new(
                 STAGE_ARTIFACT,
                 "artifact_missing",
                 format!("make image 退出码 0，但产物目录 {out_dir} 不存在 —— BIN_DIR 没生效，产物来路不明，本次结果不采信"),
             ));
         }
-        let produced = artifact::list_dir(&self.runner, &out_dir).await.map_err(|e| Fail::new(STAGE_ARTIFACT, "artifact_failed", e.to_string()))?;
+        let produced = artifact::list_dir(&*self.runner, &out_dir).await.map_err(|e| Fail::new(STAGE_ARTIFACT, "artifact_failed", e.to_string()))?;
         for p in &produced {
             bus.info(STAGE_ARTIFACT, format!("找到 {}（{}）", p.name, human_bytes(p.size)));
         }
@@ -529,7 +829,7 @@ impl BuildJob {
             ));
         }
         for row in plan.rows.iter_mut().filter(|r| r.present) {
-            row.sha256 = artifact::sha256(&self.runner, &row.path).await.map_err(|e| Fail::new(STAGE_ARTIFACT, "artifact_failed", e.to_string()))?;
+            row.sha256 = artifact::sha256(&*self.runner, &row.path).await.map_err(|e| Fail::new(STAGE_ARTIFACT, "artifact_failed", e.to_string()))?;
             bus.info(STAGE_ARTIFACT, format!("sha256({}) = {}", row.name, row.sha256));
         }
 
@@ -580,7 +880,7 @@ impl BuildJob {
 
         // ── 7. 回传 ────────────────────────────────────────────────
         self.enter(build_id, bus, STAGE_FETCH, "回传产物").await?;
-        artifact::fetch(&self.cfg, &self.runner, build_id, &mut plan.rows, sink).await.map_err(|e| Fail::new(STAGE_FETCH, "fetch_failed", e.to_string()))?;
+        artifact::fetch(&self.cfg, &*self.runner, build_id, &mut plan.rows, sink).await.map_err(|e| Fail::new(STAGE_FETCH, "fetch_failed", e.to_string()))?;
         // 官方 images[] 有、ImageBuilder 没产出的（实测 8dev_carambola2 的 initramfs-kernel.bin）：
         // 补一份官方原件，按官方 sha256 校验后入库，origin=official。救砖要用这个文件，
         // 但它里面没有用户加的包和配置，所以 origin 必须一路带到前端。抓不到不改构建结论。
@@ -655,7 +955,16 @@ impl BuildJob {
         Ok(())
     }
 
+    /// `make image -j<N>` 的 N：`IWRT_BUILD_JOBS` 设过就用它，否则问 `nproc`。
+    ///
+    /// 为什么要有这个开关：容器里 `nproc` 读到的是**宿主机**核数（本机 32）。
+    /// 如果给容器加了内存/CPU 限制，`-j32` 会把容器打进 OOM —— 现象是整个容器（连 Web）
+    /// 被 kill，重启后这条构建是 `interrupted`。届时 `IWRT_BUILD_JOBS=4` 就能压住，不用改代码。
     async fn cores(&self, bus: &events::EventBus) -> usize {
+        if let Some(jobs) = self.cfg.build_jobs {
+            bus.info(STAGE_IMAGE, format!("并发度按 IWRT_BUILD_JOBS={jobs}（不再问 nproc）"));
+            return jobs.max(1);
+        }
         match self.runner.exec("nproc").await {
             Ok(o) if o.ok() => o.stdout.trim().parse().unwrap_or(4),
             _ => {
@@ -679,29 +988,226 @@ impl BuildJob {
     ///    `package_install` 前两行直接 install 它们。删了之后 `opkg install` 拿到零个参数，
     ///    报的是 "the install command requires at least one argument"，看着像包名写错，
     ///    实际上整个工具链缓存被废掉，只能重新解压。
-    async fn run_image(&self, cmd: &str, sink: &Arc<dyn Progress>, bus: &EventBus) -> Result<(), Fail> {
+    async fn run_image(
+        &self,
+        cmd: &str,
+        ib_dir: &str,
+        requested: &[String],
+        fresh: Option<&index_fresh::Freshness>,
+        sink: &Arc<dyn Progress>,
+        bus: &EventBus,
+    ) -> Result<(), Fail> {
+        // 只在"网络抖动"那条分支里才会赋值（其它分支直接 return），所以这里声明不初始化
+        let probe: Vec<String>;
         let cap = Arc::new(Tee::new(sink.clone()));
         let bridge = Bridge::new(cap.clone());
+        let t1 = std::time::Instant::now();
         let code = self.runner.exec_stream(cmd, Some(bridge.exec_tx()), Some(IMAGE_TIMEOUT)).await.map_err(|e| run_fail(STAGE_IMAGE, &e))?;
+        let d1 = t1.elapsed();
         bridge.finish().await;
         if code == 0 {
             return Ok(());
         }
         let lines = cap.lines();
+        if let Some(line) = wgetrc_problem(&lines) {
+            return Err(wgetrc_fail(&line, code));
+        }
+        match classify_image_failure(&lines, requested) {
+            // “依赖解不开”：重跑一次结果一模一样，不能走网络抖动重试，
+            // 也不能只给一句 `package_install Error 5`（实测那次就是这么做不到的）。
+            ImageFailure::Solver(f) => {
+                let note = fresh.and_then(|x| x.conclusion());
+                let text = format!(
+                    "make image 失败（退出码 {code}）\n执行的命令：{cmd}\n第一条报错：{}\n{}",
+                    f.block,
+                    solver_conclusion(&f, note.as_deref())
+                );
+                bus.error_line(STAGE_IMAGE, "packages_unresolvable", format!("依赖解不开：缺 {}", f.missing.join("、")));
+                return Err(Fail::new(STAGE_IMAGE, "packages_unresolvable", text));
+            }
+            ImageFailure::Plain => {
+                return Err(Fail::command(
+                    STAGE_IMAGE,
+                    "make_image_failed",
+                    cmd,
+                    &first_problem_line(&lines),
+                    code,
+                ));
+            }
+            ImageFailure::Transient(sig) => {
+                bus.warn_line(
+                    STAGE_IMAGE,
+                    "transient_retry",
+                    format!(
+                        "看起来是网络抖动（{sig}）。先在同一个容器里对 repositories 里的地址做一次 curl 自证，\
+                         再等 {RETRY_DELAY_SECS} s 原样重跑一次；第二次还挂的话，下面的自证结果就是判断依据"
+                    ),
+                );
+                probe = self.probe_repositories(ib_dir, bus).await;
+                tokio::time::sleep(std::time::Duration::from_secs(RETRY_DELAY_SECS)).await;
+            }
+        }
         let first = first_problem_line(&lines);
-        let Some(sig) = transient_signal(&lines) else {
-            return Err(Fail::command(STAGE_IMAGE, "make_image_failed", cmd, &first, code));
-        };
-        bus.warn_line(STAGE_IMAGE, "transient_retry", format!("看起来是构建机的网络抖动（{sig}）。原样再跑一次；要是第二次还挂，就把下面的报错原样贴给运维"));
         let cap2 = Arc::new(Tee::new(sink.clone()));
         let bridge2 = Bridge::new(cap2.clone());
+        let t2 = std::time::Instant::now();
         let code2 = self.runner.exec_stream(cmd, Some(bridge2.exec_tx()), Some(IMAGE_TIMEOUT)).await.map_err(|e| run_fail(STAGE_IMAGE, &e))?;
+        let d2 = t2.elapsed();
         bridge2.finish().await;
         if code2 == 0 {
             bus.info(STAGE_IMAGE, "第二次跑通了（首次失败是网络问题，不是配置问题）");
             return Ok(());
         }
-        Err(Fail::command(STAGE_IMAGE, "make_image_failed", cmd, &format!("{}（已自动重试一次；首次报错：{}）", first_problem_line(&cap2.lines()), first), code2))
+        let lines2 = cap2.lines();
+        if let Some(line) = wgetrc_problem(&lines2) {
+            return Err(wgetrc_fail(&line, code2));
+        }
+        // 自证结果拼进最终报错：让用户（和我）一眼看出是上游断了、这台机器的链路不行，
+        // 还是"curl 明明能拿到、apk 的取法不行"——三者要做的下一步完全不同。
+        let probe_tail = if probe.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n同一时刻在构建执行处用 curl 直接取这些地址的结果：\n{}\n\
+                 （200 + 正常大小 = 地址本身没问题，问题在 apk 那次取法或本机 TLS 链路；\
+                  000/超时/大小不对 = 就是网络或上游）",
+                probe.join("\n")
+            )
+        };
+        // 第三次：只在"两次都在很短时间内挂 + 都像网络问题"时才再来一次。
+        // 便宜是重点：官方索引拉不到时 make 十几秒就退出，再试一次几乎不花时间；
+        // 而跑到一半才断的（ wget 下到第 40 个包）再跑一次就是几分钟白等，不值得。
+        if matches!(classify_image_failure(&lines2, requested), ImageFailure::Transient(_))
+            && d1.as_secs() < FAST_FAIL_SECS
+            && d2.as_secs() < FAST_FAIL_SECS
+        {
+            bus.warn_line(
+                STAGE_IMAGE,
+                "transient_retry",
+                format!(
+                    "前两次都在 {FAST_FAIL_SECS} s 内退出（挂在拉索引，不是跑到一半断的），\
+                     重试很便宜：等 {RETRY_DELAY_SECS2} s 再试第三次。判读依据看上面 repo_probe 那几行"
+                ),
+            );
+            tokio::time::sleep(std::time::Duration::from_secs(RETRY_DELAY_SECS2)).await;
+            let cap3 = Arc::new(Tee::new(sink.clone()));
+            let bridge3 = Bridge::new(cap3.clone());
+            let code3 = self
+                .runner
+                .exec_stream(cmd, Some(bridge3.exec_tx()), Some(IMAGE_TIMEOUT))
+                .await
+                .map_err(|e| run_fail(STAGE_IMAGE, &e))?;
+            bridge3.finish().await;
+            if code3 == 0 {
+                bus.info(STAGE_IMAGE, "第三次跑通了（前两次是官方索引拉取抖动，不是配置问题）");
+                return Ok(());
+            }
+            let lines3 = cap3.lines();
+            return Err(Fail::command(
+                STAGE_IMAGE,
+                "make_image_failed",
+                cmd,
+                &format!(
+                    "{}（已重试两次；首次报错：{first}）{probe_tail}",
+                    first_problem_line(&lines3)
+                ),
+                code3,
+            ));
+        }
+        // 第二次仍失败：这时才按“依赖解不开”报，因为索引若在第二次拉到了，缺包就是真的缺
+        if let ImageFailure::Solver(f) = classify_image_failure(&lines2, requested) {
+            let note = fresh.and_then(|x| x.conclusion());
+            bus.error_line(STAGE_IMAGE, "packages_unresolvable", format!("依赖解不开（已自动重试一次）：缺 {}", f.missing.join("、")));
+            return Err(Fail::new(
+                STAGE_IMAGE,
+                "packages_unresolvable",
+                format!(
+                    "make image 失败（退出码 {code2}，已自动重试一次；首次报错：{first}）\n执行的命令：{cmd}\n第一条报错：{}\n{}{probe_tail}",
+                    f.block,
+                    solver_conclusion(&f, note.as_deref())
+                ),
+            ));
+        }
+        Err(Fail::command(
+            STAGE_IMAGE,
+            "make_image_failed",
+            cmd,
+            &format!(
+                "{}（已自动重试一次；首次报错：{first}）{probe_tail}",
+                first_problem_line(&lines2)
+            ),
+            code2,
+        ))
+    }
+
+    /// 写 wget 重试配置，并把"文件权限 + 执行身份"打进日志。
+    ///
+    /// 这里有两个实测出来的坑，都写在日志里是为了下次不用再猜：
+    ///
+    /// 1. **权限必须是 0644**。`make image` 里 apk 的取包助手跑在 ImageBuilder 的 fakeroot 里
+    ///    （那个过程自认为是 uid 0），GNU wget 在这种状态下读不动 0600 的配置文件：
+    ///    `wget: WGETRC points to …Permission denied.` → `ERROR: wget: exited with error 1` →
+    ///    七个仓库索引全部 `unexpected end of file` → 所有包显示"不存在" → 退出码 2。
+    ///    A/B 实测：同一份文件 0600 必挂、0644 正常装包。所以这里走 `write_public`。
+    /// 2. **光判 `test -r` 抓不到这个坑**（0600 那次它照样回"可读"）。所以这里只留现场，
+    ///    真出问题时由 `wgetrc_problem` 从 make 输出里认那句 wget 报错。
+    async fn prepare_wgetrc(&self, build_dir: &str, bus: &EventBus) -> Result<String, Fail> {
+        let path = format!("{build_dir}/wgetrc");
+        self.runner
+            .write_public(&path, WGETRC_CONTENT)
+            .await
+            .map_err(|e| Fail::new(STAGE_IMAGE, "wgetrc_failed", format!("写 wget 重试配置 {path} 失败：{e}")))?;
+        match self.runner.exec(&wgetrc_probe_command(&path)).await {
+            Ok(out) => {
+                let brief: Vec<String> = out
+                    .stdout
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty() && l != "IWRT_READABLE")
+                    .collect();
+                let joined = brief.join(" | ");
+                if probe_says_readable(&out.stdout) {
+                    bus.info(STAGE_IMAGE, format!("wgetrc 就位：{joined}"));
+                } else {
+                    bus.warn_line(STAGE_IMAGE, "wgetrc_probe", format!("{path} 连 test -r 都没过：{joined}"));
+                }
+            }
+            Err(e) => bus.warn_line(STAGE_IMAGE, "wgetrc_probe_failed", format!("探测命令没跑成（不影响构建）：{e}")),
+        }
+        Ok(path)
+    }
+
+    /// 网络类失败时，在**同一个构建执行处**对 `<IB>/repositories` 里的地址逐个 curl 一次。
+    ///
+    /// 为什么要这一步：`unexpected end of file` 这种报错分不出三种情况——官方站/CDN 抖了、
+    /// 这台机器的链路有问题、还是只有 apk（libfetch）那种取法不行。现场实测过第三种的反例：
+    /// 同一时刻同一网络里 curl 能 200 拿到完整大小，apk 却 7 个索引全部 EOF
+    /// （后来定位到是我们自己的 WGETRC 权限把 wget 挡了，见 `prepare_wgetrc`）。
+    /// 没有这份对照，用户只能反复点"重新构建"，我也只能猜。
+    async fn probe_repositories(&self, ib_dir: &str, bus: &EventBus) -> Vec<String> {
+        let repos = format!("{ib_dir}/repositories");
+        let out = match self.runner.exec(&repos_probe_command(&repos)).await {
+            Ok(o) => o,
+            Err(e) => {
+                bus.warn_line(STAGE_IMAGE, "repo_probe_failed", format!("自证命令没跑成：{e}"));
+                return Vec::new();
+            }
+        };
+        let mut lines: Vec<String> = out
+            .stdout
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .take(12)
+            .map(|l| clip_probe_line(&l, 240))
+            .collect();
+        if lines.is_empty() {
+            lines.push(format!("读取 {repos} 或取地址失败：{}", out.first_problem_line()));
+        }
+        for l in &lines {
+            bus.warn_line(STAGE_IMAGE, "repo_probe", l.clone());
+        }
+        lines
     }
 
     async fn read_remote_text(&self, path: &str) -> Result<String, Fail> {
@@ -723,19 +1229,19 @@ impl BuildJob {
     async fn cleanup(&self, build_id: &str, cleanup: &mut Cleanup) -> Vec<String> {
         let mut failed = Vec::new();
         if let Some(d) = cleanup.deployed.take() {
-            failed.extend(d.cleanup(&self.runner, &self.cfg.ssh.workdir).await);
+            failed.extend(d.cleanup(&*self.runner, &self.cfg.workdir).await);
         }
         if let Some(dir) = cleanup.build_dir.take() {
-            if let Err(e) = self.runner.rm_rf(&dir, &self.cfg.ssh.workdir).await {
+            if let Err(e) = self.runner.rm_rf(&dir, &self.cfg.workdir).await {
                 failed.push(format!("{dir}：{e}"));
             }
         }
         // 顺手把上次被 SIGKILL 打断留下的 builds/<id> 也扫掉：进程死在半路时收尾不会跑，
         // 那种目录会一直躺在构建机上并让体检每次报警
         {
-            let stale = retention::sweep_stale_remote_builds(&self.db, &self.runner, &self.cfg.ssh.workdir, build_id).await;
+            let stale = retention::sweep_stale_remote_builds(&self.db, &*self.runner, &self.cfg.workdir, build_id).await;
             if !stale.is_empty() {
-                tracing::info!(build = %build_id, removed = ?stale, "清掉了构建机上的历史残留构建目录");
+                tracing::info!(build = %build_id, removed = ?stale, "清掉了工作目录里的历史残留构建目录");
             }
         }
         failed
@@ -885,6 +1391,7 @@ fn base_name(path: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::ssh::SshRunner;
 
     fn spec() -> BuildSpec {
         BuildSpec {
@@ -1019,6 +1526,208 @@ mod tests {
 
     /// 实测 25.12.2 ath79/generic 冷缓存构建：apk 自己拉包的报错写法与 24.10 的 opkg 不一样。
     /// 只写 `wget returned 4` 的话，这类抖动不会被判成「重跑就好」，用户白等 8 分钟拿到一条红字。
+    /// 实测 snapshots + airoha/an7583（2026-11-30，构建 b20261130-205632-338ccf）的真实输出。
+    /// 修之前：没有任何特征命中，退化成报记账行 `package_install Error 5`，用户看不出缺什么。
+    /// 修之后：必须是 `ERROR: unable to select packages:` 那段，且带齐缺失包名与依赖方。
+    #[test]
+    fn apk_solver_failure_is_reported_as_a_block_not_error_5() {
+        let lines = real_apk_solver_log();
+        let got = first_problem_line(&lines);
+        assert!(got.starts_with("ERROR: unable to select packages:"), "{got}");
+        assert!(got.contains("libubox20261103"), "{got}");
+        assert!(got.contains("procd-ujail"), "{got}");
+        assert!(got.contains("mtd"), "{got}");
+        // 记账行不能混进来
+        assert!(!got.contains("Error 5"), "{got}");
+        // 最多 8 行，不要把后面的日志全拼上
+        assert!(got.lines().count() <= 8, "{} 行", got.lines().count());
+    }
+
+    /// 依赖解不开不是网络抖动，重跑一次结果一模一样（实测那次重试也是同样报错）。
+    #[test]
+    fn solver_failure_is_not_treated_as_transient() {
+        let lines = real_apk_solver_log();
+        assert!(transient_signal(&lines).is_none(), "{:?}", transient_signal(&lines));
+    }
+
+    /// 本机模式第一轮实测（25.12.2 / x86-64）撞到的真事：apk 连官方索引都没拉到，
+    /// 七个仓库全部 `unexpected end of file`，接着输出一大片 `(no such package)`。
+    /// 这时**不能**按"你加的包不存在"报，也不能不重试 —— 那是下载站/链路抖动。
+    #[test]
+    fn unfetchable_apk_index_is_transient_not_missing_packages() {
+        let lines: Vec<String> = [
+            "Packages: curl 6in4 apk-openssl autocore base-files dnsmasq-full",
+            "WARNING: opening /srv/ib/immortalwrt-imagebuilder-25.12.2-x86-64/packages/packages.adb: No such file or directory",
+            "WARNING: updating and opening https://downloads.immortalwrt.org/releases/25.12.2/packages/x86_64/base/packages.adb: unexpected end of file",
+            "WARNING: updating and opening https://downloads.immortalwrt.org/releases/25.12.2/targets/x86/64/packages/packages.adb: unexpected end of file",
+            "ERROR: unable to select packages:",
+            "  apk-openssl (no such package):",
+            "    required by: world[apk-openssl]",
+            "  curl (no such package):",
+            "    required by: world[curl]",
+            "  6in4 (no such package):",
+            "    required by: world[6in4]",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // 两段签名都在：按抖动处理（会自动原样重试一次）
+        match classify_image_failure(&lines, &["curl".into(), "6in4".into()]) {
+            ImageFailure::Transient(sig) => assert!(sig.contains("unexpected end of file"), "{sig}"),
+            other => panic!("应判成网络抖动，实际是 {other:?}"),
+        }
+        // 索引真拉到了才是"依赖解不开"
+        let fetched: Vec<String> = lines
+            .iter()
+            .filter(|l| !l.starts_with("WARNING: updating and opening"))
+            .cloned()
+            .collect();
+        assert!(
+            matches!(classify_image_failure(&fetched, &["6in4".into()]), ImageFailure::Solver(_)),
+            "索引拉到了却缺包，就该报依赖问题"
+        );
+    }
+
+    /// 认不出的失败不要瞎猜，把原文交出去
+    /// 自证命令是硬编码的 shell，写错了就等于失败时什么数据都拿不到，所以真跑一遍。
+    /// 用一个必然连不上的地址（127.0.0.1:9 没监听）验证"取不到也要打印一行"。
+    #[test]
+    fn repos_probe_prints_one_line_per_repository() {
+        let dir = std::env::temp_dir().join(format!("iwrt-repos-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("repositories");
+        std::fs::write(&file, "http://127.0.0.1:9/packages.adb\n\n").unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(repos_probe_command(&file.to_string_lossy()))
+            .output()
+            .expect("跑 /bin/sh -c");
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(
+            stdout.contains("127.0.0.1:9/packages.adb") && stdout.contains("000"),
+            "每个地址都要打印一行（000 = 连不上）：{stdout:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wgetrc_probe_reads_the_readable_token_only() {
+        // 两个 token 只差 NOT，判必须用完整 token，否则读不动也会被放过去
+        assert!(probe_says_readable("-rw------- 1 99 users 96 Dec 1 09:31 /data/builder/builds/b/wgetrc\nIWRT_READABLE\neuid=99 egid=100"));
+        assert!(!probe_says_readable("ls: cannot access '...': No such file or directory\nIWRT_NOT_READABLE\neuid=99 egid=100"));
+        assert!(!probe_says_readable(""));
+    }
+
+    #[test]
+    fn wgetrc_problem_grabs_the_wget_line_before_the_apk_cascade() {
+        // 实测措辞（GNU Wget 1.21.3）。这条排在 apk 那一大堆 (no such package) 之前判，
+        // 否则真因会被埋掉。
+        let lines = vec![
+            "wget: WGETRC points to /data/builder/builds/b2/wgetrc, which couldn't be accessed because of error: Permission denied.".to_string(),
+            "make[3]: *** [package_install] Error 79".to_string(),
+            " * resolve_conffiles: Exec resolve_conffiles hook script failed".to_string(),
+        ];
+        assert!(wgetrc_problem(&lines).unwrap().contains("WGETRC points to"));
+        assert!(wgetrc_problem(&["nothing here".to_string()]).is_none());
+    }
+
+    #[test]
+    fn unknown_failure_is_plain() {
+        let lines = vec!["make[3]: *** [Makefile:42: all] Error 1".to_string()];
+        assert!(matches!(classify_image_failure(&lines, &[]), ImageFailure::Plain));
+    }
+
+    /// opkg（24.10）时代的同类上游依赖错乱，写法完全不同（官方 firmware-selector 日志里出现过）。
+    #[test]
+    fn opkg_solver_failure_block_is_picked_too() {
+        let lines = [
+            "Collected errors:".to_string(),
+            " * pkg_hash_check_unresolved: cannot find dependency libubox20240329 for block-mount".to_string(),
+            " * satisfy_dependencies_for: Cannot satisfy the following dependencies for automount:".to_string(),
+            " * libubox20240329".to_string(),
+            " * opkg_install_cmd: Cannot install package automount.".to_string(),
+            "make[2]: *** [Makefile:189: package_install] Error 255".to_string(),
+            "make: *** [Makefile:279: manifest] Error 2".to_string(),
+        ];
+        let got = first_problem_line(&lines);
+        assert!(got.contains("pkg_hash_check_unresolved"), "{got}");
+        assert!(got.contains("libubox20240329"), "{got}");
+        assert!(!got.contains("Error 255"), "{got}");
+    }
+
+    /// 实测那次：挂在 `procd-ujail` / `mtd` 这些机型默认包上，而用户加的是 `luci-app-ddns-go`。
+    /// 判对了才能给出“这不是你加的包”这句话；判错的话用户会去改一个本来没错的包名。
+    #[test]
+    fn solver_failure_names_missing_pkgs_and_says_the_users_pkg_is_innocent() {
+        let lines = real_apk_solver_log();
+        let asked = ["luci-app-ddns-go".to_string(), "luci-i18n-ddns-go-zh-cn".to_string()];
+        let f = solver_failure(&lines, &asked).expect("没认出 apk 依赖解不开");
+        assert_eq!(f.missing, vec!["libubox20261103", "libblobmsg-json20261103", "libubus20261028"], "{:?}", f.missing);
+        assert_eq!(f.required_by, vec!["procd-ujail", "mtd"], "{:?}", f.required_by);
+        assert!(f.only_factory_packages(), "用户没加这两个包，不该算到他头上：{:?}", f.requested_involved);
+        assert!(f.block.starts_with("ERROR: unable to select packages:"), "{}", f.block);
+    }
+
+    /// 反过来：如果挂的真是用户加的那个包，`requested_involved` 要能点名。
+    #[test]
+    fn solver_failure_points_at_the_package_the_user_added() {
+        let lines = [
+            "ERROR: unable to select packages:".to_string(),
+            "  ddns-go (no such package):".to_string(),
+            "    required by: luci-app-ddns-go-26.288.69563~17f97c0[ddns-go]".to_string(),
+            "make[2]: *** [Makefile:266: package_install] Error 5".to_string(),
+        ];
+        let asked = ["luci-app-ddns-go".to_string()];
+        let f = solver_failure(&lines, &asked).expect("没认出依赖解不开");
+        assert_eq!(f.missing, vec!["ddns-go"], "{:?}", f.missing);
+        assert_eq!(f.requested_involved, vec!["luci-app-ddns-go"], "{:?}", f.requested_involved);
+        assert!(!f.only_factory_packages());
+    }
+
+    #[test]
+    fn solver_failure_parses_opkg_wording() {
+        let lines = [
+            "Collected errors:".to_string(),
+            " * pkg_hash_check_unresolved: cannot find dependency libubox20240329 for block-mount".to_string(),
+            " * satisfy_dependencies_for: Cannot satisfy the following dependencies for automount:".to_string(),
+            " * libubox20240329".to_string(),
+            " * opkg_install_cmd: Cannot install package automount.".to_string(),
+            "make[2]: *** [Makefile:189: package_install] Error 255".to_string(),
+        ];
+        let f = solver_failure(&lines, &[]).expect("没认出 opkg 依赖解不开");
+        assert_eq!(f.missing, vec!["libubox20240329"], "{:?}", f.missing);
+        assert_eq!(f.required_by, vec!["block-mount", "automount"], "{:?}", f.required_by);
+    }
+
+    #[test]
+    fn pkg_version_strip_keeps_dashes_inside_names() {
+        assert_eq!(strip_pkg_version("procd-ujail-2026.11.03~fb611687-r2"), "procd-ujail");
+        assert_eq!(strip_pkg_version("mtd-29"), "mtd");
+        assert_eq!(strip_pkg_version("kmod-nft-offload-6.18.60~abc-r1"), "kmod-nft-offload");
+        assert_eq!(strip_pkg_version("libc"), "libc");
+        assert_eq!(strip_pkg_version("luci-i18n-ddns-go-zh-cn"), "luci-i18n-ddns-go-zh-cn");
+    }
+
+    /// 上面两个用例用的真实日志（原样拄自 SSE 事件行）。
+    fn real_apk_solver_log() -> Vec<String> {
+        [
+            "Building package index...".to_string(),
+            "Installing packages...".to_string(),
+            "ERROR: unable to select packages:".to_string(),
+            "  libubox20261103 (no such package):".to_string(),
+            "    required by: procd-ujail-2026.11.03~fb611687-r2[libubox20261103]".to_string(),
+            "                 mtd-29[libubox20261103]".to_string(),
+            "  libblobmsg-json20261103 (no such package):".to_string(),
+            "    required by: procd-ujail-2026.11.03~fb611687-r2[libblobmsg-json20261103]".to_string(),
+            "  libubus20261028 (no such package):".to_string(),
+            "    required by: procd-ujail-2026.11.03~fb611687-r2[libubus20261028]".to_string(),
+            "make[2]: *** [Makefile:266: package_install] Error 5".to_string(),
+            "make[1]: *** [Makefile:195: _call_image] Error 2".to_string(),
+            "make: *** [Makefile:383: image] Error 2".to_string(),
+        ]
+        .to_vec()
+    }
+
     #[test]
     fn apk_style_network_failure_is_retried() {
         let lines = [
@@ -1057,6 +1766,31 @@ mod tests {
         assert!(f.text.contains("make image 失败（退出码 2）"), "{}", f.text);
         assert!(f.text.contains("执行的命令：cd /ib && make image"), "{}", f.text);
         assert!(f.text.contains("第一条报错：make[3]"), "{}", f.text);
+    }
+
+    /// 结论文案要能把“上游仓库对不上”与“你加的包不存在”分开说。
+    #[test]
+    fn solver_conclusion_tells_whose_fault_it_is() {
+        let lines = real_apk_solver_log();
+        let asked = ["luci-app-ddns-go".to_string()];
+        let f = solver_failure(&lines, &asked).unwrap();
+        let s = solver_conclusion(&f, None);
+        assert!(s.contains("机型默认包"), "{s}");
+        assert!(s.contains("不是你加的包"), "{s}");
+        assert!(s.contains("libubox20261103") && s.contains("mtd"), "{s}");
+        // 带上索引日期时要把两边都写出来
+        let with = solver_conclusion(&f, Some("官方包索引：target 2026-11-17 / arch 2026-10-26"));
+        assert!(with.contains("2026-11-17") && with.contains("2026-10-26"), "{with}");
+
+        let lines2 = [
+            "ERROR: unable to select packages:".to_string(),
+            "  ddns-go (no such package):".to_string(),
+            "    required by: luci-app-ddns-go-26.288.69563~17f97c0[ddns-go]".to_string(),
+        ];
+        let f2 = solver_failure(&lines2, &asked).unwrap();
+        let s2 = solver_conclusion(&f2, None);
+        assert!(s2.contains("你加的包") && s2.contains("luci-app-ddns-go"), "{s2}");
+        assert!(!s2.contains("机型默认包"), "{s2}");
     }
 
     #[test]

@@ -22,7 +22,6 @@
 
 use serde::Serialize;
 
-use crate::runner::ssh::SshRunner;
 use crate::runner::{RunError, Runner};
 use crate::spec::{sh_quote, BuildSpec};
 
@@ -159,7 +158,7 @@ pub fn hash_command(tmp: &str) -> String {
 /// 为什么在构建机算：目标设备上没有我们的代码，固件里只能存结果；
 /// 而明文既不进 SQLite（`builds.root_pw_hash` 存的就是这个哈希）、也不写进日志。
 pub async fn hash_root_password(
-    runner: &SshRunner,
+    runner: &dyn Runner,
     build_dir: &str,
     plaintext: &str,
 ) -> Result<String, OverlayError> {

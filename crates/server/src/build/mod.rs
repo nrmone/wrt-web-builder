@@ -5,6 +5,7 @@
 //! - [`toolchain`]  在构建机上下载并解压 ImageBuilder，按 (版本,target,subtarget) 复用
 //! - [`overlay`]    生成 `/etc/uci-defaults/zzz-webbuilder`（首次开机生效一次）
 //! - [`repo`]       第三方包：下载/解包/扫描/校验，放进 ImageBuilder 的 `packages/`
+//! - [`index_fresh`] 官方包索引新鲜度预检（snapshots 的 target/arch 索引不同期会警告）
 //! - [`warn`]       告警分级（带 code 的结构化消息）
 //! - [`events`]     事件总线：SSE 实时 + 落库 + 脱敏
 //! - [`queue`]      串行构建队列与重启恢复
@@ -18,6 +19,7 @@ pub mod artifact;
 pub mod events;
 pub mod queue;
 pub mod repo;
+pub mod index_fresh;
 pub mod retention;
 pub mod warn;
 pub mod toolchain;

@@ -32,6 +32,10 @@ fn runner() -> Option<(Config, SshRunner)> {
         snapshots_ttl_hours: 24,
         keep_build_artifacts: 10,
         ib_max_gb: 20,
+        builder_mode: iwrt_builder::config::BuilderMode::Ssh,
+        workdir: "/opt/wrtbuilder".into(),
+        ib_cache_dir: "/opt/wrtbuilder/ib".into(),
+        build_jobs: None,
         ssh: SshConfig {
             host,
             port: std::env::var("IWRT_SSH_PORT")
@@ -40,8 +44,6 @@ fn runner() -> Option<(Config, SshRunner)> {
                 .unwrap_or(2223),
             user: std::env::var("IWRT_SSH_USER").unwrap_or_else(|_| "builder".into()),
             password,
-            workdir: "/opt/wrtbuilder".into(),
-            ib_cache_dir: "/opt/wrtbuilder/ib".into(),
             connect_timeout_secs: 15,
         },
     };
@@ -57,7 +59,7 @@ async fn root_password_is_hashed_on_the_builder_and_leaves_no_plaintext() {
     };
     let dir = format!(
         "{}/test/overlay-hash",
-        cfg.ssh.workdir.trim_end_matches('/')
+        cfg.workdir.trim_end_matches('/')
     );
     // 需求验收里的那类口令：带 $ 和 '
     let plain = "Adm$in'Pw";
@@ -110,5 +112,5 @@ async fn root_password_is_hashed_on_the_builder_and_leaves_no_plaintext() {
     );
     assert!(clean.root_password.is_empty());
 
-    runner.rm_rf(&dir, &cfg.ssh.workdir).await.unwrap();
+    runner.rm_rf(&dir, &cfg.workdir).await.unwrap();
 }

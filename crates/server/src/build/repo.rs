@@ -15,7 +15,6 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 
-use crate::runner::ssh::SshRunner;
 use crate::runner::{RunError, Runner};
 use crate::spec::sh_quote;
 
@@ -88,8 +87,8 @@ pub fn classify(name_or_url: &str) -> ArtifactKind {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RepoError {
-    #[error("第三方包地址的后缀不支持：{name}。支持 .ipk / .apk / .tar.gz / .tgz / .zip")]
-    UnsupportedExt { name: String },
+    #[error("第三方包地址的后缀不支持：{name}。支持 .ipk / .apk / .tar.gz / .tgz / .zip。{hint}")]
+    UnsupportedExt { name: String, hint: String },
 
     #[error("第三方包地址无法解析：{url}（{reason}）")]
     BadUrl { url: String, reason: String },
@@ -121,7 +120,7 @@ pub enum RepoError {
     #[error("[部署] 把 {name} 放进 ImageBuilder 的 packages/ 失败：{detail}")]
     Deploy { name: String, detail: String },
 
-    #[error("构建机操作失败：{0}")]
+    #[error("命令执行失败：{0}")]
     Runner(#[from] RunError),
 }
 
@@ -137,7 +136,7 @@ impl RepoError {
             RepoError::BadControl { .. } => "校验",
             RepoError::Deploy { .. } => "部署",
             RepoError::BadUrl { .. } | RepoError::UnsupportedExt { .. } => "校验地址",
-            RepoError::Runner(_) => "构建机",
+            RepoError::Runner(_) => "执行",
         }
     }
 }
@@ -147,13 +146,31 @@ impl RepoError {
 /// 从 URL 推出落在构建机上的文件名。**不许带路径**：
 /// 用户填 `http://x/../../etc/passwd` 时，basename 只剩 `passwd`（后缀不支持 → 直接拒），
 /// 拼不出目录穿越。含 `/`、`..`、控制字符的名字一律拒。
+///
+/// 报错文案为什么写得长：实测有人把 GitHub 的**发布页**（而不是文件直链）填了进来，
+/// 原来只回一句“地址里没有文件名”，他猜第二次还是错。
+/// 所以这里把“地址长成什么样”直接写进报错，不让人去猜。
 pub fn safe_filename(url: &str) -> Result<String, RepoError> {
     let no_frag = url.split(['?', '#']).next().unwrap_or(url);
     let base = no_frag.rsplit('/').next().unwrap_or("").trim();
-    if base.is_empty() {
+    if url.trim().is_empty() {
         return Err(RepoError::BadUrl {
             url: url.to_string(),
-            reason: "地址里没有文件名".into(),
+            reason: format!("地址是空的。{DIRECT_LINK_HINT}"),
+        });
+    }
+    if base.is_empty() || !has_path_segment(no_frag) {
+        // 三种“没指向一个文件”要分开说：末尾是 / = 目录列表或网页；只填到域名；以及域名背后的空段。
+        let which = if base.is_empty() && no_frag.ends_with('/') {
+            "这是个目录或网页地址（末尾是 /），不是包文件地址"
+        } else if base.is_empty() {
+            "地址里没有文件名（末尾是 /，后面又没东西）"
+        } else {
+            "地址里没有路径段（只填到了站点域名）"
+        };
+        return Err(RepoError::BadUrl {
+            url: url.to_string(),
+            reason: format!("{which}。{DIRECT_LINK_HINT}"),
         });
     }
     if base.contains("..") || base.contains('\\') {
@@ -172,11 +189,36 @@ pub fn safe_filename(url: &str) -> Result<String, RepoError> {
         });
     }
     if classify(base) == ArtifactKind::Unsupported {
+        let page = if looks_like_release_page(url) {
+            " 看着像发布页（路径里有 /releases 但没有 /releases/download/）：要在页面的 Assets / 文件列表里右键复制具体文件的直链。"
+        } else {
+            ""
+        };
         return Err(RepoError::UnsupportedExt {
             name: base.to_string(),
+            hint: format!("{DIRECT_LINK_HINT}{page}"),
         });
     }
     Ok(base.to_string())
+}
+
+/// “地址该长成什么样”——每一个地址类报错都带上这一句。
+const DIRECT_LINK_HINT: &str = "要直接指到包文件（.ipk / .apk），或指到一个里面装着 .ipk/.apk 的 .tar.gz / .tgz / .zip 归档；形如 https://github.com/<owner>/<repo>/releases/download/<tag>/<pkg>.apk";
+
+/// 路径里有 `/releases` 但没有 `/releases/download/` → 十有八九是发布页而不是直链。
+fn looks_like_release_page(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    path.contains("/releases") && !path.contains("/releases/download/")
+}
+
+/// 除开 host 之后还有没有路径段。`https://downloads.example.com` 的 basename 会算出
+/// “downloads.example.com”，看着像个文件名 —— 不单独判就会报出一条莫名其妙的“后缀不支持：downloads.example.com”。
+fn has_path_segment(url_no_frag: &str) -> bool {
+    let after_host = url_no_frag
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url_no_frag);
+    after_host.contains('/')
 }
 
 /// 远端列目录的结果。`find -printf` 出来的一行。
@@ -332,7 +374,7 @@ pub fn parse_pkginfo(text: &str) -> Control {
 ///
 /// apk 就是一个（默认 gzip 的）tar，根目录放 `.PKGINFO` + 文件树；GNU tar 能自己认压缩格式，
 /// 所以先 `tar -tf` 确认 `.PKGINFO` 在里面（顺便把"根本不是 apk 的压缩包"挡掉），再 `-O` 打出来。
-pub async fn read_pkginfo(runner: &SshRunner, apk: &str) -> Result<String, RepoError> {
+pub async fn read_pkginfo(runner: &dyn Runner, apk: &str) -> Result<String, RepoError> {
     let name = apk.rsplit('/').next().unwrap_or(apk).to_string();
     let cmd = format!(
         "set -- {p}; p=\"$1\"; \
@@ -394,7 +436,7 @@ pub fn apk_name_version_from_filename(file: &str) -> Option<(String, String)> {
 /// `--allow-untrusted` 不能省，官方包用 ImmortalWrt 的签名密钥签，构建机临时目录里没有那把公钥，
 /// 省了连官方包都报 `UNTRUSTED signature`（rc=99）。垃圾文件会被拒：
 /// `file format is invalid or inconsistent` + rc=99。
-pub async fn validate_with_apk(runner: &SshRunner, apk_tool: &str, pkg: &str) -> Result<(), RepoError> {
+pub async fn validate_with_apk(runner: &dyn Runner, apk_tool: &str, pkg: &str) -> Result<(), RepoError> {
     let name = pkg.rsplit('/').next().unwrap_or(pkg).to_string();
     let cmd = format!(
         "tmp=$(mktemp -d) || exit 9; trap 'rm -rf \"$tmp\"' EXIT INT TERM; \
@@ -423,7 +465,7 @@ pub async fn validate_with_apk(runner: &SshRunner, apk_tool: &str, pkg: &str) ->
 ///
 /// 上层（日志、预检）因此只需要一套字段名；必填项检查只在 `fields_read` 时做
 /// —— 已经过 apk 工具验收的文件再按字段卡一遍，会把官方包全拦下来。
-pub async fn read_meta(runner: &SshRunner, path: &str, apk_tool: Option<&str>) -> Result<Meta, RepoError> {
+pub async fn read_meta(runner: &dyn Runner, path: &str, apk_tool: Option<&str>) -> Result<Meta, RepoError> {
     match classify(path).pkg_format() {
         Some(PkgFormat::Apk) => {
             match read_pkginfo(runner, path).await {
@@ -437,7 +479,7 @@ pub async fn read_meta(runner: &SshRunner, path: &str, apk_tool: Option<&str>) -
                         // 完全不知道文件其实是 ADB 格式、而且 apk 自己也说它坏
                         RepoError::BadControl {
                             name: path.rsplit('/').next().unwrap_or(path).to_string(),
-                            detail: format!("按 tar 读 {}；用构建机上的 apk mkndx 验也失败：{tool_err}", primary),
+                            detail: format!("按 tar 读 {}；用 apk mkndx 验也失败：{tool_err}", primary),
                         }
                     })?;
                     let file = path.rsplit('/').next().unwrap_or(path);
@@ -642,7 +684,7 @@ pub struct Deployed {
 
 impl Deployed {
     /// 删除上传的包与生成的索引。逐个 rm，某个删不掉不影响其余。
-    pub async fn cleanup(&self, runner: &SshRunner, work_prefix: &str) -> Vec<String> {
+    pub async fn cleanup(&self, runner: &dyn Runner, work_prefix: &str) -> Vec<String> {
         let mut failed = Vec::new();
         for f in self.files.iter().chain(self.indexes.iter()) {
             if let Err(e) = runner.rm_rf(f, work_prefix).await {
@@ -653,7 +695,7 @@ impl Deployed {
     }
 }
 
-pub async fn prepare_dirs(runner: &SshRunner, d: &RepoDirs) -> Result<(), RepoError> {
+pub async fn prepare_dirs(runner: &dyn Runner, d: &RepoDirs) -> Result<(), RepoError> {
     for p in [&d.dl, &d.unpacked] {
         runner.mkdir_p(p).await?;
     }
@@ -662,7 +704,7 @@ pub async fn prepare_dirs(runner: &SshRunner, d: &RepoDirs) -> Result<(), RepoEr
 
 /// 在构建机上下载一个 URL。返回落盘路径、状态码与字节数。
 pub async fn download(
-    runner: &SshRunner,
+    runner: &dyn Runner,
     d: &RepoDirs,
     url: &str,
 ) -> Result<(String, u16, u64), RepoError> {
@@ -693,7 +735,7 @@ pub async fn download(
 }
 
 /// 解归档。只支持 tar.gz / tgz / zip（`spec::check` 已经限定了后缀）。
-pub async fn unpack(runner: &SshRunner, d: &RepoDirs, path: &str) -> Result<(), RepoError> {
+pub async fn unpack(runner: &dyn Runner, d: &RepoDirs, path: &str) -> Result<(), RepoError> {
     let name = path.rsplit('/').next().unwrap_or(path).to_string();
     let lower = name.to_ascii_lowercase();
     let cmd = if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
@@ -705,7 +747,7 @@ pub async fn unpack(runner: &SshRunner, d: &RepoDirs, path: &str) -> Result<(), 
             sh_quote(&d.unpacked)
         )
     } else {
-        return Err(RepoError::UnsupportedExt { name });
+        return Err(RepoError::UnsupportedExt { name, hint: String::new() });
     };
     let out = runner.exec(&cmd).await?;
     if !out.ok() {
@@ -718,7 +760,7 @@ pub async fn unpack(runner: &SshRunner, d: &RepoDirs, path: &str) -> Result<(), 
 }
 
 /// `find` 列目录（GNU findutils，构建机是 Ubuntu，实测可用）。NUL 分隔，路径里有怪字符也不怕。
-pub async fn list_tree(runner: &SshRunner, dir: &str) -> Result<Vec<RemoteEntry>, RepoError> {
+pub async fn list_tree(runner: &dyn Runner, dir: &str) -> Result<Vec<RemoteEntry>, RepoError> {
     let cmd = format!(
         "find {} \\( -type f -o -type l \\) -printf '%y\\t%s\\t%p\\0' 2>/dev/null",
         sh_quote(dir)
@@ -748,7 +790,7 @@ pub async fn list_tree(runner: &SshRunner, dir: &str) -> Result<Vec<RemoteEntry>
 /// 但有些第三方工具产的是 xz/zst，所以先 `tar -t` 列出真实名字再选解压方式。
 /// 内层 `control.tar.*` 先落到临时目录再解（从管道里直接解 inner tar 时，
 /// 某些 tar 实现对非可 seek 的输入会挑格式），`trap EXIT` 保证临时目录一定回收。
-pub async fn read_control(runner: &SshRunner, ipk: &str) -> Result<String, RepoError> {
+pub async fn read_control(runner: &dyn Runner, ipk: &str) -> Result<String, RepoError> {
     let name = ipk.rsplit('/').next().unwrap_or(ipk).to_string();
     let cmd = format!(
         "set -- {p}; p=\"$1\"; \
@@ -777,7 +819,7 @@ pub async fn read_control(runner: &SshRunner, ipk: &str) -> Result<String, RepoE
 }
 
 /// 算 sha256 与字节数（与官方索引里的 SHA256sum 同一算法：整文件 sha256）。
-pub async fn sha256_and_size(runner: &SshRunner, path: &str) -> Result<(String, u64), RepoError> {
+pub async fn sha256_and_size(runner: &dyn Runner, path: &str) -> Result<(String, u64), RepoError> {
     let out = runner
         .exec(&format!("sha256sum {}", sh_quote(path)))
         .await?;
@@ -799,7 +841,7 @@ pub async fn sha256_and_size(runner: &SshRunner, path: &str) -> Result<(String, 
 
 /// 把包复制进 `<IB>/packages/`（同机 `cp`，不走 SFTP 回环）。
 pub async fn deploy(
-    runner: &SshRunner,
+    runner: &dyn Runner,
     d: &RepoDirs,
     files: &[String],
 ) -> Result<Deployed, RepoError> {
@@ -895,6 +937,40 @@ Description:  Utility for the Unified Configuration Interface (UCI)\n";
         let err = safe_filename("https://x/y/tool.exe").unwrap_err();
         assert!(matches!(err, RepoError::UnsupportedExt { .. }), "{err:?}");
         assert!(err.to_string().contains(".ipk / .apk / .tar.gz"), "{err}");
+    }
+
+    /// “地址里没有文件名”这种话用户看了不知道该改什么（实测真有人填 GitHub 发布页）。
+    /// 所以三种成因要分开说，并且每一条都带上直链示例。
+    #[test]
+    fn bad_url_reasons_are_actionable_not_just_no_filename() {
+        // ① 空地址
+        let e = safe_filename("").unwrap_err();
+        assert!(e.to_string().contains("地址是空的"), "{e}");
+        assert!(e.to_string().contains("releases/download"), "要带直链示例：{e}");
+
+        // ② 末尾是 /：目录列表或网页
+        let e = safe_filename("https://downloads.example.com/packages/").unwrap_err();
+        assert!(e.to_string().contains("末尾是 /"), "{e}");
+        assert!(e.to_string().contains("目录或网页"), "{e}");
+        // 原地址原样回显，用户才知道自己填的是哪一条
+        assert!(e.to_string().contains("https://downloads.example.com/packages/"), "{e}");
+
+        // ③ 只剩域名
+        let e = safe_filename("https://downloads.example.com").unwrap_err();
+        assert!(e.to_string().contains("没有路径段"), "{e}");
+    }
+
+    /// 实测那种填法：填了发布页。后缀那一类也要点名“去 Assets 里复制直链”。
+    #[test]
+    fn github_release_page_is_named_as_such() {
+        let e = safe_filename("https://github.com/ddosify/ddns-go/releases").unwrap_err();
+        assert!(e.to_string().contains("发布页"), "{e}");
+        assert!(matches!(e, RepoError::UnsupportedExt { .. }), "{e:?}");
+        // 真直链不报警
+        assert_eq!(
+            safe_filename("https://github.com/ddosify/ddns-go/releases/download/v1.7.7/luci-app-ddns-go_1.7.7_aarch64_cortex-a53.apk").unwrap(),
+            "luci-app-ddns-go_1.7.7_aarch64_cortex-a53.apk"
+        );
     }
 
     #[test]

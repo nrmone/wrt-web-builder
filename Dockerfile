@@ -75,12 +75,21 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
-# UID/GID 默认 1000:100：100 是 Unraid 的 users 组（见 另一台构建机的 Dockerfile），
-# 这样 bind mount 出来的 ./data 落在同一台机器上时不容易出现"容器写不进去"。
+# UID/GID 默认 1000:100：100 在 Debian 和 Unraid 里都叫 users（见 另一台构建机的 Dockerfile），
+# 这样 bind mount 出来的数据目录落在同一台机器上时不容易出现"容器写不进去"。
 # 如果你的 data 目录属主不是这个，用 compose 里的 user: 覆盖，别改镜像。
-RUN groupadd -g 100 iwrt 2>/dev/null || true \
+#
+# 不要另造一个叫 iwrt 的**组**：GID 100 已被基础镜像里的 users 占着，groupadd 会直接失败，
+# 旧写法用 `2>/dev/null || true` 把那句失败吞了，于是镜像里根本没有名叫 iwrt 的组，
+# 下一句 `chown -R iwrt:iwrt` 按组名解析就报 `chown: invalid group: 'iwrt:iwrt'`，
+# 整个构建挂在运行层（Unraid 宿主机上实测，exit code 1）。
+# 所以：组用现成的 GID 100，设权限只用数字 ID（不依赖组叫什么名字），
+# 末尾把 id 与目录属主打进构建日志 —— 以后再改这段，出错时能直接看到 uid/gid，
+# 而不是又只剩一条没头没尾的 exit code 1。
+RUN groupadd -g 100 users 2>/dev/null || true \
  && useradd -u 1000 -g 100 -M -d /data -s /usr/sbin/nologin iwrt \
- && mkdir -p /data && chown -R iwrt:iwrt /data
+ && install -d -o 1000 -g 100 /data \
+ && id iwrt && ls -ld /data
 
 COPY --from=backend /app/target/release/iwrt-builder /usr/local/bin/iwrt-builder
 

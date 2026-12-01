@@ -26,7 +26,6 @@ use serde::Serialize;
 use crate::config::Config;
 use crate::db::Db;
 use crate::error::ApiError;
-use crate::runner::ssh::SshRunner;
 use crate::runner::{human_bytes, RunError, Runner};
 
 /// 本地产物清理结果。
@@ -132,7 +131,7 @@ pub async fn prune_local(cfg: &Config, db: &Db, keep: usize) -> Result<LocalPrun
 ///
 /// 只认**目录**（组合缓存），顶层散着的临时文件不动：那是别人手工放的，我们没资格删。
 /// `last_used` 优先取 `.iwrt-ib` 的 mtime，取不到才退回目录 mtime（半成品目录）。
-pub async fn ib_usage(runner: &SshRunner, ib_dir: &str) -> Result<(u64, Vec<IbEntry>), RunError> {
+pub async fn ib_usage(runner: &dyn Runner, ib_dir: &str) -> Result<(u64, Vec<IbEntry>), RunError> {
     let probe = format!(
         "for d in {q}/*/; do [ -d \"$d\" ] || continue; b=$(du -sb \"$d\" 2>/dev/null | cut -f1); m=$(find \"$d\" -maxdepth 2 -name .iwrt-ib -printf '%T@' -quit 2>/dev/null); [ -n \"$m\" ] || m=$(stat -c %Y \"$d\"); printf '%s\\t%s\\t%s\\n' \"${{m%.*}}\" \"${{b:-0}}\" \"$d\"; done",
         q = crate::spec::sh_quote(ib_dir)
@@ -154,7 +153,7 @@ pub async fn ib_usage(runner: &SshRunner, ib_dir: &str) -> Result<(u64, Vec<IbEn
 }
 
 /// `ib/` 组合目录的总量（只为日志里的"原来占多少"，不参与决策）。
-pub async fn ib_total(runner: &SshRunner, ib_dir: &str) -> Result<u64, RunError> {
+pub async fn ib_total(runner: &dyn Runner, ib_dir: &str) -> Result<u64, RunError> {
     Ok(ib_usage(runner, ib_dir).await?.0)
 }
 
@@ -162,7 +161,7 @@ pub async fn ib_total(runner: &SshRunner, ib_dir: &str) -> Result<u64, RunError>
 ///
 /// 删的是 `<ib>/<version>-<target>-<subtarget>/` 整目录 —— 里面的 tar 包和解压目录必须一起走。
 /// `rm_rf` 自带前缀断言：路径不在 `ib_dir` 下面就直接拒绝，避免被奇怪的目录名带偏去删别处。
-pub async fn evict_ib(runner: &SshRunner, ib_dir: &str, limit_bytes: u64) -> Result<(Vec<String>, u64), RunError> {
+pub async fn evict_ib(runner: &dyn Runner, ib_dir: &str, limit_bytes: u64) -> Result<(Vec<String>, u64), RunError> {
     let (total, entries) = ib_usage(runner, ib_dir).await?;
     let doomed = pick_lru(&entries, total, limit_bytes);
     let mut freed = 0u64;
@@ -207,7 +206,7 @@ pub fn stale_build_dirs(names: &[String], live: &[String], current: &str) -> Vec
 
 /// 扫一遍构建机的 `<workdir>/builds/`，删掉已经没有对应活构建的目录。
 /// 返回删掉的目录名（进日志与摘要）。失败不抛：残留目录不改变构建结论。
-pub async fn sweep_stale_remote_builds(db: &Db, runner: &SshRunner, workdir: &str, current: &str) -> Vec<String> {
+pub async fn sweep_stale_remote_builds(db: &Db, runner: &dyn Runner, workdir: &str, current: &str) -> Vec<String> {
     let root = format!("{workdir}/builds");
     let out = match runner.exec(&format!("find {} -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null", crate::spec::sh_quote(&root))).await {
         Ok(o) => o,

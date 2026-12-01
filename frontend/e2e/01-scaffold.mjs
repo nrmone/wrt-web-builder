@@ -20,12 +20,22 @@ ok &= badge.includes('P1-元数据层') ? log(`代理链路 OK：${badge}`) : fa
 const styleProbe = await page.evaluate(() => {
   const body = getComputedStyle(document.body)
   const header = document.querySelector('header')
+  // 比较 --background 时不能拿 CSS 里的字面量去比：生产构建会过 lightningcss，
+  // 颜色字面量被规范化（源码里写 oklch(1 0 0)，产物里变成 oklch(100% 0 0)），
+  // 而 computed style 又规范成第三种写法。dev server 不压 CSS，所以 P3 那样比"恰好"是绿的，
+  // 对着内嵌产物就是假红灯。这里改成让浏览器自己算：临时挂一个用 var(--background) 的元素，
+  // 比较两个 computed 值，走的是同一套规范化。
+  const tmp = document.createElement('div')
+  tmp.style.background = 'var(--background)'
+  document.body.appendChild(tmp)
+  const varBg = getComputedStyle(tmp).backgroundColor
+  tmp.remove()
   return {
     bodyBg: body.backgroundColor,
     bodyFont: body.fontFamily,
     headerSticky: header ? getComputedStyle(header).position : null,
     cssVars: getComputedStyle(document.documentElement).getPropertyValue('--primary').trim(),
-    bgVar: getComputedStyle(document.documentElement).getPropertyValue('--background').trim(),
+    bgVar: varBg,
   }
 })
 // body 背景应等于主题变量 --background（Tailwind v4 直接把 var 透传到 computed style）

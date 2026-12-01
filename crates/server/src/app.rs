@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::error::ApiError;
 use crate::meta::MetaService;
-use crate::runner::ssh::SshRunner;
+use crate::runner::Runner;
 
 /// 进程内共享状态。
 ///
@@ -26,7 +26,7 @@ pub struct App {
     /// 正在预取全部机型（"按厂商选机型"入口用）
     pub prefetching: Arc<AtomicBool>,
     /// 构建机执行器（一条 SSH 连接多路复用，P2 全部远端操作都走它）
-    pub runner: Arc<SshRunner>,
+    pub runner: Arc<dyn Runner>,
     /// 正在体检（体检要跑十几条远端命令，不让用户狂点）
     pub envchecking: Arc<AtomicBool>,
     /// 正在跑的构建 → 事件总线（SSE 靠它把实时日志接到浏览器）

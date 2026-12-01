@@ -186,7 +186,9 @@ try {
 
   // ---------- 4. 点开一条已清理的：产物区切过去、按钮置灰、说明原因 ----------
   await page.locator(`[data-testid="history-open"][data-id="${prunedId}"]`).click()
-  await page.getByTestId('artifact-build-id').waitFor({ timeout: 20_000 })
+  // 要等产物区**真的切到这条**，而不是"上一条的画面还留着"：新详情在飞的时候面板顶上仍是上一条，
+  // 直接读会读到上一条的 id 和上一条的按钮数量（P4 对着打包产物回归时撞上的）
+  await page.getByTestId('artifact-build-id').filter({ hasText: prunedId }).waitFor({ timeout: 30_000 })
   const artId = (await page.getByTestId('artifact-build-id').innerText()).trim()
   const urlHasBuild = await page.evaluate(() => new URLSearchParams(window.location.search).get('build'))
   const disabled = await page.getByTestId('artifact-download-disabled').count()
@@ -223,18 +225,23 @@ try {
   await page.getByTestId('history-watch').waitFor({ timeout: 20_000 })
   const watchScope = page.locator('[data-testid="history-watch"]')
   await watchScope.getByTestId('build-watch').waitFor({ timeout: 20_000 })
-  // 补发要一个来回，等它把行数稳定下来
+  // 先确认回放区显示的就是目标这条（`build-id` 就是它自己顶上的构建号）。
+  // 不这样做会怎样：换历史行的一瞬间，回放区可能还挂着上一条的日志行，
+  // 于是"页面 357 行 / 库里 313 行"这种数字对不上其实是脚本读早了，不是产品在漏行。
+  await watchScope.getByTestId('build-id').filter({ hasText: older.id }).waitFor({ timeout: 30_000 })
+  // 补发要一个来回，等它把行数稳定下来（要正好等于库里的条数，多了也算不对）
   let shown = 0
   for (let i = 0; i < 12; i++) {
     shown = await watchScope.getByTestId('log-line').count()
-    if (shown >= wantEvents) break
+    if (shown === wantEvents) break
     await sleep(1500)
   }
   const streamState = await watchScope.getByTestId('build-stream').getAttribute('data-state')
   const stages = await watchScope.locator('[data-testid^="log-stage-"]').count()
+  const watchId = (await watchScope.getByTestId('build-id').innerText()).trim()
   ok.v &= shown === wantEvents
     ? log(`历史详情回放完整日志：页面 ${shown} 行 = 库里 ${wantEvents} 行（${older.id}）`)
-    : fail(`日志回放不完整：页面 ${shown} 行 / 库里 ${wantEvents} 行`)
+    : fail(`日志回放不完整：回放区是 ${watchId}，页面 ${shown} 行 / 库里 ${wantEvents} 行（期望 ${older.id}）`)
   ok.v &= stages >= 3 && streamState === 'closed'
     ? log(`回放里按阶段分组 ${stages} 段，日志流状态=${streamState}（结束的构建不挂着连接）`)
     : fail(`回放状态不对：分组 ${stages} 段，流=${streamState}`)

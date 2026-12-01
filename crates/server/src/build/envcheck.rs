@@ -11,8 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::config::Config;
-use crate::runner::ssh::SshRunner;
+use crate::config::{BuilderMode, Config};
 use crate::runner::{RunErrorKind, Runner};
 use crate::spec::sh_quote;
 
@@ -112,22 +111,34 @@ fn item(
     }
 }
 
-/// 跑完整套体检。永不返回 Err：连不上构建机本身也是报告里的一项，
+/// 索引预检的结果怎么进体检报告。
+pub enum IndexCheck<'a> {
+    /// 比过了（带坐标的体检、以及真正的构建）
+    Done(&'a super::index_fresh::Freshness),
+    /// 没法比。带上原因，报告里不会出现“不知道为什么缺一项”
+    Skipped(&'static str),
+}
+
+/// 跑完整套体检。永不返回 Err：连不上构建机（本机模式下是起不了进程）本身也是报告里的一项，
 /// 这样前端永远能拿到一份结构化结果，而不是一个 HTTP 502。
-pub async fn run(cfg: &Config, runner: &SshRunner) -> EnvReport {
+///
+/// `fresh` 是 [`super::index_fresh`] 的官方包索引预检结果（需要机型坐标才能算）。
+pub async fn run(cfg: &Config, runner: &dyn Runner, fresh: IndexCheck<'_>) -> EnvReport {
     let started = Instant::now();
     let mut report = EnvReport {
         ok: false,
         checked_at: crate::db::now_ts(),
         duration_ms: 0,
-        builder: format!("{}@{}:{}", cfg.ssh.user, cfg.ssh.host, cfg.ssh.port),
-        workdir: cfg.ssh.workdir.clone(),
+        builder: runner.display(),
+        workdir: cfg.workdir.clone(),
         items: Vec::new(),
         summary: CheckSummary::default(),
     };
 
-    // ---- 1. SSH 可达 + 认证 ----
-    let ssh = match tokio::time::timeout(
+    // ---- 1. 能不能起命令（ssh 模式=连上并通过密码认证；local 模式=/bin/sh 起得来）----
+    let where_ = BuilderMode::where_label(cfg.builder_mode);
+    let local_mode = cfg.builder_mode == BuilderMode::Local;
+    let exec_probe = match tokio::time::timeout(
         Duration::from_secs(cfg.ssh.connect_timeout_secs + 5),
         runner.exec(&format!("echo {}", sh_quote("iwrt-ok"))),
     )
@@ -144,33 +155,41 @@ pub async fn run(cfg: &Config, runner: &SshRunner) -> EnvReport {
         Ok(Ok(_)) => Ok(()),
     };
 
-    if let Err(reason) = ssh {
-        let (code, fix) = classify_ssh_failure(runner, &reason);
+    if let Err(reason) = exec_probe {
+        let (code, fix) = if local_mode {
+            (
+                "local_exec_failed",
+                "本容器里起不了 `/bin/sh -c`：镜像缺 /bin/sh，或进程数被限制（`docker logs` / `docker stats` 里能看到）".to_string(),
+            )
+        } else {
+            classify_ssh_failure(&runner.display(), &reason)
+        };
         report.items.push(item(
-            "ssh",
-            "SSH 可连接并通过密码认证",
+            if local_mode { "exec" } else { "ssh" },
+            if local_mode { "在本容器内执行命令" } else { "SSH 可连接并通过密码认证" },
             CheckStatus::Error,
             Some(code),
             reason.clone(),
             Some(fix),
         ));
-        // 后面的项全都要在构建机上跑命令，逐个试只会把一份报告拖成 8 条同样的错
+        // 后面的项全都要跑命令，逐个试只会把一份报告拖成 8 条同样的错
         for (key, title) in [
-            ("outbound", "构建机能访问官方下载站"),
-            ("toolchain_tools", "curl 与 CA 证书"),
-            ("arch", "构建机架构是 x86_64"),
-            ("disk", "工作区磁盘空间"),
-            ("zstd", "zstd（解压 ImageBuilder 必需）"),
-            ("tools", "make/flock/tar/sha256sum 等构建依赖"),
-            ("workdir", "工作目录可写"),
-            ("cache", "ImageBuilder 缓存与上次残留"),
+            ("outbound", format!("{where_}能访问官方下载站")),
+            ("toolchain_tools", "curl 与 CA 证书".to_string()),
+            ("arch", format!("{where_}架构是 x86_64")),
+            ("disk", "工作区磁盘空间".to_string()),
+            ("zstd", "zstd（解压 ImageBuilder 必需）".to_string()),
+            ("tools", "make/wget/flock/tar/sha256sum 等构建依赖".to_string()),
+            ("workdir", "工作目录可写".to_string()),
+            ("cache", "ImageBuilder 缓存与上次残留".to_string()),
+            ("repo_index", "官方包索引是否同期（target / arch）".to_string()),
         ] {
             report.items.push(item(
                 key,
-                title,
+                &title,
                 CheckStatus::Skipped,
                 Some("not_checked"),
-                "SSH 没通，跳过这一项",
+                if local_mode { "本容器里连命令都起不来，跳过这一项" } else { "SSH 没通，跳过这一项" },
                 None,
             ));
         }
@@ -178,11 +197,15 @@ pub async fn run(cfg: &Config, runner: &SshRunner) -> EnvReport {
     }
 
     report.items.push(item(
-        "ssh",
-        "SSH 可连接并通过密码认证",
+        if local_mode { "exec" } else { "ssh" },
+        if local_mode { "在本容器内执行命令" } else { "SSH 可连接并通过密码认证" },
         CheckStatus::Ok,
         None,
-        format!("已连上 {}", runner.addr_display()),
+        if local_mode {
+            format!("可以直接在这里跑 make image：{}", runner.display())
+        } else {
+            format!("已连上 {}", runner.display())
+        },
         None,
     ));
 
@@ -197,11 +220,15 @@ pub async fn run(cfg: &Config, runner: &SshRunner) -> EnvReport {
     match out {
         Err(err) => report.items.push(item(
             "outbound",
-            "构建机能访问官方下载站",
+            &format!("{where_}能访问官方下载站"),
             CheckStatus::Error,
             Some("curl_missing_or_blocked"),
             format!("连跑探测命令都失败：{err}"),
-            Some("确认构建机上有 curl，并且 SSH 通道正常".into()),
+            Some(if local_mode {
+                "镜像里要有 curl（见 Dockerfile 的依赖清单），并确认这个容器能出网".into()
+            } else {
+                "确认构建机上有 curl，并且 SSH 通道正常".into()
+            }),
         )),
         Ok(o) => {
             let rc = parse_key_value_i32(&o.stdout, "RC").unwrap_or(-1);
@@ -209,7 +236,7 @@ pub async fn run(cfg: &Config, runner: &SshRunner) -> EnvReport {
             if rc == 0 {
                 report.items.push(item(
                     "outbound",
-                    "构建机能访问官方下载站",
+                    &format!("{where_}能访问官方下载站"),
                     CheckStatus::Ok,
                     None,
                     format!("{probe_url} 可达（HTTP {body}）"),
@@ -219,7 +246,7 @@ pub async fn run(cfg: &Config, runner: &SshRunner) -> EnvReport {
                 let (detail, fix) = describe_curl_failure(rc, &body, &probe_url);
                 report.items.push(item(
                     "outbound",
-                    "构建机能访问官方下载站",
+                    &format!("{where_}能访问官方下载站"),
                     CheckStatus::Error,
                     Some("no_outbound"),
                     detail,
@@ -277,7 +304,7 @@ pub async fn run(cfg: &Config, runner: &SshRunner) -> EnvReport {
     match out {
         Ok(o) if o.stdout.trim() == "x86_64" => report.items.push(item(
             "arch",
-            "构建机架构是 x86_64",
+            &format!("{where_}架构是 x86_64"),
             CheckStatus::Ok,
             None,
             "x86_64".to_string(),
@@ -285,18 +312,22 @@ pub async fn run(cfg: &Config, runner: &SshRunner) -> EnvReport {
         )),
         Ok(o) => report.items.push(item(
             "arch",
-            "构建机架构是 x86_64",
+            &format!("{where_}架构是 x86_64"),
             CheckStatus::Error,
             Some("wrong_arch"),
             format!(
                 "实际是 {}，官方只提供 Linux-x86_64 的 ImageBuilder",
                 o.stdout.trim()
             ),
-            Some("换一台 x86_64 的构建机".into()),
+            Some(if local_mode {
+                "官方只发 x86_64 的 ImageBuilder：换 x86_64 的机器跑这个容器，或者用 IWRT_BUILDER_MODE=ssh 指到一台 x86_64 构建机".into()
+            } else {
+                "换一台 x86_64 的构建机".into()
+            }),
         )),
         Err(err) => report.items.push(item(
             "arch",
-            "构建机架构是 x86_64",
+            &format!("{where_}架构是 x86_64"),
             CheckStatus::Error,
             Some("check_failed"),
             format!("uname -m 没跑成：{err}"),
@@ -305,31 +336,30 @@ pub async fn run(cfg: &Config, runner: &SshRunner) -> EnvReport {
     }
 
     // ---- 5. 磁盘 ----
-    let out = runner
-        .exec(&format!(
-            "df -B1 --output=avail {} 2>/dev/null | tail -1 || df -B1 {} | awk 'NR==2{{print $4}}'",
-            sh_quote(&cfg.ssh.workdir),
-            sh_quote(&cfg.ssh.workdir)
-        ))
-        .await;
-    match out.and_then(|o| {
-        parse_avail_bytes(&o.stdout).ok_or_else(|| crate::runner::RunError::Sftp {
-            reason: format!("解析不了 df 输出：{}", o.stdout.trim()),
-        })
-    }) {
+    // 体检跑在构建之前，第一次部署时工作目录**还没建**（实测就是这条）：直接 df 一个不存在的
+    // 路径只会输出空，这项就退化成"读不到可用空间"的 warn，磁盘满这个真该挡的检查就白瞎了。
+    // 往上找最近的已存在目录：同一个文件系统，可用空间是一样的。
+    let out = runner.exec(&disk_probe_command(&cfg.workdir)).await;
+    let avail: Result<u64, String> = match out {
+        Err(e) => Err(format!("探测命令失败：{e}")),
+        Ok(o) => parse_avail_bytes(&o.stdout).ok_or_else(|| {
+            format!("df 没给出可解析的数字（输出：{:?}）", o.stdout.trim())
+        }),
+    };
+    match avail {
         Err(err) => report.items.push(item(
             "disk",
             "工作区磁盘空间",
             CheckStatus::Warn,
             Some("check_failed"),
-            format!("读不到 {} 所在分区的可用空间：{err}", cfg.ssh.workdir),
+            format!("读不到 {} 所在分区的可用空间：{err}", cfg.workdir),
             None,
         )),
         Ok(avail) => {
             let gib = avail / 1024 / 1024 / 1024;
             let text = format!(
                 "{} 剩余 {}（解压 ImageBuilder 约需 1.4 GB，构建再吃约 1 GB）",
-                cfg.ssh.workdir,
+                cfg.workdir,
                 crate::runner::human_bytes(avail)
             );
             let status = if gib < DISK_ERROR_GB {
@@ -344,7 +374,7 @@ pub async fn run(cfg: &Config, runner: &SshRunner) -> EnvReport {
                     Some("disk_too_low"),
                     Some(format!(
                         "清理 {}/builds 与 {}/ib 里的旧组合，或把可用空间提到 {} GB 以上",
-                        cfg.ssh.workdir, cfg.ssh.ib_cache_dir, DISK_WARN_GB
+                        cfg.workdir, cfg.ib_cache_dir, DISK_WARN_GB
                     )),
                 ),
                 CheckStatus::Warn => (
@@ -363,7 +393,7 @@ pub async fn run(cfg: &Config, runner: &SshRunner) -> EnvReport {
     }
 
     // ---- 6. zstd（缺了就只能卡在工具链阶段：tar: zstd: Cannot exec）----
-    match ensure_zstd(runner).await {
+    match ensure_zstd(cfg.builder_mode, runner).await {
         ZstdState::Present => report.items.push(item(
             "zstd",
             "zstd（解压 ImageBuilder 必需）",
@@ -383,6 +413,14 @@ pub async fn run(cfg: &Config, runner: &SshRunner) -> EnvReport {
                     .into(),
             ),
         )),
+        ZstdState::MissingInImage(why) => report.items.push(item(
+            "zstd",
+            "zstd（解压 ImageBuilder 必需）",
+            CheckStatus::Error,
+            Some("zstd_missing_in_image"),
+            why.clone(),
+            Some("重建镜像：apt-get install -y zstd（清单见 Dockerfile 运行层那段注释）".into()),
+        )),
         ZstdState::Failed(why) => report.items.push(item(
             "zstd",
             "zstd（解压 ImageBuilder 必需）",
@@ -394,11 +432,11 @@ pub async fn run(cfg: &Config, runner: &SshRunner) -> EnvReport {
     }
 
     // ---- 7. 构建依赖工具 ----
-    let probe = "for t in make flock tar sha256sum file openssl; do command -v $t >/dev/null 2>&1 || echo MISS $t; done; echo DONE";
+    let probe = TOOLS_PROBE;
     match runner.exec(probe).await {
         Err(err) => report.items.push(item(
             "tools",
-            "make/flock/tar/sha256sum 等构建依赖",
+            "make/wget/flock/tar/sha256sum 等构建依赖",
             CheckStatus::Warn,
             Some("check_failed"),
             format!("检查命令没跑成：{err}"),
@@ -426,7 +464,7 @@ pub async fn run(cfg: &Config, runner: &SshRunner) -> EnvReport {
                     "make/flock/tar/sha256sum 等构建依赖",
                     CheckStatus::Ok,
                     None,
-                    "make flock tar sha256sum file openssl 全在".to_string(),
+                    "make wget flock tar sha256sum file openssl 全在".to_string(),
                     None,
                 ));
             } else if !hard.is_empty() {
@@ -455,19 +493,20 @@ pub async fn run(cfg: &Config, runner: &SshRunner) -> EnvReport {
     }
 
     // ---- 8. 工作目录可写 ----
-    let probe = format!(
-        "mkdir -p {} && touch {} && rm -f {} && echo WRITABLE",
-        sh_quote(&cfg.ssh.workdir),
-        sh_quote(&format!("{}/.iwrt-probe", cfg.ssh.workdir)),
-        sh_quote(&format!("{}/.iwrt-probe", cfg.ssh.workdir))
-    );
+    // 属主用 `stat` 实测，而不是把配置里的用户名抄一遍：本机模式下没有"配置里的用户"，
+    // 而真正决定能不能写的就是这个目录在文件系统上的属主。
+    let probe = writability_probe(&cfg.workdir);
     match runner.exec(&probe).await {
-        Ok(o) if o.stdout.contains("WRITABLE") => report.items.push(item(
+        Ok(o) if probe_says_writable(&o.stdout) => report.items.push(item(
             "workdir",
             "工作目录可写",
             CheckStatus::Ok,
             None,
-            format!("{} 可写（属主 {}）", cfg.ssh.workdir, cfg.ssh.user),
+            format!(
+                "{} 可写（属主 {}）",
+                cfg.workdir,
+                owner_label(parse_key_value_string(&o.stdout, "OWNER"))
+            ),
             None,
         )),
         Ok(o) => report.items.push(item(
@@ -475,11 +514,20 @@ pub async fn run(cfg: &Config, runner: &SshRunner) -> EnvReport {
             "工作目录可写",
             CheckStatus::Error,
             Some("workdir_not_writable"),
-            format!("{} 建不出文件：{}", cfg.ssh.workdir, first_problem(&o)),
-            Some(format!(
-                "chown -R {} {} 或改 IWRT_SSH_WORKDIR",
-                cfg.ssh.user, cfg.ssh.workdir
-            )),
+            format!("{} 建不出文件：{}", cfg.workdir, first_problem(&o)),
+            Some(if local_mode {
+                format!(
+                    "容器里跑的进程写不进 {dir}。常见原因是数据目录由 docker 首次以 root 建（755）：\
+                     在宿主机上 mkdir -p <数据目录> && chmod 777 <数据目录>；\
+                     或把构建工作目录挪到别处：IWRT_WORKDIR=/mnt/other/path",
+                    dir = cfg.workdir
+                )
+            } else {
+                format!(
+                    "chown -R {} {} 或改 IWRT_WORKDIR",
+                    cfg.ssh.user, cfg.workdir
+                )
+            }),
         )),
         Err(err) => report.items.push(item(
             "workdir",
@@ -491,11 +539,48 @@ pub async fn run(cfg: &Config, runner: &SshRunner) -> EnvReport {
         )),
     }
 
+    // ---- 8b. 工具链缓存目录可写 ----
+    // 为什么不并进上面那项：`ib_cache_dir` 可以单独配，而升级时旧 .env 里往往还留着
+    // **远程构建机的路径**（现网实测：IWRT_IB_CACHE_DIR=/opt/wrtbuilder/ib）。只查 workdir 的话，
+    // 构建会跑到工具链阶段才炸在
+    //     mkdir: cannot create directory '/opt/wrtbuilder': Permission denied
+    // 而前端把 toolchain 阶段的失败显示成"下载失败，多半是链路抖动"——方向完全错。
+    let ib_probe = writability_probe(&cfg.ib_cache_dir);
+    match runner.exec(&ib_probe).await {
+        Ok(o) if probe_says_writable(&o.stdout) => {
+            let mut detail = format!(
+                "{} 可写（属主 {}）",
+                cfg.ib_cache_dir,
+                owner_label(parse_key_value_string(&o.stdout, "OWNER"))
+            );
+            if !cfg.ib_cache_dir.starts_with(&cfg.workdir) {
+                detail.push_str("；它不在 IWRT_WORKDIR 下面，是单独配的缓存目录");
+            }
+            report.items.push(item("ib_cache", "工具链缓存目录可写", CheckStatus::Ok, None, detail, None));
+        }
+        Ok(o) => report.items.push(item(
+            "ib_cache",
+            "工具链缓存目录可写",
+            CheckStatus::Error,
+            Some("ib_cache_not_writable"),
+            format!("{} 建不出文件：{}", cfg.ib_cache_dir, first_problem(&o)),
+            Some(ib_cache_fix_text(&cfg.ib_cache_dir, local_mode, Some(&cfg.ssh.user))),
+        )),
+        Err(err) => report.items.push(item(
+            "ib_cache",
+            "工具链缓存目录可写",
+            CheckStatus::Error,
+            Some("ib_cache_not_writable"),
+            format!("探测命令失败：{err}"),
+            Some(ib_cache_fix_text(&cfg.ib_cache_dir, local_mode, Some(&cfg.ssh.user))),
+        )),
+    }
+
     // ---- 9. 缓存与上次残留（只报不删；删除在构建流程里做）----
     let probe = format!(
         "cd {} 2>/dev/null || exit 0; printf 'IB='; ls -d immortalwrt-imagebuilder-*/ 2>/dev/null | wc -l; printf 'IBSIZE='; du -sx --block-size=1 . 2>/dev/null | awk '{{print $1}}'; printf 'DOWNLOADS='; ls -1 *.tar.zst 2>/dev/null | wc -l; printf 'BUILDS='; ls {}/builds 2>/dev/null | wc -l; echo END",
-        sh_quote(&cfg.ssh.ib_cache_dir),
-        sh_quote(&cfg.ssh.workdir)
+        sh_quote(&cfg.ib_cache_dir),
+        sh_quote(&cfg.workdir)
     );
     match runner.exec(&probe).await {
         Ok(o) => {
@@ -510,7 +595,7 @@ pub async fn run(cfg: &Config, runner: &SshRunner) -> EnvReport {
             if builds > 0 {
                 detail.push_str(&format!(
                     "；{}/builds 下还有 {builds} 个上次构建的目录 —— 正常应该在构建结束时被删掉，如果构建没跑完过就会留在这里",
-                    cfg.ssh.workdir
+                    cfg.workdir
                 ));
             }
             let status = if ib_size > IB_LRU_BYTES {
@@ -522,7 +607,7 @@ pub async fn run(cfg: &Config, runner: &SshRunner) -> EnvReport {
                 Some(format!(
                     "缓存超过 {}，构建流程会按最久未用删整组合；也可以现在手动删 {}/<旧组合>",
                     crate::runner::human_bytes(IB_LRU_BYTES),
-                    cfg.ssh.ib_cache_dir
+                    cfg.ib_cache_dir
                 ))
             } else {
                 None
@@ -546,18 +631,58 @@ pub async fn run(cfg: &Config, runner: &SshRunner) -> EnvReport {
         )),
     }
 
+    // ---- 9. 官方包索引是不是同一次构建（只警告，不拦）----
+    // 两侧索引不同期时，新包依赖的库可能在旧索引里不存在，make image 会挂在装包上。
+    // 实测过一次（见 index_fresh 模块头），所以这里把两边的日期直接写出来，
+    // 不用用户去 curl 表头。不拦的理由：依赖不一定真的对不上，拦太死会挡住能成的构建。
+    match fresh {
+        IndexCheck::Done(f) => {
+            let status = if f.skewed {
+                CheckStatus::Warn
+            } else if f.unknown {
+                CheckStatus::Info
+            } else {
+                CheckStatus::Ok
+            };
+            report.items.push(item(
+                "repo_index",
+                "官方包索引是否同期（target / arch）",
+                status,
+                if f.skewed { Some("repo_index_skew") } else { None },
+                &f.detail,
+                f.fix(),
+            ));
+        }
+        IndexCheck::Skipped(why) => report.items.push(item(
+            "repo_index",
+            "官方包索引是否同期（target / arch）",
+            CheckStatus::Skipped,
+            Some("not_checked"),
+            why,
+            None,
+        )),
+    }
+
     report.finish(started)
 }
 
 /// 缺了会让构建直接失败的工具 vs 只影响功能的工具（见 `内部设计记录 04` §5）
 const SOFT_TOOLS: [&str; 2] = ["file", "openssl"];
+/// 探测命令。`wget` 是实测要加的：`make image` 组镜像时由 ImageBuilder 自己调 wget 拉包
+/// （我们传 `WGETRC=` 就是给它用的），缺了会挂在最后一步。
+const TOOLS_PROBE: &str =
+    "for t in make wget flock tar sha256sum file openssl; do command -v $t >/dev/null 2>&1 || echo MISS $t; done; echo DONE";
 /// `ib/` 缓存超过这个量就提示按 LRU 清（约 8 个组合）
 const IB_LRU_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
 enum ZstdState {
     Present,
+    /// 只有 ssh 模式会走到：本次体检在构建机上装好了
     Installed(String),
     Failed(String),
+    /// 本机模式缺 zstd：**不**在运行中的容器里 apt 装（重建容器就没了，而且镜像内容应可复现），
+    /// 直接报 error，把修法写回 Dockerfile
+    MissingInImage(String),
 }
 
 /// 缺 zstd 就自动补一次。
@@ -565,11 +690,18 @@ enum ZstdState {
 /// 这里有个真实的坑：镜像里的 apt 包索引是空的，直接 `apt-get install zstd` 会报
 /// `E: Unable to locate package zstd`，看起来像"没有权限/没有这个包"，实际上只是
 /// 没跑 `apt-get update`（见 `内部设计记录 04` §4.3 ①）。所以顺序固定为 update → install → 复查。
-async fn ensure_zstd(runner: &SshRunner) -> ZstdState {
+async fn ensure_zstd(mode: BuilderMode, runner: &dyn Runner) -> ZstdState {
     if let Ok(out) = runner.exec("command -v zstd").await {
         if out.ok() && !out.stdout.trim().is_empty() {
             return ZstdState::Present;
         }
+    }
+    if mode == BuilderMode::Local {
+        // 实测：缺 zstd 时工具链阶段的第一句就是 `tar (child): zstd: Cannot exec`，
+        // 挂在解压 100+ MB 工具链那一步，很晚、也很难联想到"镜像少装一个包"。
+        return ZstdState::MissingInImage(
+            "本容器里没有 zstd：解压 ImageBuilder 必需。这类工具应在构建镜像时装好（Dockerfile 运行层的 apt-get install zstd），而不是在运行中的容器里现装 —— 现装的东西重建容器就没了，而且没人知道那次 apt 拉到了哪个版本".to_string(),
+        );
     }
     tracing::warn!("构建机缺 zstd，尝试 sudo apt-get update + install 自动补上");
 
@@ -598,15 +730,13 @@ async fn ensure_zstd(runner: &SshRunner) -> ZstdState {
 
 /// SSH 失败分类：口令错和端口错必须给不同 code —— 用户看到"连不上"会去查网络和端口，
 /// 看到"认证失败"才会去查口令，两者混在一起就只能瞎试。
-fn classify_ssh_failure(runner: &SshRunner, reason: &str) -> (&'static str, String) {
+fn classify_ssh_failure(builder: &str, reason: &str) -> (&'static str, String) {
     let lower = reason.to_lowercase();
     if lower.contains("认证") || lower.contains("auth") || lower.contains("permission denied") {
         return (
             "ssh_auth_failed",
             format!(
-                "确认 IWRT_SSH_PASSWORD 是否与构建机 {} 上 {} 账号的口令一致。容器重建后口令会回到 compose 的 .env 值",
-                runner.addr_display(),
-                runner.user()
+                "确认 IWRT_SSH_PASSWORD 是否与 {builder} 这个账号的口令一致。容器重建后口令会回到 compose 的 .env 值"
             ),
         );
     }
@@ -619,8 +749,7 @@ fn classify_ssh_failure(runner: &SshRunner, reason: &str) -> (&'static str, Stri
     (
         "ssh_connect_failed",
         format!(
-            "检查构建机是否在跑、{} 端口是否映射对（docker compose ps / nc -zv）",
-            runner.addr_display()
+            "检查构建机是否在跑、{builder} 端口是否映射对（docker compose ps / nc -zv）"
         ),
     )
 }
@@ -651,6 +780,71 @@ fn parse_key_value_string(text: &str, key: &str) -> Option<String> {
 }
 
 /// `df --output=avail` 的输出可能带前导空格，也可能是多行；取最后一个纯数字。
+/// 磁盘探测命令：先往上走找到最近的已存在目录，再 df。
+/// `--output=avail` 是 coreutils 的写法；老 df 不认，所以留了 `awk` 兜底。
+/// 缓存目录建不出来时的修法文案。为什么单独写：本机模式下最容易踩的是
+/// **从旧配置继承来的远程构建机绝对路径**（/opt/wrtbuilder/ib）——容器里只挂了 /data，
+/// 那个路径既不存在也不可写，但报错长得像"下载失败"。
+/// 目录可写性探测命令。要点：`WROTE=ok` 必须只在"建目录 + 建文件 + 删文件"全成功时才打印。
+///
+/// 为什么专门提这句：旧写法结尾是无条件的 `; echo WRITABLE`，判断又只看 stdout 里有没有
+/// `WRITABLE` —— 于是 mkdir 被 Permission denied 挡住时 stdout 照样有 WRITABLE，
+/// 体检就把不可写的目录报成"可写（属主 未知）"，构建接着往下跑，最后炸在工具链阶段
+/// 一句 `mkdir: cannot create directory …: Permission denied`（现网实测）。
+/// 属主单独问（`stat` 失败也不影响结论），失败时错误在 stderr，由调用方取第一行。
+fn writability_probe(dir: &str) -> String {
+    let probe_file = format!("{dir}/.iwrt-probe");
+    format!(
+        "mkdir -p {d} && touch {f} && rm -f {f} && printf 'WROTE=ok\n'; \
+         printf 'OWNER='; stat -c %u {d} 2>/dev/null || echo UNKNOWN",
+        d = sh_quote(dir),
+        f = sh_quote(&probe_file)
+    )
+}
+
+/// 把 `stat -c %u` 的数字属主翻成看得懂的说法。
+/// 用数字而不是 `%U`：Unraid 上数据目录常是 99:100（nobody:users），而运行镜像里没有
+/// uid 99 的 passwd 条目，`%U` 只会给 `UNKNOWN` —— 恰恰是把"容器身份与目录属主不一致"
+/// 这个最关键的线索抹掉了。
+fn owner_label(raw: Option<String>) -> String {
+    match raw.as_deref() {
+        Some("0") => "uid 0（root）".to_string(),
+        Some(v) if v.bytes().all(|c| c.is_ascii_digit()) => format!("uid {v}"),
+        _ => "未知（stat 没跑成，目录可能不存在）".to_string(),
+    }
+}
+
+/// 探测结果里"确实写成功"的唯一判据。
+fn probe_says_writable(stdout: &str) -> bool {
+    parse_key_value_string(stdout, "WROTE").as_deref() == Some("ok")
+}
+
+fn ib_cache_fix_text(dir: &str, local_mode: bool, ssh_user: Option<&str>) -> String {
+    if local_mode {
+        format!(
+            "{dir} 在本容器里建不出来。本机模式下这个路径必须在本容器内存在且可写：\
+             把 IWRT_IB_CACHE_DIR 留空就用默认 <数据目录>/builder/ib（容器里是 /data/builder/ib）；\
+             从旧配置继承来的绝对路径（例如远程构建机的 /opt/wrtbuilder/ib）要么删掉这一行，\
+             要么改到 /data 下面 —— 容器里只把数据目录挂成 /data。",
+            dir = dir
+        )
+    } else {
+        format!(
+            "chown -R {u} {dir} 或改 IWRT_IB_CACHE_DIR",
+            u = ssh_user.unwrap_or("<构建机用户>"),
+            dir = dir
+        )
+    }
+}
+
+fn disk_probe_command(workdir: &str) -> String {
+    format!(
+        "d={q}; while [ ! -d \"$d\" ] && [ \"$d\" != / ]; do d=$(dirname \"$d\"); done; \
+         df -B1 --output=avail \"$d\" 2>/dev/null | tail -1 || df -B1 \"$d\" | awk 'NR==2{{print $4}}'",
+        q = sh_quote(workdir)
+    )
+}
+
 fn parse_avail_bytes(text: &str) -> Option<u64> {
     text.split_whitespace()
         .filter_map(|t| t.parse::<u64>().ok())
@@ -714,6 +908,7 @@ pub fn ib_required_paths() -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::ssh::SshRunner;
 
     #[test]
     fn parses_key_values() {
@@ -755,20 +950,102 @@ mod tests {
         assert!(fix.contains("downloads.immortalwrt.org"));
     }
 
+    /// 现网升级踩过的坑：旧 .env 里的 IWRT_IB_CACHE_DIR=/opt/wrtbuilder/ib 会带进本机模式的容器，
+    /// 修法必须直接说"留空 / 改到 /data 下面"，而不是让用户去查网络。
+    #[test]
+    fn cache_dir_fix_names_the_stale_remote_path_trap() {
+        let fix = ib_cache_fix_text("/opt/wrtbuilder/ib", true, Some("builder"));
+        for needle in ["IWRT_IB_CACHE_DIR", "/data/builder/ib", "/opt/wrtbuilder/ib", "只把数据目录挂成 /data"] {
+            assert!(fix.contains(needle), "本机模式修法要提到 {needle}：{fix}");
+        }
+        let ssh = ib_cache_fix_text("/opt/wrtbuilder/ib", false, Some("builder"));
+        assert!(ssh.contains("chown -R builder"), "{ssh}");
+    }
+
+    /// 探测命令的结论必须来自"真的写成功"，不能来自一个无条件打印的哨兵。
+    /// 这条是补现网那个假绿：不可写的目录曾经被报成"可写（属主 未知）"。
+    #[test]
+    fn writability_probe_reports_denied_dirs_as_denied() {
+        let run = |dir: &str| {
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(writability_probe(dir))
+                .output()
+                .expect("跑 /bin/sh -c");
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        let tmp = std::env::temp_dir().join(format!("iwrt-probe-{}", std::process::id()));
+        let tmp = tmp.to_string_lossy().to_string();
+        let good = run(&tmp);
+        assert!(probe_says_writable(&good), "可写的目录要判成可写：{good:?}");
+
+        // /proc/1/… 非 root 建不出来（旧写法在这里照样会吐一个 WRITABLE）
+        let bad = run("/proc/1/iwrt-probe-should-fail");
+        assert!(!probe_says_writable(&bad), "建不出来的目录不能判成可写，stdout={bad:?}");
+        let _ = std::process::Command::new("/bin/rm").args(["-rf", &tmp]).output();
+    }
+
+    /// 属主必须显示成数字 uid：`stat -c %U` 在运行镜像里查不到 99 的名字，只会给 UNKNOWN。
+    #[test]
+    fn owner_label_keeps_the_number() {
+        assert_eq!(owner_label(Some("99".into())), "uid 99");
+        assert_eq!(owner_label(Some("0".into())), "uid 0（root）");
+        assert_eq!(owner_label(Some("UNKNOWN".into())), "未知（stat 没跑成，目录可能不存在）");
+        assert_eq!(owner_label(None), "未知（stat 没跑成，目录可能不存在）");
+    }
+
+    #[test]
+    fn avail_parser_tolerates_whitespace_and_rejects_garbage() {
+        assert_eq!(parse_avail_bytes("\n 1789526261760\n"), Some(1_789_526_261_760));
+        assert_eq!(parse_avail_bytes(""), None);
+        assert_eq!(parse_avail_bytes("df: no such file"), None);
+    }
+
+    /// 第一次部署时工作目录还没建：探测命令必须往上找到已存在的目录并给出数字，
+    /// 否则磁盘这项只能报"读不到"，真磁盘满时也拦不住。
+    #[test]
+    fn disk_probe_works_when_workdir_does_not_exist_yet() {
+        let cmd = disk_probe_command("/definitely/not/here/iwrt-workdir");
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&cmd)
+            .output()
+            .expect("跑 /bin/sh -c");
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(
+            parse_avail_bytes(&stdout).is_some(),
+            "命令没能给出可用空间数字：cmd={cmd} 输出={stdout:?}"
+        );
+    }
+
+    #[test]
+    fn tools_probe_covers_every_hard_tool() {
+        // wget 是实测补上的：`make image` 组镜像时 ImageBuilder 自己会调 wget 拉包
+        for t in ["make", "wget", "flock", "tar", "sha256sum", "file", "openssl"] {
+            assert!(TOOLS_PROBE.contains(t), "探测命令里少了 {t}");
+        }
+    }
+
+    #[test]
+    fn wording_follows_the_builder_mode() {
+        assert_eq!(BuilderMode::where_label(BuilderMode::Ssh), "构建机");
+        assert_eq!(BuilderMode::where_label(BuilderMode::Local), "本容器");
+    }
+
     #[test]
     fn ssh_failure_codes_are_distinct() {
         let runner = SshRunner::new(ssh_config_stub());
         let (code, _) = classify_ssh_failure(
-            &runner,
+            &runner.display(),
             "构建机认证失败（用户 builder）：服务器拒绝了这个口令",
         );
         assert_eq!(code, "ssh_auth_failed");
         let (code, _) = classify_ssh_failure(
-            &runner,
+            &runner.display(),
             "连不上构建机 1.2.3.4:2224：端口无人监听（Connection refused）",
         );
         assert_eq!(code, "ssh_connect_failed");
-        let (code, _) = classify_ssh_failure(&runner, "构建机操作超时（20s）：连接构建机");
+        let (code, _) = classify_ssh_failure(&runner.display(), "构建机操作超时（20s）：连接构建机");
         assert_eq!(code, "ssh_timeout");
     }
 
@@ -824,8 +1101,6 @@ mod tests {
             port: 2223,
             user: "builder".to_string(),
             password: String::new(),
-            workdir: "/opt/wrtbuilder".to_string(),
-            ib_cache_dir: "/opt/wrtbuilder/ib".to_string(),
             connect_timeout_secs: 5,
         }
     }

@@ -6,11 +6,13 @@
 # 连不上构建机的表现是页面「构建机体检」报 ssh_connect_failed，元数据功能不受影响。
 #
 # 用之前：cp .env.example .env，把 IWRT_SSH_PASSWORD 填上。
+# 机器相关的两项也在 .env 里：IWRT_DATA_HOST（数据目录在宿主机上的位置）、
+# IWRT_WEB_PORT（发布端口，Unraid 上要避开它自己占的 8080）。
 
 name: iwrt-web-builder
 
 services:
-  web:
+  iwrt-web-builder:
     build:
       context: .
       dockerfile: Dockerfile
@@ -18,13 +20,26 @@ services:
     container_name: iwrt-web-builder
     restart: unless-stopped
     ports:
-      - "8080:8080"        # 浏览器访问 http://<宿主机>:8080
+      # 宿主机相关项：换端口只改 .env 的 IWRT_WEB_PORT，不要改这里（改了会在下次
+      # 部署时被仓库版本冲掉）。容器里固定监听 0.0.0.0:8080，只有宿主端口变。
+      # 不改的后果：Unraid 自己的 Web UI 默认占 8080，up 直接报
+      # "Bind for 0.0.0.0:8080 failed: port is already allocated"。
+      - "${IWRT_WEB_PORT:-8118}:8080"   # 浏览器访问 http://<宿主机>:8080
     volumes:
       # 元数据库 + 第三方包缓存 + 最近 N 个固件产物都在这。
       # 删掉这个目录等于清空构建历史与配方，别在升级时顺手删。
-      - ./data:/data
-    # 如果 ./data 在这台机器上写不进去（现象：启动日志里「数据库初始化失败，退出」），
-    # 按需覆盖运行用户，例如 Unraid 上常见的 99:100：
+      # 宿主机相关项：只改 .env 的 IWRT_DATA_HOST（Unraid 上常见
+      # /mnt/user/appdata/iwrt-web-builder），不改这一行。改在两处的后果：
+      # 会出现两个数据目录，页面里配方与构建历史"突然消失"（其实是换了目录），
+      # 还在新目录里建一份空库，事后容易改错那份。
+      - ${IWRT_DATA_HOST:-/mnt/user/appdata/iwrt-web-builder}:/data
+    # 数据目录（IWRT_DATA_HOST 指的那个）写不进去时，现象是启动就退出、反复重启：
+    #   数据库初始化失败 error=打开数据库失败 /data/app.db：unable to open database file
+    # 先查目录本身：docker 首次创建挂载目录时是以 root 建的（755），而容器里跑的
+    # 是 UID 1000（Dockerfile 里 USER iwrt）。这种情形下改下面的 user: 也没用，
+    # 挡住写的是权限不是 UID；要在宿主机上放开：
+    #   mkdir -p <数据目录> && chmod 777 <数据目录>
+    # 只有目录权限确实对、仍被 UID 挡住时，才覆盖运行用户：
     # user: "99:100"
     environment:
       IWRT_LISTEN: 0.0.0.0:8080

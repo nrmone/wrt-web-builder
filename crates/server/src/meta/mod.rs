@@ -948,8 +948,8 @@ fn coverage(db: &rusqlite::Connection, version: &str) -> Result<(i64, i64), ApiE
 /// 官方没有 profiles.json 的子目标（无机型镜像）的统一说明
 const EMPTY_SUBTARGET_NOTE: &str = "官方未发布该子目标的 profiles.json，通常这个 subtarget 没有机型镜像";
 
-/// `snapshots` 与 `releases/<v>` 的路径前缀
-fn targets_root(version: &str) -> String {
+/// `snapshots` 与 `releases/<v>` 的路径前缀（`build::index_fresh` 也要用：拼漏了就是 404）
+pub(crate) fn targets_root(version: &str) -> String {
     if version == "snapshots" {
         "snapshots".to_string()
     } else {

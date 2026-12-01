@@ -9,8 +9,9 @@ use std::sync::Arc;
 use salvo::prelude::*;
 
 use crate::app::{app, ok_json};
-use crate::build::envcheck;
+use crate::build::{envcheck, index_fresh};
 use crate::error::{ApiError, Code};
+use crate::meta::dirindex::is_safe_component;
 
 /// 体检进行中标记（放进 App，让别的模块也能看出"现在正在体检"）
 pub struct CheckGuard(Arc<std::sync::atomic::AtomicBool>);
@@ -23,7 +24,7 @@ impl Drop for CheckGuard {
 }
 
 #[handler]
-pub async fn handle(res: &mut Response) {
+pub async fn handle(req: &mut Request, res: &mut Response) {
     let app = app();
     if app.envchecking.swap(true, Ordering::SeqCst) {
         crate::app::fail(
@@ -34,7 +35,24 @@ pub async fn handle(res: &mut Response) {
     }
     let _guard = CheckGuard(app.envchecking.clone());
 
-    let report = envcheck::run(&app.cfg, &app.runner).await;
+    // 可选坐标：带了才能比 target / arch 两侧的包索引（见 build::index_fresh）。
+    // 不合法或没带就跳过这一项，不影响其它体检项。
+    let (v, t, s) = (
+        crate::app::query(req, "version").unwrap_or_default(),
+        crate::app::query(req, "target").unwrap_or_default(),
+        crate::app::query(req, "subtarget").unwrap_or_default(),
+    );
+    let fresh = if [v.as_str(), t.as_str(), s.as_str()].iter().all(|x| is_safe_component(x)) {
+        index_fresh::probe(&app.meta, &app.cfg, &v, &t, &s).await
+    } else {
+        None
+    };
+    let idx = match &fresh {
+        Some(f) => envcheck::IndexCheck::Done(f),
+        None => envcheck::IndexCheck::Skipped("本次没带机型坐标（?version=&target=&subtarget=），不知道要比哪个机型的索引"),
+    };
+
+    let report = envcheck::run(&app.cfg, &*app.runner, idx).await;
     // ok=false 时也返回 200：报告本身就是答案，前端按 items[].status 渲染
     ok_json(res, &report);
 }

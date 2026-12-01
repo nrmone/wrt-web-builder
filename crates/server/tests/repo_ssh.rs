@@ -40,6 +40,10 @@ fn env() -> Option<(Config, SshRunner)> {
         snapshots_ttl_hours: 24,
         keep_build_artifacts: 10,
         ib_max_gb: 20,
+        builder_mode: iwrt_builder::config::BuilderMode::Ssh,
+        workdir: "/opt/wrtbuilder".into(),
+        ib_cache_dir: "/opt/wrtbuilder/ib".into(),
+        build_jobs: None,
         ssh: SshConfig {
             host,
             port: std::env::var("IWRT_SSH_PORT")
@@ -48,8 +52,6 @@ fn env() -> Option<(Config, SshRunner)> {
                 .unwrap_or(2223),
             user: std::env::var("IWRT_SSH_USER").unwrap_or_else(|_| "builder".into()),
             password,
-            workdir: "/opt/wrtbuilder".into(),
-            ib_cache_dir: "/opt/wrtbuilder/ib".into(),
             connect_timeout_secs: 15,
         },
     };
@@ -69,7 +71,7 @@ const SKIP: &str = "  [跳过] 未设置 IWRT_SSH_PASSWORD / IWRT_SSH_HOST";
 async fn fresh(case: &str) -> Option<(Config, SshRunner, repo::RepoDirs)> {
     let (cfg, runner) = env()?;
     let (build_dir, d) = dirs(case);
-    runner.rm_rf(&build_dir, &cfg.ssh.workdir).await.unwrap();
+    runner.rm_rf(&build_dir, &cfg.workdir).await.unwrap();
     runner.mkdir_p(&d.ib_packages).await.unwrap();
     repo::prepare_dirs(&runner, &d).await.unwrap();
     Some((cfg, runner, d))
@@ -82,7 +84,7 @@ async fn real_ipk_sha256_matches_the_official_index() {
         return;
     };
     let (build_dir, d) = dirs("sha");
-    runner.rm_rf(&build_dir, &cfg.ssh.workdir).await.unwrap();
+    runner.rm_rf(&build_dir, &cfg.workdir).await.unwrap();
     repo::prepare_dirs(&runner, &d).await.unwrap();
 
     let url = format!("{BASE}/{UCI_IPK}");
@@ -142,7 +144,7 @@ async fn real_ipk_sha256_matches_the_official_index() {
         index.lines().count()
     );
 
-    runner.rm_rf(&build_dir, &cfg.ssh.workdir).await.unwrap();
+    runner.rm_rf(&build_dir, &cfg.workdir).await.unwrap();
 }
 
 #[tokio::test]
@@ -173,7 +175,7 @@ async fn url_404_reports_stage_url_and_status() {
         .unwrap());
     println!("  404 → {err}");
     runner
-        .rm_rf("/opt/wrtbuilder/test/repo-404", &cfg.ssh.workdir)
+        .rm_rf("/opt/wrtbuilder/test/repo-404", &cfg.workdir)
         .await
         .unwrap();
 }
@@ -209,7 +211,7 @@ async fn archive_without_packages_is_a_failure_not_a_silent_success() {
     assert!(err.to_string().contains(".ipk/.apk"), "{err}");
     println!("  空归档 → {err}");
     runner
-        .rm_rf("/opt/wrtbuilder/test/repo-empty", &cfg.ssh.workdir)
+        .rm_rf("/opt/wrtbuilder/test/repo-empty", &cfg.workdir)
         .await
         .unwrap();
 }
@@ -270,7 +272,7 @@ async fn symlink_named_ipk_is_never_deployed_and_residue_is_cleaned() {
         deployed.files
     );
 
-    let failed = deployed.cleanup(&runner, &cfg.ssh.workdir).await;
+    let failed = deployed.cleanup(&runner, &cfg.workdir).await;
     assert!(failed.is_empty(), "清理失败：{failed:?}");
     assert!(
         !runner
@@ -282,11 +284,11 @@ async fn symlink_named_ipk_is_never_deployed_and_residue_is_cleaned() {
     // IB 目录本身还在（只清我们放进去的东西）
     assert!(runner.remote_exists(&d.ib_packages).await.unwrap());
     runner
-        .rm_rf("/opt/wrtbuilder/test/repo-deploy", &cfg.ssh.workdir)
+        .rm_rf("/opt/wrtbuilder/test/repo-deploy", &cfg.workdir)
         .await
         .unwrap();
     runner
-        .rm_rf("/opt/wrtbuilder/test/fake-ib", &cfg.ssh.workdir)
+        .rm_rf("/opt/wrtbuilder/test/fake-ib", &cfg.workdir)
         .await
         .unwrap();
 }

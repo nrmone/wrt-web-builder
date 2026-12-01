@@ -7,9 +7,11 @@
 //! 设计上刻意保持"薄"：这里只懂"跑命令 / 传文件 / 问大小"，不懂 ImageBuilder、
 //! 不懂构建阶段。阶段编排全在 `build/` 里，这样单元测试能脱离真机构建跑。
 
+pub mod local;
 pub mod ssh;
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
@@ -46,19 +48,19 @@ pub enum RunError {
     #[error("构建机认证失败（用户 {user}）：{reason}")]
     Auth { user: String, reason: String },
 
-    #[error("构建机操作超时（{secs}s）：{what}")]
+    #[error("操作超时（{secs}s）：{what}")]
     Timeout { secs: u64, what: String },
 
     /// 命令失败。`stderr_first` 只放第一行有效错误 —— 完整日志在事件流里，
     /// 错误文案要短到能直接放进一行提示。
-    #[error("远端命令失败（退出码 {code}）：{cmd}\n  stderr: {stderr_first}")]
+    #[error("退出码 {code}：{cmd}\n  stderr: {stderr_first}")]
     Exit {
         code: i32,
         cmd: String,
         stderr_first: String,
     },
 
-    #[error("SFTP 错误：{reason}")]
+    #[error("文件操作失败：{reason}")]
     Sftp { reason: String },
 
     #[error("本地文件读写失败 {path}：{source}")]
@@ -185,6 +187,102 @@ pub fn progress_channel() -> (ProgressTx, mpsc::UnboundedReceiver<TransferProgre
     mpsc::unbounded_channel()
 }
 
+/// 进度事件最小间隔：200 MB 的包按每块都发的话，事件流会被进度行淹没
+/// （还要逐条落库），300 ms 足够前端画出平滑的百分比。
+/// 两个 runner 共用：SFTP 与本地拷贝走的是同一套节流。
+pub(crate) const PROGRESS_INTERVAL: Duration = Duration::from_millis(300);
+
+/// 进度节流状态：`started` 用来算平均速率，`last` 用来限频。
+pub(crate) struct EmitState {
+    pub started: Instant,
+    pub last: Instant,
+}
+
+/// 传文件的公共部分：算速率 + 节流发进度（`force=true` 用于最后一条，必须发出去，
+/// 否则前端的进度条停在 99%）。
+pub(crate) fn maybe_emit(
+    tx: Option<&ProgressTx>,
+    state: &mut EmitState,
+    done: u64,
+    total: Option<u64>,
+    what: &str,
+    force: bool,
+) {
+    let now = Instant::now();
+    if !force && now.duration_since(state.last) < PROGRESS_INTERVAL {
+        return;
+    }
+    state.last = now;
+    let secs = state.started.elapsed().as_secs_f64().max(0.001);
+    let Some(tx) = tx else { return };
+    let _ = tx.send(TransferProgress {
+        done,
+        total,
+        bytes_per_sec: (done as f64 / secs) as u64,
+        what: what.to_string(),
+    });
+}
+
+/// 逐行缓冲：把读到的字节切成「一行一条」的 [`ExecChunk`]。
+///
+/// 为什么不用 `BufReader::lines()`：SSH channel 与本地管道都是「一块一块到货」，
+/// 一行可能被拆在两块里，也可能两块里夹着三行；这里按 `\n` 自己切，
+/// 收尾时把没有换行的残段也发出去（`flush`），否则构建失败的最后一条报错会不见。
+pub(crate) struct LineSink<'a> {
+    is_stderr: bool,
+    buf: Vec<u8>,
+    tx: Option<&'a ExecTx>,
+}
+
+impl<'a> LineSink<'a> {
+    pub(crate) fn new(is_stderr: bool, tx: Option<&'a ExecTx>) -> Self {
+        Self {
+            is_stderr,
+            buf: Vec::new(),
+            tx,
+        }
+    }
+
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+        while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+            let line = self.buf.drain(..=pos).collect::<Vec<u8>>();
+            self.emit(&line);
+        }
+    }
+
+    pub(crate) fn flush(&mut self) {
+        if !self.buf.is_empty() {
+            let line = std::mem::take(&mut self.buf);
+            self.emit(&line);
+        }
+    }
+
+    fn emit(&mut self, raw: &[u8]) {
+        let Some(tx) = self.tx else { return };
+        let text = String::from_utf8_lossy(raw);
+        let text = text.trim_end_matches(['\n', '\r']);
+        // 空行照样发：构建日志的分段靠它，吞掉会让输出读起来喘不上气
+        let chunk = if self.is_stderr {
+            ExecChunk::Err(clamp_line(text))
+        } else {
+            ExecChunk::Out(clamp_line(text))
+        };
+        let _ = tx.send(chunk);
+    }
+}
+
+/// 错误/日志文案里把命令缩到一行（命令可能是一整段 shell，几 KB）。
+pub(crate) fn shorten(s: &str) -> String {
+    const MAX: usize = 120;
+    if s.chars().count() <= MAX {
+        return s.to_string();
+    }
+    let mut head: String = s.chars().take(MAX).collect();
+    head.push('…');
+    head
+}
+
 /// 远端执行器。实现者要保证：**同一个 Runner 可以被并发调用**
 /// （工具链阶段就是"后台下载 + 前台轮询大小"同时跑）。
 #[async_trait]
@@ -261,6 +359,13 @@ pub trait Runner: Send + Sync {
     /// 断开缓存连接，下次调用时重连。构建结束或检测到坏连接时调。
     fn reset(&self);
 
+    /// 「构建在哪台机器上跑」的一句话文案，给体检与日志用。
+    ///
+    /// 为什么收进 trait：`build/envcheck.rs` 以前直接调 `SshRunner::addr_display()`/`user()`，
+    /// 等于把「构建机是远端 SSH」写进了体检。本机模式没有地址也没有远端账号，
+    /// 只保留一个中性文案，体检才知道该说「builder@host:2223」还是「本容器」。
+    fn display(&self) -> String;
+
     // ---- 以下都是基于上面几个原语的组合，实现者不用重复写 ----
 
     async fn mkdir_p(&self, remote: &str) -> Result<(), RunError> {
@@ -279,6 +384,22 @@ pub trait Runner: Send + Sync {
     }
 
     /// 把一段文本写成远端文件（父目录自动建）。用于 overlay 脚本、spec 快照。
+    /// 写一个**要求全局可读**的文件（0644），跟 `write_text`（0600，给秘密用）区分开。
+    ///
+    /// 为什么必须有这条：`make image` 里 apk 的取包助手跑在 ImageBuilder 的 fakeroot 里
+    /// （那个过程以为自己是 uid 0），GNU wget 在这种情况下会拒读"属主不是自己、又只有
+    /// 0600"的配置文件。25.12.2 的 IB 上实测过：`WGETRC` 指着一个 0600 的文件时，输出是
+    /// `wget: WGETRC points to <文件>, which couldn't be accessed because of error: Permission denied.`
+    /// 接着一句 `ERROR: wget: exited with error 1`，然后**七个仓库索引全部** `unexpected end of file`、
+    /// 所有包显示"不存在"、`make image` 退出码 2；同一个文件改成 0644，装包正常。
+    /// 现象长得像网络故障，实际是我们自己把配置文件权限收紧了。
+    async fn write_public(&self, remote: &str, content: &str) -> Result<(), RunError> {
+        self.write_text(remote, content).await?;
+        self.exec_checked(&format!("chmod 644 {}", crate::spec::sh_quote(remote)))
+            .await
+            .map(|_| ())
+    }
+
     async fn write_text(&self, remote: &str, content: &str) -> Result<(), RunError> {
         let tmp = std::env::temp_dir().join(format!(
             "iwrt-write-{}-{}",

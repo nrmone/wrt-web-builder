@@ -28,7 +28,7 @@ import { execSync, spawn } from 'node:child_process'
 import { openSync, readFileSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { BASE, focusShot, openPage, report, shot } from './helpers.mjs'
+import { BASE, focusShot, openPage, pageImport, report, shot } from './helpers.mjs'
 
 const REPO = process.env.IWRT_REPO ?? '/workspace/ImmortalWrt-web-builder'
 const SERVER_CMD = process.env.IWRT_SERVER_CMD ?? './target/debug/iwrt-builder'
@@ -60,18 +60,24 @@ try {
   await fillNetwork(page)
 
   // 包名规则：`-htop` 不能当成"加 htop"。当前 UI 只能从 Combobox 选包，选不出这种名字，
-  // 所以这里直接拿浏览器实际加载的那份 src/lib/packages.ts 跑（而不是在测试里抄一遗规则），
+  // 所以这里直接拿浏览器实际加载的那份 src/lib/packages.ts 跑（而不是在测试里抄一套规则），
   // 确认 code 与文案都对得上后端 spec.rs；卡片/提交按钮上的完整渲染在 10-历史草稿里用草稿注进去验。
-  const rules = await page.evaluate(async () => {
-    const m = await import('/src/lib/packages.ts')
-    return { dash: m.packageRuleErrors(['-htop']), space: m.packageRuleErrors(['curl htop']), ok: m.packageRuleErrors(['htop']) }
-  })
-  ok.v &= rules.dash.some((e) => e.code === 'package_starts_with_dash' && /删掉/.test(e.message))
-    ? log(`-htop 命中 package_starts_with_dash，文案讲清了“这是删包不是加包”：${rules.dash[0].message}`)
-    : fail(`-htop 的规则不对：${JSON.stringify(rules.dash)}`)
-  ok.v &= rules.space.some((e) => e.code === 'package_name_has_space') && rules.ok.length === 0
-    ? log('带空格的包名报错、正常包名不报错')
-    : fail(`包名规则其他分支不对：${JSON.stringify(rules)}`)
+  // 注意：/src/** 只有 vite dev 有，对着二进制内嵌的产物拿不到源模块 —— 这一步就跳过并说明，
+  // 别让它把整条走查（含后面三条真构建的证据）崩掉。
+  if (await pageImport(page, '/src/lib/packages.ts')) {
+    const rules = await page.evaluate(async () => {
+      const m = await import('/src/lib/packages.ts')
+      return { dash: m.packageRuleErrors(['-htop']), space: m.packageRuleErrors(['curl htop']), ok: m.packageRuleErrors(['htop']) }
+    })
+    ok.v &= rules.dash.some((e) => e.code === 'package_starts_with_dash' && /删掉/.test(e.message))
+      ? log(`-htop 命中 package_starts_with_dash，文案讲清了“这是删包不是加包”：${rules.dash[0].message}`)
+      : fail(`-htop 的规则不对：${JSON.stringify(rules.dash)}`)
+    ok.v &= rules.space.some((e) => e.code === 'package_name_has_space') && rules.ok.length === 0
+      ? log('带空格的包名报错、正常包名不报错')
+      : fail(`包名规则其他分支不对：${JSON.stringify(rules)}`)
+  } else {
+    log('（内嵌产物里没有 /src 源模块：前端包名规则只在 vite dev 下比对；后端同一套规则的 400 已在 P2 验过）')
+  }
 
   const summary = await page.getByTestId('build-summary').innerText()
   ok.v &= summary.includes('***') && !summary.includes(PW) ? log('提交前摘要里口令是 ***') : fail(`摘要不对劲：${summary.replace(/\s+/g, ' ').slice(0, 200)}`)

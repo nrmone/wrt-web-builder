@@ -16,8 +16,14 @@ import { createRequire } from 'node:module'
 
 // 全局装了 playwright 1.65（含 chromium-1255），这里不把它写进 package.json：
 // 前端产物不该带测试依赖，而 browsers 已在 ~/.cache/ms-playwright，装了反而会触发下载。
+// playwright 模块的位置按两档找：IWRT_PLAYWRIGHT_DIR（指向任何一份装有 playwright 的
+// node_modules，例如别的目录里已经装好的）→ 否则退回 `npm root -g`。
+// 不这样做的后果：容器重建后全局包没了，走查直接 MODULE_NOT_FOUND，
+// 报错只说找不到模块，不会告诉你是全局路径变了。
 const requireCjs = createRequire(import.meta.url)
-const { chromium } = requireCjs(execSync('npm root -g', { encoding: 'utf8' }).trim() + '/playwright')
+const pwRoot =
+  process.env.IWRT_PLAYWRIGHT_DIR ?? execSync('npm root -g', { encoding: 'utf8' }).trim()
+const { chromium } = requireCjs(pwRoot + '/playwright')
 
 const here = dirname(fileURLToPath(import.meta.url))
 export const SHOT_DIR = resolve(here, 'shots')
@@ -27,6 +33,13 @@ mkdirSync(SHOT_DIR, { recursive: true })
 
 /** 允许出现的"预期失败"请求（故意造的错、心跳、以及走查中途主动 kill 后端的窗口）。 */
 const IGNORED_URL_PATTERNS = [/favicon/, /fonts\.googleapis/]
+
+// 走查自己造的 404：pageImport 去探前端源模块时，对着二进制内嵌的产物必然 404
+// （产物里没有 /src/**，前端被打成 hash 后的 js）。只在探测那一段放行，
+// 免得它被记成「应用的非预期失败请求」；窗口之外 /src/ 的 404 照旧记录 ——
+// 万一哪天真把 /src/ 漏发进产物，这条还能抓到。
+let srcProbeWindow = false
+const SRC_PROBE_RE = /\/src\//
 
 export async function openPage(opts = {}) {
   const browser = await chromium.launch({ headless: true })
@@ -47,6 +60,7 @@ export async function openPage(opts = {}) {
     // 浏览器为失败请求自动打的 "Failed to load resource"，URL 在 location 里而不是 text 里。
     // 故意造的 4xx 会同时命中 response 和 console 两个通道，expectedFailures 得两边都管。
     const loc = msg.location()?.url ?? ''
+    if (srcProbeWindow && SRC_PROBE_RE.test(loc)) return
     if (/Failed to load resource/i.test(text) && opts.expectedFailures?.some((re) => re.test(loc))) return
     problems.console.push(text)
   })
@@ -54,6 +68,7 @@ export async function openPage(opts = {}) {
   page.on('response', (res) => {
     const url = res.url()
     if (IGNORED_URL_PATTERNS.some((re) => re.test(url))) return
+    if (srcProbeWindow && SRC_PROBE_RE.test(url)) return
     if (res.status() >= 400) {
       // 只看 URL：允许状态码进来会一路放宽（"我预期 400"变成任何 4xx 都放行）
       if (opts.expectedFailures?.some((re) => re.test(url))) return
@@ -133,4 +148,41 @@ export async function focusShot(page, testid, name) {
   const file = shotPath(name)
   await page.screenshot({ path: file, fullPage: false })
   return file
+}
+
+/**
+ * 在页面里 import 前端自己的源模块（例：/src/lib/artifacts.ts）。
+ * 只有 vite dev 才有 /src/**；对着二进制内嵌的产物，前端被打成 hash 后的 js，
+ * 这个 import 必定失败 —— 所以这里不抛错，拿不到就返回 null，调用方自己带退路。
+ * 不这样做会怎样：P3 那样写死 import 的走查，一换成"浏览器连的是打包产物"就在最后一步
+ * 整条崩掉（Failed to fetch dynamically imported module），前面几十步的证据全都白拿。
+ */
+export async function pageImport(page, spec) {
+  srcProbeWindow = true
+  try {
+    return await page.evaluate(async (s) => {
+      try {
+        return await import(/* @vite-ignore */ s)
+      } catch {
+        return null
+      }
+    }, spec)
+  } finally {
+    // console / response 事件是异步送达的，晚一点再关窗，否则会漏一条 404 进来
+    await new Promise((r) => setTimeout(r, 400))
+    srcProbeWindow = false
+  }
+}
+
+/**
+ * 页面上直接按后端的错误体拿 {status, code, message}。
+ * 与前端 fetchArtifact 的抛错同构，用来在"没有源模块可 import"时继续验错误语义。
+ */
+export async function pageApiError(page, url) {
+  return page.evaluate(async (u) => {
+    const r = await fetch(u)
+    if (r.ok) return { status: r.status, message: '（下载成功）' }
+    const j = await r.json().catch(() => ({}))
+    return { status: r.status, code: j?.error?.code, message: j?.error?.message ?? '' }
+  }, url)
 }

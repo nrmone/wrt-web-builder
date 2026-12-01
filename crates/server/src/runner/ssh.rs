@@ -24,7 +24,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 use super::{
-    clamp_line, ExecChunk, ExecOutput, ExecTx, ProgressTx, RunError, Runner, TransferProgress,
+    maybe_emit, shorten, EmitState, ExecChunk, ExecOutput, ExecTx, LineSink, ProgressTx,
+    RunError, Runner,
 };
 use crate::config::SshConfig;
 
@@ -33,10 +34,6 @@ const CHUNK: usize = 256 * 1024;
 
 /// 收到 Eof 后，最多再等多久拿退出码（见 `exec_stream` 里的顺序说明）。
 const EXIT_STATUS_GRACE: Duration = Duration::from_secs(5);
-
-/// 进度事件最小间隔：200 MB 的包按每块都发的话，事件流会被进度行淹没
-/// （还要逐条落库），300 ms 足够前端画出平滑的百分比。
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(300);
 
 /// russh 的回调对象。我们不需要处理它给出的事件，只要 host key 一律放行 +
 /// 把错误类型对得上。
@@ -198,30 +195,6 @@ impl SshRunner {
             })?;
         Ok(sftp)
     }
-
-    /// 传文件的公共部分：算速率 + 节流发进度。
-    fn maybe_emit(
-        tx: Option<&ProgressTx>,
-        state: &mut EmitState,
-        done: u64,
-        total: Option<u64>,
-        what: &str,
-        force: bool,
-    ) {
-        let now = Instant::now();
-        if !force && now.duration_since(state.last) < PROGRESS_INTERVAL {
-            return;
-        }
-        state.last = now;
-        let secs = state.started.elapsed().as_secs_f64().max(0.001);
-        let Some(tx) = tx else { return };
-        let _ = tx.send(TransferProgress {
-            done,
-            total,
-            bytes_per_sec: (done as f64 / secs) as u64,
-            what: what.to_string(),
-        });
-    }
 }
 
 /// 逐层建目录。已存在的那层会报错，直接忽略 —— 真正的失败留给后面的 create。
@@ -238,11 +211,6 @@ async fn create_parents(sftp: &SftpSession, dir: &str) {
         acc.push_str(part);
         let _ = sftp.create_dir(&acc).await;
     }
-}
-
-struct EmitState {
-    started: Instant,
-    last: Instant,
 }
 
 #[async_trait]
@@ -364,7 +332,7 @@ impl Runner for SshRunner {
                     reason: format!("写入 {remote} 失败：{e}"),
                 })?;
             sent += n as u64;
-            Self::maybe_emit(tx, &mut state, sent, Some(total), "上传", sent == total);
+            maybe_emit(tx, &mut state, sent, Some(total), "上传", sent == total);
         }
         writer.flush().await.ok();
         writer.close().await.map_err(|e| RunError::Sftp {
@@ -435,7 +403,7 @@ impl Runner for SshRunner {
                 })?;
             got += n as u64;
             let finished = total.is_some_and(|t| got >= t);
-            Self::maybe_emit(tx, &mut state, got, total, "下载", finished);
+            maybe_emit(tx, &mut state, got, total, "下载", finished);
         }
         writer.flush().await.map_err(|source| RunError::LocalIo {
             path: local.display().to_string(),
@@ -496,50 +464,9 @@ impl Runner for SshRunner {
             }
         }
     }
-}
 
-/// 把字节流按行切开推给事件通道。半行留在缓冲里，等下一个包或 EOF 再冲出去。
-struct LineSink<'a> {
-    is_stderr: bool,
-    buf: Vec<u8>,
-    tx: Option<&'a ExecTx>,
-}
-
-impl<'a> LineSink<'a> {
-    fn new(is_stderr: bool, tx: Option<&'a ExecTx>) -> Self {
-        Self {
-            is_stderr,
-            buf: Vec::new(),
-            tx,
-        }
-    }
-
-    fn push(&mut self, bytes: &[u8]) {
-        self.buf.extend_from_slice(bytes);
-        while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
-            let line = self.buf.drain(..=pos).collect::<Vec<u8>>();
-            self.emit(&line);
-        }
-    }
-
-    fn flush(&mut self) {
-        if !self.buf.is_empty() {
-            let line = std::mem::take(&mut self.buf);
-            self.emit(&line);
-        }
-    }
-
-    fn emit(&mut self, raw: &[u8]) {
-        let Some(tx) = self.tx else { return };
-        let text = String::from_utf8_lossy(raw);
-        let text = text.trim_end_matches(['\n', '\r']);
-        // 空行照样发：构建日志的分段靠它，吞掉会让输出读起来喘不上气
-        let chunk = if self.is_stderr {
-            ExecChunk::Err(clamp_line(text))
-        } else {
-            ExecChunk::Out(clamp_line(text))
-        };
-        let _ = tx.send(chunk);
+    fn display(&self) -> String {
+        format!("{}@{}", self.cfg.user, self.addr_display())
     }
 }
 
@@ -563,21 +490,11 @@ fn describe_io(err: &std::io::Error) -> String {
     }
 }
 
-fn shorten(s: &str) -> String {
-    const MAX: usize = 120;
-    if s.chars().count() <= MAX {
-        return s.to_string();
-    }
-    let mut head: String = s.chars().take(MAX).collect();
-    head.push('…');
-    head
-}
-
 /// 供集成测试/诊断使用：跑一条命令并把结果整理成 `ExecOutput`。
 /// 这里单独留一个入口，是因为 `Runner::exec` 的默认实现不带超时，
 /// 而诊断类调用（env-check）必须限时。
 pub async fn exec_with_timeout(
-    runner: &SshRunner,
+    runner: &dyn Runner,
     cmd: &str,
     timeout: Duration,
 ) -> Result<ExecOutput, RunError> {

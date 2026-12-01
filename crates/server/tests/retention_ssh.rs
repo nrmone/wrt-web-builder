@@ -29,13 +29,15 @@ fn env() -> Option<(Config, SshRunner)> {
         snapshots_ttl_hours: 24,
         keep_build_artifacts: 10,
         ib_max_gb: 20,
+        builder_mode: iwrt_builder::config::BuilderMode::Ssh,
+        workdir: "/opt/wrtbuilder".into(),
+        ib_cache_dir: "/opt/wrtbuilder/ib".into(),
+        build_jobs: None,
         ssh: SshConfig {
             host,
             port: std::env::var("IWRT_SSH_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(2223),
             user: std::env::var("IWRT_SSH_USER").unwrap_or_else(|_| "builder".into()),
             password,
-            workdir: "/opt/wrtbuilder".into(),
-            ib_cache_dir: "/opt/wrtbuilder/ib".into(),
             connect_timeout_secs: 20,
         },
     };
@@ -61,7 +63,7 @@ async fn ib_cache_evicts_whole_combo_least_recently_used_first() {
         eprintln!("跳过 retention_ssh（没设 IWRT_SSH_PASSWORD）");
         return;
     };
-    let sandbox = format!("{}/test-ib-retention", cfg.ssh.workdir);
+    let sandbox = format!("{}/test-ib-retention", cfg.workdir);
     runner.exec_checked(&format!("rm -rf {sandbox} && mkdir -p {sandbox}")).await.unwrap();
 
     fake_combo(&runner, &sandbox, "24.10.7-ath79-generic", 2, 3).await;
@@ -101,9 +103,9 @@ async fn ib_cache_evicts_whole_combo_least_recently_used_first() {
     assert_eq!(total2, 0, "沙箱该空了：{entries2:?}");
 
     // rm_rf 的前缀断言：给了沙箱前缀就不许删沙箱外的东西（真实 ib/ 缓存必须活着）
-    let escaped = runner.rm_rf(&cfg.ssh.ib_cache_dir, &sandbox).await;
+    let escaped = runner.rm_rf(&cfg.ib_cache_dir, &sandbox).await;
     assert!(escaped.is_err(), "越界删除必须被拒：{escaped:?}");
-    let still = runner.exec(&format!("ls -d {}/24.10.7-ath79-generic 2>&1", cfg.ssh.ib_cache_dir)).await.unwrap();
+    let still = runner.exec(&format!("ls -d {}/24.10.7-ath79-generic 2>&1", cfg.ib_cache_dir)).await.unwrap();
     assert_eq!(still.code, 0, "真实 ib/ 缓存被动到了：{}", still.stdout);
 
     runner.exec_checked(&format!("rm -rf {sandbox}")).await.unwrap();
@@ -117,7 +119,7 @@ async fn stray_files_and_empty_dir_are_left_alone() {
         eprintln!("跳过");
         return;
     };
-    let sandbox = format!("{}/test-ib-retention2", cfg.ssh.workdir);
+    let sandbox = format!("{}/test-ib-retention2", cfg.workdir);
     runner.exec_checked(&format!("rm -rf {sandbox} && mkdir -p {sandbox} && dd if=/dev/zero of={sandbox}/stray.tar.zst bs=1M count=1 status=none", sandbox = sandbox)).await.unwrap();
 
     let (total, entries) = retention::ib_usage(&runner, &sandbox).await.unwrap();
@@ -139,7 +141,7 @@ async fn sweeps_remote_build_dirs_left_by_dead_processes() {
         return;
     };
     // 沙箱 workdir：rm_rf 的前缀断言用的是同一个值，所以只会在沙箱里动手
-    let sb = format!("{}/test-builds-sweep", cfg.ssh.workdir);
+    let sb = format!("{}/test-builds-sweep", cfg.workdir);
     runner.exec_checked(&format!("rm -rf {sb} && mkdir -p {sb}/builds")).await.unwrap();
 
     let db = iwrt_builder::db::open_memory().unwrap();

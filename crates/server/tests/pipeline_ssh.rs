@@ -54,13 +54,15 @@ fn env_cfg() -> Option<(Config, SshRunner, PathBuf)> {
         // 故意只留 1 个：第二次构建结束时应该把第一次的产物文件清掉（task-2.8 的收尾接线就靠这里验）
         keep_build_artifacts: 1,
         ib_max_gb: 20,
+        builder_mode: iwrt_builder::config::BuilderMode::Ssh,
+        workdir: "/opt/wrtbuilder".into(),
+        ib_cache_dir: "/opt/wrtbuilder/ib".into(),
+        build_jobs: None,
         ssh: SshConfig {
             host,
             port: std::env::var("IWRT_SSH_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(2223),
             user: std::env::var("IWRT_SSH_USER").unwrap_or_else(|_| "builder".into()),
             password,
-            workdir: "/opt/wrtbuilder".into(),
-            ib_cache_dir: "/opt/wrtbuilder/ib".into(),
             connect_timeout_secs: 20,
         },
     };
@@ -204,11 +206,11 @@ async fn pipeline_builds_and_fetches_on_real_builder() {
     // 固件也能刷能启动，但 squashfs 里根本没有 /etc/uci-defaults/zzz-webbuilder，
     // 也就是"包加对了、配置全丢"，只有拆包才看得出来。
     let probe_runner = SshRunner::new(cfg.ssh.clone());
-    let sq_dir = format!("{}/test-sq", cfg.ssh.workdir);
+    let sq_dir = format!("{}/test-sq", cfg.workdir);
     let remote_bin = format!("{sq_dir}/{}", sys["name"].as_str().unwrap());
     probe_runner.exec(&format!("rm -rf {sq_dir} && mkdir -p {sq_dir}")).await.unwrap();
     probe_runner.upload(&path, &remote_bin, None).await.unwrap();
-    let ib_root_glob = format!("{}/{VERSION}-{TARGET}-{SUBTARGET}", cfg.ssh.ib_cache_dir);
+    let ib_root_glob = format!("{}/{VERSION}-{TARGET}-{SUBTARGET}", cfg.ib_cache_dir);
     let probe = format!(
         r#"set -u
 U=$(ls -d {ib}/*/staging_dir/host/bin/unsquashfs4 2>/dev/null | head -1)
@@ -259,13 +261,13 @@ dd if={bin} of={dir}/rootfs.bin bs=1024 skip=$((OFF/1024)) status=none
 
     // 远端本次构建目录已清理，工具链缓存保留
     let r = SshRunner::new(cfg.ssh.clone());
-    assert!(!r.remote_exists(&format!("{}/builds/{}", cfg.ssh.workdir, id)).await.unwrap(), "远端 build 目录没清理");
+    assert!(!r.remote_exists(&format!("{}/builds/{}", cfg.workdir, id)).await.unwrap(), "远端 build 目录没清理");
     // 注意别把 ib_cache_dir 再拼一层 "ib/"：cfg 里已经是 /opt/wrtbuilder/ib 了
-    let ib_dir = format!("{}/{}-{}-{}", cfg.ssh.ib_cache_dir, VERSION, TARGET, SUBTARGET);
+    let ib_dir = format!("{}/{}-{}-{}", cfg.ib_cache_dir, VERSION, TARGET, SUBTARGET);
     let kept = r.remote_exists(&ib_dir).await.unwrap();
     // 这里曾经误判过一次"缓存被清掉"（实际在），失败时把目录真实内容一起打出来，免得再猜
-    let ls = r.exec(&format!("ls -la {} 2>&1 | head -8", cfg.ssh.ib_cache_dir)).await.map(|o| o.stdout).unwrap_or_default();
-    assert!(kept, "ib/ 缓存不该被清掉；{ib_dir} 不存在，{}/ib 实际内容：\n{ls}", cfg.ssh.workdir);
+    let ls = r.exec(&format!("ls -la {} 2>&1 | head -8", cfg.ib_cache_dir)).await.map(|o| o.stdout).unwrap_or_default();
+    assert!(kept, "ib/ 缓存不该被清掉；{ib_dir} 不存在，{}/ib 实际内容：\n{ls}", cfg.workdir);
 
     // 同组合第二次构建：命中缓存不重下（契约 5）
     let id2 = "it-pipeline-2".to_string();
@@ -377,5 +379,5 @@ async fn pipeline_reports_make_image_failure_with_actionable_text() {
     assert!(out.err_code.as_deref() == Some("make_image_failed") || out.err_code.as_deref() == Some("artifact_missing"), "code 应对得上：{:?}", out.err_code);
     // 失败也要收拾干净
     let r = SshRunner::new(cfg.ssh.clone());
-    assert!(!r.remote_exists(&format!("{}/builds/{}", cfg.ssh.workdir, id)).await.unwrap(), "失败后远端目录也要清掉");
+    assert!(!r.remote_exists(&format!("{}/builds/{}", cfg.workdir, id)).await.unwrap(), "失败后远端目录也要清掉");
 }
