@@ -37,6 +37,21 @@ const ROOT_PW: &str = "Adm$in'Pw`1";
 /// 这里要验的不是下载，而是“文件进了 IB 的 packages/ 之后真被装进固件”。
 const THIRD_IPK: &str = "https://downloads.immortalwrt.org/releases/24.10.7/packages/mips_24kc/packages/htop_3.5.3-r1_mips_24kc.ipk";
 
+/// 防呆：真机构建必须串行（见文件头的 `--test-threads=1`）。
+/// 两个测试并行跑时，先结束那个的收尾 `sweep_stale_remote_builds` 用的是**自己那份内存库**，
+/// 会把还在跑的那个的 `builds/<id>/` 整个当残留删掉（现象：wgetrc 突然 No such file、
+/// 注入的 overlay 目录消失），而且两把 make 同时在共享 IB 里改 `staging_dir/host/bin`
+/// 的符号链接，prereq 检查会互踩出「Checking 'wget'... failed」这种查不着边的错。
+/// 忘了加 `--test-threads=1` 时，这把锁让第二个测试排队而不是互相毁现场。
+/// 用 tokio 的异步锁而不是 `std::sync::Mutex`：这把锁要横跨整段 `.await`（构建、抓日志），
+/// std 锁跨 await 会占住 executor 线程（clippy `await_holding_lock` 也会拦）。
+static BUILDER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 取锁（异步）。持锁到测试结束自动释放。
+async fn builder_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    BUILDER_LOCK.lock().await
+}
+
 fn env_cfg() -> Option<(Config, SshRunner, PathBuf)> {
     let password = std::env::var("IWRT_SSH_PASSWORD").ok().filter(|p| !p.is_empty())?;
     let host = std::env::var("IWRT_SSH_HOST").ok().filter(|h| !h.is_empty())?;
@@ -80,6 +95,8 @@ fn spec() -> BuildSpec {
         thirdparty: vec![iwrt_builder::spec::ThirdParty {
             name: "it-htop".into(),
             url: THIRD_IPK.into(),
+            // 「包名」填上真包名：走一遍白名单这条路（直链 + 名字对得上 → 仍然要装）
+            packages: "htop".into(),
             note: String::new(),
         }],
         hostname: "iwrt-it".into(),
@@ -89,6 +106,13 @@ fn spec() -> BuildSpec {
         // PPPoE 口令刻意带 $ 与 '：拆包后要能看到脚本里的引号是对的（见 2.2 节"引号分工"）
         pppoe: iwrt_builder::spec::Pppoe { enabled: true, username: "ituser@example.com".into(), password: "It$ppp'o`e".into() },
         ipv6: false,
+        // 第 6 步：显式带上，且比默认多勾 ext4 + targz —— 顺带覆盖「.config 改写后多出
+        // ext4-sysupgrade / rootfs.tar.gz 这类官方清单里没有的产物」这条放开路径。
+        image_formats: iwrt_builder::spec::ImageFormats {
+            target_rootfs_ext4fs: true,
+            target_rootfs_targz: true,
+            ..Default::default()
+        },
     }
 }
 
@@ -104,6 +128,7 @@ async fn pipeline_builds_and_fetches_on_real_builder() {
         eprintln!("跳过 pipeline_ssh（没设 IWRT_SSH_PASSWORD）");
         return;
     };
+    let _serial = builder_guard().await;
     let dbp = db::open_memory().unwrap();
     let meta = Arc::new(MetaService::new(&cfg, dbp.clone()));
     seed_meta(&meta).await;
@@ -253,11 +278,28 @@ dd if={bin} of={dir}/rootfs.bin bs=1024 skip=$((OFF/1024)) status=none
     let s: serde_json::Value = serde_json::from_str(&summary).unwrap();
     assert_eq!(s["packages_requested"][0], "curl");
     assert_eq!(s["thirdparty_packages"][0], "htop", "摘要要记本次烘进了哪些第三方包：{}", s["thirdparty_packages"]);
+    assert!(s["thirdparty_in_repo"].as_array().unwrap().is_empty(), "单包直链不应当有「只进仓库」的名字：{}", s["thirdparty_in_repo"]);
     assert_eq!(s["root_password_set"], true);
     assert_eq!(s["first_boot_install"], false, "本次走的是路线 A（烘进固件）");
     assert!(s["duration_secs"].as_i64().unwrap() > 0);
     assert!(s["artifacts"].as_array().unwrap().iter().any(|a| a["kind"] == "sysupgrade"));
     println!("  摘要：{}", serde_json::to_string(&s).unwrap());
+
+    // 第 6 步（镜像格式）的证据：摘要里存的必须是**回读 .config 后**的生效值，
+    // 不是前端提交值 —— 两者此刻恰好一致（ath79 上开关照写），但真相来源只能是回读。
+    let fmts = &s["image_formats"];
+    assert_eq!(fmts["target_rootfs_ext4fs"], true, "摘要要能回答那次构建实际开了 ext4：{fmts}");
+    assert_eq!(fmts["target_rootfs_targz"], true, "摘要要能回答那次构建实际开了 targz：{fmts}");
+    assert_eq!(fmts["vdi_images"], false, "没勾的必须记 false：{fmts}");
+    assert!(
+        log.iter().any(|e| e.line.contains("镜像格式（本次生效）CONFIG_TARGET_ROOTFS_EXT4FS: 启用")),
+        "日志里必须有 grep 回读那一行（日志是唯一真相的落点）"
+    );
+    assert!(
+        log.iter().any(|e| e.line.contains("CONFIG_TARGET_ROOTFS_PARTSIZE") && e.line.contains("256")),
+        "ath79 缺 PARTSIZE 原值，日志必须说破补了 256 MB（不写日志的人下次会以为 ext4 坏了）"
+    );
+    println!("  镜像格式：ext4/targz 开、vdi 关，回读日志与补值都在");
 
     // 远端本次构建目录已清理，工具链缓存保留
     let r = SshRunner::new(cfg.ssh.clone());
@@ -338,6 +380,7 @@ async fn pipeline_reports_make_image_failure_with_actionable_text() {
         eprintln!("跳过");
         return;
     };
+    let _serial = builder_guard().await;
     let dbp = db::open_memory().unwrap();
     let meta = Arc::new(MetaService::new(&cfg, dbp.clone()));
     seed_meta(&meta).await;

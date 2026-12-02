@@ -1,0 +1,12 @@
+-- 005：产物要能回答「这文件为什么不在官方清单里 / 官方那条为什么没产出来」（第 6 步 镜像格式）
+--
+-- 第 6 步之后，产物区出现两类以前没有的状态，都必须是机器可读的标记，前端按 code 出文案：
+-- - note='not_in_official_list'：本次构建造出来、扩展名属于镜像类白名单，但官方 images[]
+--   里没有的条目（典型：ath79 上勾了 targz 得到的 `*-rootfs.tar.gz`、勾了 ext4 得到的
+--   `*-ext4-sysupgrade.bin`）。这类**可下载**，但必须显式标注「官方清单没有此文件，
+--   本次按你选的格式生成」，不能让用户以为是常规固件。
+-- - note='disabled_by_choice'：官方 images[] 里有、但用户把对应格式开关关掉所以没产出。
+--   这类不可下载，也不去抓官方原件（用户明确不要这个格式，抓回来只会添乱），
+--   文案是「按你的选择未生成」—— 不再和真失败（ib_does_not_produce）混在一句「未产出」里。
+-- 空串 = 正常条目（对得上官方清单，或 manifest）。
+ALTER TABLE artifacts ADD COLUMN note TEXT NOT NULL DEFAULT '';

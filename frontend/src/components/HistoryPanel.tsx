@@ -9,6 +9,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { isRunning } from '@/lib/builds'
 import { fmtTime } from '@/lib/format'
 import { artifactText, coordText, durationText, queueSummary, STATUS_LABEL, warningLabel } from '@/lib/history'
+import { formatSummaryList } from '@/lib/imageformats'
 import { SECRET_MASK } from '@/lib/network'
 import { useApi } from '@/lib/useApi'
 
@@ -187,6 +188,12 @@ function DetailSummary({ id, row }: { id: string; row: BuildListItem }) {
         <Row k="第三方包" v={d?.spec?.thirdparty?.length ? `${d.spec.thirdparty.length} 条` : '无'} />
         <Row k="manifest 包数" v={d?.summary?.manifest_packages ?? '—'} mono />
         <Row k="ImageBuilder" v={d?.summary?.ib ? `${d.summary.ib.key}${d.summary.ib.reused ? '（复用缓存）' : '（本次新下载）'}` : '—'} />
+        {/* 第 6 步：那次构建**回读 .config 后真正生效**的格式，不是页面上当时勾了什么。
+            老构建（功能上线前）没有这个字段 → 显示 —，不猜 */}
+        <Row
+          k="镜像格式"
+          v={d?.summary?.image_formats ? formatSummaryList(d.summary.image_formats) : '—（该构建没有记录）'}
+        />
         <Row
           k="口令"
           v={
@@ -201,6 +208,18 @@ function DetailSummary({ id, row }: { id: string; row: BuildListItem }) {
         />
         <Row k="产物" v={artifactText(row.artifacts_kept, row.artifact_count).text} />
       </dl>
+      {/* 镜像格式对产物清单的两次改写：官方条目被关掉的、官方清单外补出来的。
+          历史里要能回答「那次到底产了什么」，不然过两周只剩一串文件名没法解释 */}
+      {d?.summary?.disabled_official_images?.length ? (
+        <p className="text-xs text-muted-foreground" data-testid="history-disabled-formats">
+          按那次选择未生成：{d.summary.disabled_official_images.map((x) => x.name).join('、')}
+        </p>
+      ) : null}
+      {d?.summary?.extra_image_artifacts?.length ? (
+        <p className="text-xs text-muted-foreground" data-testid="history-extra-artifacts">
+          官方清单没有、按那次选的格式生成：{d.summary.extra_image_artifacts.join('、')}
+        </p>
+      ) : null}
       <p className="text-xs text-muted-foreground" data-testid="history-secret-note">
         口令不能从历史回填：后端只把它留在进程内存里（构建结束就删），库里那三份恒为空，所以重新构建要重填。
       </p>

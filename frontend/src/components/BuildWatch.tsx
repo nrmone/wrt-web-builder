@@ -304,15 +304,42 @@ function ProgressRow(props: { stage: string; what?: string; done: number; total?
   )
 }
 
+/**
+ * 按 `err_code` 分支的固定说明（只按 code，不按文案关键词匹配 —— 这是 `docs/api.md` 里的约定：
+ * 后端改文案不会把前端判错）。
+ *
+ * 为什么 err_text 里已经有一段结论了、这里还要再说一句：`err_text` 是长报错（多行、要横向滚动），
+ * 而用户先看的是红色标题那一行。像 `packages_unresolvable` 这种“不是你的错”的结论，
+ * 不放在标题边上就会被人当成“包名写错了”去改一个本来没错的配置（实测发生过）。
+ */
+const ERR_HINTS: Record<string, string> = {
+  packages_unresolvable:
+    '这不是你的配置问题，也不是网络问题：官方 snapshots 的 target 与 arch 包索引不是同一次构建，机型默认包依赖的库在旧索引里不存在。重跑不会变好，等两侧索引日期追平后原样重跑（怎么确认见 README「官方包索引不一致」）。',
+  make_image_failed: 'make image 失败。上面“第一条报错”就是根因，不是下面的 make 记账行。',
+  packages_conflict:
+    '这几个包互相冲突（典型：一个第三方归档里同时放了两个都提供同一虚拟包的实现，比如 mihomo-alpha 与 mihomo-meta）。'
+    + '它们一起出现在要装的包列表里，apk 无解，重跑不会变好；去那条第三方包的「包名」里只留其中一个（没选中的包仍会留在本地仓库供依赖解析）。',
+  toolchain_failed: '下载 ImageBuilder 失败（已自动续传重试过几轮）。多半是官方站或链路抖动，重跑会从断点接着下；'
+    + '但如果下面的命令是 mkdir/tar 报 Permission denied 或 No space left，那是缓存目录的路径或磁盘问题，跟网络无关。',
+  env_check_failed: '构建环境不合格（体检没过），按上面体检明细里的修法处理。',
+  secrets_lost: '服务重启后，排队中的构建拿不回口令（口令有意不落库）。重新提交一次即可。',
+}
+
 function ErrorBlock({ detail }: { detail: BuildDetail | null }) {
   const code = detail?.err_code ?? 'unknown'
   const text = detail?.err_text ?? '（后端没给失败详情）'
+  const hint = ERR_HINTS[code]
   return (
     <div className="rounded-md border border-destructive/50 bg-destructive/5 p-2" data-testid="build-error">
       <p className="flex items-center gap-1.5 text-xs font-medium text-destructive">
         <AlertOctagon className="size-3.5" />
         构建失败 <span className="font-mono" data-testid="build-err-code">[{code}]</span>
       </p>
+      {hint ? (
+        <p className="mt-1 text-xs text-destructive/90" data-testid="build-err-hint" data-code={code}>
+          {hint}
+        </p>
+      ) : null}
       {/* 三段式（阶段/命令/第一条报错）就靠换行分段，折行会把它揉成一团，所以用 pre + 横向滚动 */}
       <pre className="mt-1 overflow-x-auto whitespace-pre text-xs" data-testid="build-err-text">
         {text}

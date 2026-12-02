@@ -7,9 +7,15 @@
 //!    不隔离的话产物落在 `<IB>/bin/targets/...`，而 `<IB>` 是按 (版本,target,subtarget) 复用的缓存 ——
 //!    上一轮的旧固件会躺在同一个目录里，"文件存在"就不再等于"这次构建成功了"，
 //!    用户会把上一次的固件当成新的刷进去。隔离后清理也简单：删掉 `<build_dir>` 就干净了。
-//! 2. **只有名字能在官方 `images[]` 里找到的文件才 `present=1`**。
-//!    "目录里有文件"不是产物可用的证据：文件名对不上意味着我们的假设（命名 = 官方 image_prefix + profile）
-//!    已经破了，这时候宁可报"没产出"，也不要给前端一个来路不明的下载链接。
+//! 2. **产物放开的边界**（第 6 步「镜像格式」之后修订）：
+//!    官方 `images[]` 对得上的名字 → 正常可下载；
+//!    官方没有、但扩展名属于镜像类白名单（`.img/.iso/.qcow2/...`）的文件 → **也可下载**，
+//!    入库带 `note=not_in_official_list`，前端必须标注"官方清单没有此文件，本次按你选的格式生成"。
+//!    这样放开是安全的：`BIN_DIR` 是本次构建独占的全新目录，里面的文件必然出自本次 make；
+//!    中间产物（`bom.cdx.json`、`.buildinfo`、`sha256sums`）不在白名单，继续不开放。
+//!    反过来，官方有、这次因为用户把对应格式关掉而没产出的条目 → `note=disabled_by_choice`，
+//!    不再和"真失败（ib_does_not_produce）"混在一句"未产出"里，也不去抓官方原件
+//!    （用户明确不要这个格式，抓个官方原件回来只会添乱）。
 //! 3. **sha256 自己在构建机上算，不和官方的比**。
 //!    我们加了包、改了配置，固件内容必然和官方不同，官方那个 sha256 只用来核对"下载/回传有没有坏"，
 //!    拿它当校验依据会把每一次正常构建都判成失败。
@@ -21,12 +27,13 @@ use rusqlite::params;
 use serde_json::{json, Value};
 
 use crate::build::{Level, Progress};
+use crate::build::imagefmt;
 use crate::config::Config;
 use crate::db::Db;
 use crate::error::ApiError;
 use crate::meta::http::Http;
 use crate::runner::{human_bytes, Runner, TransferProgress};
-use crate::spec::sh_quote;
+use crate::spec::{sh_quote, ImageFormats};
 
 /// 官方 images[] 里的一项。
 #[derive(Debug, Clone)]
@@ -62,6 +69,11 @@ pub struct Row {
     pub origin: String,
     /// origin=official 时的下载地址（相对 IWRT_DOWNLOAD_BASE），入库便于排查
     pub url: String,
+    /// 机器可读的补充标记（进 `artifacts.note`，前端按它出文案，不按中文匹配）：
+    /// - `not_in_official_list`：官方清单没有、按用户所选格式生成的镜像类文件（可下载）
+    /// - `disabled_by_choice`：官方清单有、但用户把对应格式开关关掉所以没生成（不可下载）
+    /// - 空串：正常条目
+    pub note: String,
 }
 
 /// 对齐结果。
@@ -70,8 +82,16 @@ pub struct Plan {
     pub rows: Vec<Row>,
     /// 官方有、这次没做出来的文件名（`ib_does_not_produce` 告警用）
     pub missing: Vec<String>,
+    /// 官方有、但因为用户把对应格式关掉而没产出：（文件名, 责任开关）——
+    /// 不抓官方原件、不算失败，前端标"按你的选择未生成"
+    pub disabled: Vec<(String, &'static str)>,
     /// 做出来了但官方列表里没有的文件（只记日志，不开放下载）
     pub extra: Vec<String>,
+    /// extra 里按镜像类扩展名放开下载的那些（note=not_in_official_list）
+    pub extra_published: Vec<String>,
+    /// 官方列的是未压缩名（`.qcow2` 等），本次 make 落盘的是同名 `.gz` 变体：
+    /// （官方名, 实际名）。不算缺产，官方名那行的 note=`compressed_variant`。
+    pub compressed: Vec<(String, String)>,
     /// 包清单文件（`<前缀>-<profile>.manifest`），manifest 校验与"装了哪些包"的展示都靠它
     pub manifest: Option<String>,
 }
@@ -115,11 +135,89 @@ pub fn kind_of(itype: &str) -> &'static str {
     }
 }
 
+/// 镜像类扩展名：BIN_DIR 里对不上官方清单、但属于这些扩展名的文件也放开下载
+/// （见模块头决定 2）。中间产物（`bom.cdx.json`、`.buildinfo`、`sha256sums`）
+/// 不在白名单，继续不开放；`.manifest` 走单独分支（核对包列表的凭据）。
+/// 后四个是**压缩虚拟盘**：官方清单写的是未压缩名（armsr 25.12.2 官方列 `ext4-combined-efi.qcow2`），
+/// 但 IB 对 ext4 底盘的虚拟盘总是 gzip 之后才落进 BIN_DIR（真机实测只有 `.qcow2.gz`/`.vmdk.gz`，
+/// 未压缩原名不存在）。缺了这四行，用户会同时看到「qcow2 没产出」和「多了个来路不明的 .gz」。
+pub const IMAGE_EXTS: [&str; 15] = [
+    ".img", ".img.gz", ".img.xz", ".bin", ".iso", ".qcow2", ".vdi", ".vmdk", ".vhdx", ".tar.gz", ".cpio.gz",
+    ".qcow2.gz", ".vdi.gz", ".vmdk.gz", ".vhdx.gz",
+];
+
+/// 虚拟盘原始扩展名 → IB 实际落盘的压缩名。用于把「官方要 .qcow2、本次产出 .qcow2.gz」
+/// 这一对连起来（见 align 里的互认分支）。
+pub const COMPRESSED_VARIANTS: [(&str, &str); 4] = [
+    (".qcow2", ".qcow2.gz"),
+    (".vdi", ".vdi.gz"),
+    (".vmdk", ".vmdk.gz"),
+    (".vhdx", ".vhdx.gz"),
+];
+
+/// 官方条目缺产时，找它的压缩变体。返回 BIN_DIR 里实际存在的那个名字。
+pub fn compressed_variant_of<'a>(off_name: &str, produced_names: &[&'a str]) -> Option<&'a str> {
+    let actual = COMPRESSED_VARIANTS
+        .iter()
+        .find_map(|(raw, gz)| off_name.strip_suffix(raw).map(|stem| format!("{stem}{gz}")))?;
+    produced_names.iter().find(|n| **n == actual.as_str()).copied()
+}
+
+pub fn is_image_like(name: &str) -> bool {
+    IMAGE_EXTS.iter().any(|e| name.ends_with(e))
+}
+
+/// 官方条目没产出时，判断是不是「某个格式开关被用户关掉」导致的必然结果。
+/// 判断依据是实测的官方 `images[]` 字段（armsr/x86 的真实条目）：
+/// `filesystem` 段（squashfs/ext4/targz）、文件名后缀（.iso/.qcow2/…）、
+/// 以及 x86 的二级门（`IMAGES-$(CONFIG_GRUB_IMAGES)` / `…GRUB_EFI…`，条目里以
+/// `combined` / `combined-efi` 命名）。匹配上就不再走 `ib_does_not_produce`，
+/// 也不去抓官方原件 —— 用户明确不要这个格式，抓回来只会添乱。
+/// 映射刻意保守：认不出的一律按原路（真失败）处理。
+pub fn responsible_symbol(off: &OfficialImage, fmts: &ImageFormats) -> Option<&'static str> {
+    let name = off.name.as_str();
+    match off.filesystem.as_str() {
+        "squashfs" if !imagefmt::flag(fmts, "target_rootfs_squashfs") => return Some("CONFIG_TARGET_ROOTFS_SQUASHFS"),
+        "ext4" if !imagefmt::flag(fmts, "target_rootfs_ext4fs") => return Some("CONFIG_TARGET_ROOTFS_EXT4FS"),
+        "targz" if !imagefmt::flag(fmts, "target_rootfs_targz") => return Some("CONFIG_TARGET_ROOTFS_TARGZ"),
+        _ => {}
+    }
+    if name.ends_with("-rootfs.tar.gz") && !imagefmt::flag(fmts, "target_rootfs_targz") {
+        return Some("CONFIG_TARGET_ROOTFS_TARGZ");
+    }
+    for (ext, field, sym) in [
+        (".qcow2", "qcow2_images", "CONFIG_QCOW2_IMAGES"),
+        (".vdi", "vdi_images", "CONFIG_VDI_IMAGES"),
+        (".vmdk", "vmdk_images", "CONFIG_VMDK_IMAGES"),
+        (".vhdx", "vhdx_images", "CONFIG_VHDX_IMAGES"),
+    ] {
+        if name.ends_with(ext) && !imagefmt::flag(fmts, field) {
+            return Some(sym);
+        }
+    }
+    if name.ends_with(".iso") && !imagefmt::flag(fmts, "iso_images") {
+        return Some("CONFIG_ISO_IMAGES");
+    }
+    // x86 二级门：关掉对应引导项时，combined/combined-efi 全家（img、虚拟盘、iso）都不产。
+    // 若这条映射在别的机型上偏保守（其实还产），后果只是条目被标成「按选择未生成」，
+    // 文件本身照常作为额外产物出现 —— 不会吞文件。
+    let efi = name.contains("combined-efi") || name.ends_with("image-efi.iso");
+    if efi && !imagefmt::flag(fmts, "grub_efi_images") {
+        return Some("CONFIG_GRUB_EFI_IMAGES");
+    }
+    if !efi && (name.contains("combined") || name.ends_with("image.iso")) && !imagefmt::flag(fmts, "grub_images") {
+        return Some("CONFIG_GRUB_IMAGES");
+    }
+    None
+}
+
 /// 把"官方期望"和"实际产出"对齐。
 ///
-/// 只有名字精确匹配官方 `images[]` 的文件才 `present=1`；`*.manifest` 单独归 `kind=manifest`
-/// （它不在官方列表里 —— 官方发布时会剥掉 manifest，但 ImageBuilder 会生成，是我们验证包是否真装进去的唯一凭据）。
-pub fn align(official: &[OfficialImage], produced: &[Produced], out_dir: &str) -> Plan {
+/// 规则见模块头决定 2：官方条目精确匹配 → 可下载；对不上但是镜像类扩展名 → 也可下载（带 note）；
+/// 官方条目缺产且对应开关被用户关掉 → `disabled`（带 note，不可下载、不抓官方原件）；
+/// `*.manifest` 单独归 `kind=manifest`（官方发布时会剥掉 manifest，但 ImageBuilder 会生成，
+/// 是我们验证包是否真装进去的唯一凭据）。
+pub fn align(official: &[OfficialImage], produced: &[Produced], out_dir: &str, fmts: &ImageFormats) -> Plan {
     let mut plan = Plan::default();
     let mut seen: Vec<&str> = produced.iter().map(|p| p.name.as_str()).collect();
 
@@ -136,12 +234,54 @@ pub fn align(official: &[OfficialImage], produced: &[Produced], out_dir: &str) -
                     path: format!("{out_dir}/{}", off.name),
                     origin: "build".into(),
                     url: String::new(),
+                    note: String::new(),
                 });
                 if let Some(pos) = seen.iter().position(|n| *n == off.name.as_str()) {
                     seen.swap_remove(pos);
                 }
             }
-            None => plan.missing.push(off.name.clone()),
+            None => match responsible_symbol(off, fmts) {
+                Some(sym) => {
+                    plan.disabled.push((off.name.clone(), sym));
+                    // seed 行的 note 由这条 upsert 更新上来：present 保持 0，
+                    // 前端据此标「按你的选择未生成」，而不是「IB 没产出」。
+                    plan.rows.push(Row {
+                        name: off.name.clone(),
+                        kind: kind_of(&off.itype).to_string(),
+                        filesystem: off.filesystem.clone(),
+                        size: None,
+                        sha256: String::new(),
+                        present: false,
+                        path: format!("{out_dir}/{}", off.name),
+                        origin: "build".into(),
+                        url: String::new(),
+                        note: "disabled_by_choice".into(),
+                    });
+                }
+                None => {
+                    // 名字互认：官方要 `.qcow2`，本次落盘的是同名 `.qcow2.gz`（armsr 真机实测）。
+                    // 不互认的话会同时出现「官方 qcow2 没产出（ib_does_not_produce）」和
+                    // 「多了个来路不明的 .gz」，两条都是误导。
+                    match compressed_variant_of(&off.name, &seen) {
+                        Some(gz) => {
+                            plan.compressed.push((off.name.clone(), gz.to_string()));
+                            plan.rows.push(Row {
+                                name: off.name.clone(),
+                                kind: kind_of(&off.itype).to_string(),
+                                filesystem: off.filesystem.clone(),
+                                size: None,
+                                sha256: String::new(),
+                                present: false,
+                                path: format!("{out_dir}/{gz}"),
+                                origin: "build".into(),
+                                url: String::new(),
+                                note: "compressed_variant".into(),
+                            });
+                        }
+                        None => plan.missing.push(off.name.clone()),
+                    }
+                }
+            },
         }
     }
     for extra in seen {
@@ -157,19 +297,27 @@ pub fn align(official: &[OfficialImage], produced: &[Produced], out_dir: &str) -
                 path: format!("{out_dir}/{extra}"),
                 origin: "build".into(),
                 url: String::new(),
+                note: String::new(),
             });
         } else {
+            // 对不上官方列表。镜像类扩展名放开下载（BIN_DIR 是本次独占的新目录，
+            // 里面的文件必然出自本次 make）；中间产物继续不开放。
             plan.extra.push(extra.to_string());
+            let open = is_image_like(extra);
+            if open {
+                plan.extra_published.push(extra.to_string());
+            }
             plan.rows.push(Row {
                 name: extra.to_string(),
                 kind: "other".to_string(),
                 filesystem: String::new(),
                 size: produced.iter().find(|p| p.name == extra).map(|p| p.size),
                 sha256: String::new(),
-                present: false, // 对不上官方列表 → 不开放下载（见模块头的决定 2）
+                present: open,
                 path: format!("{out_dir}/{extra}"),
                 origin: "build".into(),
                 url: String::new(),
+                note: if open { "not_in_official_list".into() } else { String::new() },
             });
         }
     }
@@ -392,6 +540,7 @@ pub async fn fetch_official(
             path: String::new(),
             origin: "official".into(),
             url: http.url(&rf.path),
+            note: String::new(),
         };
         // 本地已有且哈希对得上就复用（SSE 断线重连、人工重试回传不该重下 8 MB）
         if let Ok(bytes) = std::fs::read(&dst) {
@@ -464,14 +613,14 @@ pub async fn record(db: &Db, build_id: &str, rows: &[Row]) -> Result<(), ApiErro
     let g = db.lock().await;
     for r in rows {
         g.execute(
-            "INSERT INTO artifacts (build_id, name, kind, filesystem, size, sha256, path, present, origin, url)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+            "INSERT INTO artifacts (build_id, name, kind, filesystem, size, sha256, path, present, origin, url, note)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
              ON CONFLICT(build_id, name) DO UPDATE SET
                kind=excluded.kind, filesystem=excluded.filesystem, size=excluded.size,
                sha256=excluded.sha256, path=excluded.path, present=excluded.present,
-               origin=excluded.origin, url=excluded.url",
+               origin=excluded.origin, url=excluded.url, note=excluded.note",
             params![build_id, r.name, r.kind, r.filesystem, r.size.map(|s| s as i64), r.sha256, r.path,
-                    r.present as i64, r.origin, r.url],
+                    r.present as i64, r.origin, r.url, r.note],
         )
         .map_err(|e| ApiError::internal(format!("写入产物记录失败：{e}")))?;
     }
@@ -497,7 +646,7 @@ pub async fn list(db: &Db, build_id: &str) -> Result<Vec<Value>, ApiError> {
     let g = db.lock().await;
     let mut stmt = g
         .prepare(
-            "SELECT name, kind, filesystem, size, sha256, present, origin FROM artifacts \
+            "SELECT name, kind, filesystem, size, sha256, present, origin, note FROM artifacts \
              WHERE build_id=?1 ORDER BY present DESC, kind, name",
         )
         .map_err(|e| ApiError::internal(format!("读取产物清单失败：{e}")))?;
@@ -519,6 +668,10 @@ pub async fn list(db: &Db, build_id: &str) -> Result<Vec<Value>, ApiError> {
                 // 否则用户会以为自己加的 curl 在这份固件里
                 "origin": r.get::<_, String>(6)?,
                 "built_here": r.get::<_, String>(6)? != "official",
+                // 机器可读标记（not_in_official_list / disabled_by_choice / 空串）。
+                // 产物区按它出文案：区分「按你选的格式生成的额外文件」与「按你的选择未生成」，
+                // 不许前端去匹配中文句子。
+                "note": r.get::<_, String>(7)?,
             }))
         })
         .map_err(|e| ApiError::internal(format!("读取产物清单失败：{e}")))?;
@@ -556,17 +709,22 @@ mod tests {
         }
     }
 
-    /// 契约点名的对齐：只有官方列表里的名字才 present=1
+    /// 契约点名的对齐（第 6 步之后）：官方对得上 → 可下载；
+    /// 官方没有但扩展名是镜像类 → 可下载 + note；中间产物 → 不开放。
     #[test]
-    fn only_names_matching_official_list_are_publishable() {
+    fn official_matches_publishable_image_like_extras_publishable_with_note() {
         let off = parse_images(CARAMBOLA2);
         let got = produced(&[
             ("immortalwrt-24.10.7-ath79-generic-8dev_carambola2-squashfs-sysupgrade.bin", 8_388_608),
             ("immortalwrt-24.10.7-ath79-generic-8dev_carambola2.manifest", 4_096),
+            // 第 6 步勾了 targz/ext4 才会出现的两类"官方清单里没有"的文件
             ("immortalwrt-24.10.7-ath79-generic-8dev_carambola2-rootfs.tar.gz", 1_000),
-            ("别的机型-sysupgrade.bin", 999),
+            ("immortalwrt-24.10.7-ath79-generic-8dev_carambola2-ext4-sysupgrade.bin", 999),
+            // 中间产物：白名单外，继续不开放
+            ("immortalwrt-24.10.7-ath79-generic-8dev_carambola2.bom.cdx.json", 10),
+            ("immortalwrt-24.10.7-ath79-generic-8dev_carambola2.buildinfo", 20),
         ]);
-        let p = align(&off, &got, "/opt/wrtbuilder/builds/b1/out");
+        let p = align(&off, &got, "/opt/wrtbuilder/builds/b1/out", &ImageFormats::default());
 
         let sys = p.rows.iter().find(|r| r.kind == "sysupgrade").unwrap();
         assert!(sys.present);
@@ -575,25 +733,156 @@ mod tests {
 
         // 官方有、IB 没产出 → 记进 missing（实测 IB 不产 initramfs-kernel.bin）
         assert_eq!(p.missing, vec!["immortalwrt-24.10.7-ath79-generic-8dev_carambola2-initramfs-kernel.bin"]);
-        assert_eq!(p.firmware().len(), 1);
+        // sysupgrade + 放开的 tar.gz + 放开的 ext4 bin = 3
+        assert_eq!(p.firmware().len(), 3);
 
-        // manifest 可下载（用户要核对包列表），其余对不上官方名字的不开放下载
+        // 放开的两个必须带 not_in_official_list，前端据此标注"官方清单没有此文件"
+        for r in p.rows.iter().filter(|r| r.kind == "other" && r.present) {
+            assert_eq!(r.note, "not_in_official_list", "{} 放开下载必须带标记", r.name);
+        }
+        assert_eq!(
+            p.extra_published,
+            vec![
+                "immortalwrt-24.10.7-ath79-generic-8dev_carambola2-rootfs.tar.gz",
+                "immortalwrt-24.10.7-ath79-generic-8dev_carambola2-ext4-sysupgrade.bin",
+            ]
+        );
+        // manifest 可下载（用户要核对包列表）；中间产物不开放、不带 note
         let m = p.rows.iter().find(|r| r.kind == "manifest").unwrap();
         assert!(m.present);
         assert_eq!(p.manifest.as_deref(), Some("immortalwrt-24.10.7-ath79-generic-8dev_carambola2.manifest"));
-        for r in p.rows.iter().filter(|r| r.kind == "other") {
-            assert!(!r.present, "{} 不该开放下载", r.name);
+        let unpublished: Vec<&str> = p.rows.iter().filter(|r| r.kind == "other" && !r.present).map(|r| r.name.as_str()).collect();
+        assert_eq!(unpublished.len(), 2, "bom/buildinfo 不该开放下载：{unpublished:?}");
+        assert!(unpublished.iter().all(|n| n.contains("bom") || n.contains("buildinfo")));
+        assert_eq!(p.extra.len(), 4, "{:?}", p.extra);
+    }
+
+    #[test]
+    fn image_like_whitelist_covers_image_exts_not_intermediates() {
+        for n in [
+            "x.img", "x.img.gz", "x.img.xz", "x-sysupgrade.bin", "image.iso",
+            "x-combined.qcow2", "x-combined.vdi", "x-combined.vmdk", "x-combined.vhdx",
+            "x-rootfs.tar.gz", "x-rootfs.cpio.gz",
+        ] {
+            assert!(is_image_like(n), "{n} 应在镜像类白名单里");
         }
-        assert_eq!(p.extra.len(), 2, "{:?}", p.extra);
+        for n in ["x.manifest", "x.bom.cdx.json", "x.buildinfo", "sha256sums", "x.control"] {
+            assert!(!is_image_like(n), "{n} 不该在镜像类白名单里");
+        }
     }
 
     #[test]
     fn empty_output_means_nothing_is_publishable() {
         let off = parse_images(CARAMBOLA2);
-        let p = align(&off, &[], "/x");
-        assert!(p.rows.is_empty());
-        assert_eq!(p.missing.len(), 2, "官方两个都缺，要报两条 ib_does_not_produce");
+        let p = align(&off, &[], "/x", &ImageFormats::default());
+        // squashfs 是开着的（默认勾），它的缺产是真失败走 missing；initramfs 不归开关管也走 missing
+        assert!(p.rows.is_empty(), "没有任何产出就不该有行（disabled 行只有对应开关被关掉时才写）");
+        assert_eq!(p.missing.len(), 2, "官方两个都缺且与开关无关，要报两条 ib_does_not_produce");
         assert!(p.firmware().is_empty());
+    }
+
+    /// x86 形态官方清单（条目形态取自实测 25.12.2 的 images[]）：
+    /// 用户只勾 squashfs + 两个引导项时，ext4/targz/iso/vmdk 的缺产**不是失败**，
+    /// 要按 artifact_disabled_by_choice 标注，且不去抓官方原件补产。
+    #[test]
+    fn entries_disabled_by_choice_split_from_real_failures() {
+        const X86_IMAGES: &str = r#"[
+          {"filesystem":"squashfs","name":"immortalwrt-25.12.2-x86-64-generic-squashfs-combined.img.gz","type":"combined"},
+          {"filesystem":"ext4","name":"immortalwrt-25.12.2-x86-64-generic-ext4-combined.img.gz","type":"combined"},
+          {"filesystem":"targz","name":"immortalwrt-25.12.2-x86-64-generic-targz-rootfs.tar.gz","type":"rootfs"},
+          {"filesystem":"squashfs","name":"immortalwrt-25.12.2-x86-64-generic-squashfs-combined.vmdk","type":"combined"},
+          {"name":"immortalwrt-25.12.2-x86-64-generic-image.iso","type":"image.iso"},
+          {"filesystem":"squashfs","name":"immortalwrt-25.12.2-x86-64-generic-squashfs-combined-efi.vmdk","type":"combined-efi"}
+        ]"#;
+        let off = parse_images(X86_IMAGES);
+        let got = produced(&[("immortalwrt-25.12.2-x86-64-generic-squashfs-combined.img.gz", 7_000_000)]);
+        let p = align(&off, &got, "/x", &ImageFormats::default());
+
+        assert!(p.missing.is_empty(), "缺的每一项都能归因到没勾的开关：{:?}", p.missing);
+        let mut d: Vec<(&str, &str)> = p.disabled.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+        d.sort();
+        assert_eq!(
+            d,
+            vec![
+                ("immortalwrt-25.12.2-x86-64-generic-ext4-combined.img.gz", "CONFIG_TARGET_ROOTFS_EXT4FS"),
+                ("immortalwrt-25.12.2-x86-64-generic-image.iso", "CONFIG_ISO_IMAGES"),
+                ("immortalwrt-25.12.2-x86-64-generic-squashfs-combined-efi.vmdk", "CONFIG_VMDK_IMAGES"),
+                ("immortalwrt-25.12.2-x86-64-generic-squashfs-combined.vmdk", "CONFIG_VMDK_IMAGES"),
+                ("immortalwrt-25.12.2-x86-64-generic-targz-rootfs.tar.gz", "CONFIG_TARGET_ROOTFS_TARGZ"),
+            ]
+        );
+        // disabled 条目要落行（present=0 + note），产物区才能显示「按你的选择未生成」
+        for (name, _) in &p.disabled {
+            let row = p.rows.iter().find(|r| &r.name == name).expect("disabled 必须有行");
+            assert!(!row.present);
+            assert_eq!(row.note, "disabled_by_choice");
+        }
+    }
+
+    /// x86 二级门：GRUB（BIOS）关掉时 combined.*（非 efi）全家缺产归 GRUB；
+    /// 引导项开着时 combined 缺产就是真失败。
+    #[test]
+    fn grub_second_gate_attribution_only_when_switch_off() {
+        let off = parse_images(
+            r#"[{"filesystem":"squashfs","name":"immortalwrt-25.12.2-x86-64-generic-squashfs-combined.img.gz","type":"combined"}]"#,
+        );
+        let f = ImageFormats { grub_images: false, ..Default::default() };
+        let p = align(&off, &[], "/x", &f);
+        assert_eq!(p.disabled, vec![("immortalwrt-25.12.2-x86-64-generic-squashfs-combined.img.gz".to_string(), "CONFIG_GRUB_IMAGES")]);
+        let p2 = align(&off, &[], "/x", &ImageFormats::default());
+        assert_eq!(p2.missing.len(), 1, "开关开着却缺产 = 真失败，不许甩锅给用户的选择");
+    }
+
+    /// armsr 25.12.2 真机实测形态：官方清单列 `ext4-combined-efi.qcow2`/`.vmdk`（未压缩名），
+    /// IB 对 ext4 底盘虚拟盘实际落盘的是同名 `.gz`。名字互认：官方行不算缺产
+    /// （note=compressed_variant），`.gz` 行照常可下载（not_in_official_list），missing 必须为空 ——
+    /// 否则用户会看到「qcow2 没产出」和「多了个来路不明的 .gz」两条互相矛盾的提示。
+    #[test]
+    fn compressed_variant_pairs_official_name_with_gz_output() {
+        let off = parse_images(
+            r#"[{"filesystem":"ext4","name":"immortalwrt-25.12.2-armsr-armv8-generic-ext4-combined-efi.qcow2","type":"combined-efi"},
+                {"filesystem":"ext4","name":"immortalwrt-25.12.2-armsr-armv8-generic-ext4-combined-efi.vmdk","type":"combined-efi"}]"#,
+        );
+        let got = produced(&[
+            ("immortalwrt-25.12.2-armsr-armv8-generic-ext4-combined-efi.qcow2.gz", 21_511_213),
+            ("immortalwrt-25.12.2-armsr-armv8-generic-ext4-combined-efi.vmdk.gz", 21_510_462),
+        ]);
+        // 与真机 B 场景同构：ext4 + qcow2 + vmdk 都勾着（ext4 不勾的话条目先归 EXT4FS 门，轮不到互认）
+        let f = ImageFormats { qcow2_images: true, vmdk_images: true, target_rootfs_ext4fs: true, ..Default::default() };
+        let p = align(&off, &got, "/x", &f);
+        assert!(p.missing.is_empty(), "落盘了压缩变体就不是缺产：{:?}", p.missing);
+        assert!(p.disabled.is_empty(), "用户勾了 qcow2/vmdk，绝不能判成「按选择未生成」");
+        assert_eq!(
+            p.compressed,
+            vec![
+                (
+                    "immortalwrt-25.12.2-armsr-armv8-generic-ext4-combined-efi.qcow2".to_string(),
+                    "immortalwrt-25.12.2-armsr-armv8-generic-ext4-combined-efi.qcow2.gz".to_string()
+                ),
+                (
+                    "immortalwrt-25.12.2-armsr-armv8-generic-ext4-combined-efi.vmdk".to_string(),
+                    "immortalwrt-25.12.2-armsr-armv8-generic-ext4-combined-efi.vmdk.gz".to_string()
+                ),
+            ]
+        );
+        let q = p.rows.iter().find(|r| r.name.ends_with(".qcow2")).unwrap();
+        assert!(!q.present, "未压缩名没有文件，行本身不可下载");
+        assert_eq!(q.note, "compressed_variant");
+        assert!(q.path.ends_with(".qcow2.gz"), "行要指向实际存在的文件");
+        let gz = p.rows.iter().find(|r| r.name.ends_with(".qcow2.gz")).unwrap();
+        assert!(gz.present && gz.note == "not_in_official_list");
+        // 开关关了就不该走互认（disabled 优先）：关掉 qcow2，同一份 produced 应判 disabled
+        let f_off = ImageFormats { qcow2_images: false, vmdk_images: false, target_rootfs_ext4fs: true, ..Default::default() };
+        let p3 = align(&off, &got, "/x", &f_off);
+        assert_eq!(
+            p3.disabled.iter().map(|(n, s)| (n.as_str(), *s)).collect::<Vec<_>>(),
+            vec![
+                ("immortalwrt-25.12.2-armsr-armv8-generic-ext4-combined-efi.qcow2", "CONFIG_QCOW2_IMAGES"),
+                ("immortalwrt-25.12.2-armsr-armv8-generic-ext4-combined-efi.vmdk", "CONFIG_VMDK_IMAGES"),
+            ],
+            "关了 qcow2/vmdk 就该按选择未生成，不该再走压缩互认"
+        );
+        assert!(p3.compressed.is_empty());
     }
 
     #[test]

@@ -66,7 +66,7 @@ export function ArtifactPanel({ buildId }: { buildId: string | null }) {
           {/* 只有"这条请求已经回来、而且确实是当前选中的那条"才显示构建号。
               不这样做会怎样：从历史里点另一条时，新详情还在路上，标题上仍写着上一条的 id ——
               用户以为下面那列文件是刚点的那条，实际是上一条的。P4 用打包产物回归时就是这么撞上的：
-              构建机慢、详情请求在飞，产物区顶上的 id 停在正在跑的那条，行内按钮数量也跟着错。 */}
+              对端慢、详情请求在飞，产物区顶上的 id 停在正在跑的那条，行内按钮数量也跟着错。 */}
           {d && d.id === buildId ? (
             <div className="flex flex-col items-end gap-1">
               <span className="font-mono text-xs text-muted-foreground" data-testid="artifact-build-id">

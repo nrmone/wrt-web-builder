@@ -13,6 +13,7 @@
 //!   `events` 事件总线、`queue` 串行队列、`pipeline` 阶段编排
 
 pub mod envcheck;
+pub mod imagefmt;
 pub mod overlay;
 pub mod pipeline;
 pub mod artifact;

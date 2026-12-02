@@ -23,7 +23,7 @@
 use serde::Serialize;
 
 use crate::runner::{RunError, Runner};
-use crate::spec::{sh_quote, BuildSpec};
+use crate::spec::{sh_quote, BuildSpec, DEFAULT_LAN_IP};
 
 /// 脚本在 overlay 里的路径（相对 overlay 根，也就是固件里的绝对路径去掉开头 `/`）
 pub const SCRIPT_REL_PATH: &str = "etc/uci-defaults/zzz-webbuilder";
@@ -203,6 +203,65 @@ pub async fn hash_root_password(
     Ok(hash)
 }
 
+/// LAN IPv4 那一段：先探测机型自己的写法，再按同一种写法改地址，**掩码原样继承**。
+///
+/// 为什么不能只写一行 `uci set network.lan.ipaddr='x'`（这就是 x86/64 真机上那次"刷完 ping 不通"）：
+///
+/// 1. 出厂的 `/etc/config/network` 不在镜像里，是首次开机由 base-files 的 `config_generate`
+///    按机型 `board.json` 现生成的。25.12（OpenWrt master 系）里静态地址是 **CIDR list**：
+///    `add_list network.lan.ipaddr='192.168.1.1/24'`，**不写** `option netmask`；
+///    24.10 及以前才是 `option ipaddr` + `option netmask`。
+/// 2. uci 的 `set` 碰到 list 会把整个 list 换成单值 option（uci `list.c: uci_set()` →
+///    `uci_alloc_option()`），`/24` 一起被丢掉。用 25.12.2 x86-64 镜像里解出来的目标机自己的
+///    `/sbin/uci` 实测：`list ipaddr '192.168.1.1/24'` → `option ipaddr '192.168.1.50'`。
+/// 3. netifd 的静态协议在"既没有 `option netmask`、地址串又没有 `/前缀`"时按 **/32** 配
+///    （netifd `proto.c: proto_apply_static_ip_settings()` 里 `unsigned int netmask = 32;`），
+///    br-lan 于是没有子网的直连路由 → 刷完 ping 不通、LuCI 打不开，LuCI 里子网掩码显示为空。
+///
+/// 所以运行时先探一下机型用的是哪种形态（有没有 `option netmask`），再按同一种形态写：
+/// 老形态只换 ipaddr（`option netmask` 一个字都不动，出厂是 /16 也照原样）；
+/// 新形态先 `delete` 再 `add_list` 带前缀的 CIDR，前缀从机型现值里读，脏值/读不到回落 24。
+/// 不 sniff 版本号：形态差异在设备上用一条 `uci get` 就能分辨；按版本猜在 snapshot /
+/// 新发行版上会猜错（24.10 与 25.12 之间这个形态就换过一次）。
+///
+/// 顺带把 `proto` 置 `static`：少数机型 lan 出厂是 `dhcp`，不置的话填的 LAN IP 根本不生效
+/// （现象：刷完设备还是从上级 DHCP 拿地址，按填的地址访问连不上）。代价是这类机型刷完
+/// LAN 口变成我们填的静态网段，接 LAN 的设备要跟着改网段 —— 有意为之。
+fn lan_ip_block(ip: &str) -> String {
+    debug_assert!(
+        is_here_doc_safe(ip),
+        "LAN IP 已由 spec::check() 校验过，不该走到这里还带怪字符：{ip:?}"
+    );
+    format!(
+        "\n# LAN IPv4（出厂默认 {DEFAULT_LAN_IP}）\n\
+         # 掩码必须跟着地址走：uci 的 set 会把 list 打平成单值 option，CIDR 里的 /前缀 会丢，\n\
+         # 而 netifd 的静态协议在既没有 option netmask、地址又没有 /前缀 时按 /32 配\n\
+         # → br-lan 没有子网路由，现象是刷完 ping 不通、LuCI 打不开、LuCI 里子网掩码是空的。\n\
+         # 所以先看机型自己怎么写（有没有 option netmask），再照同一种写法改，掩码原样继承。\n\
+         uci -q batch <<'{HERE}'\n\
+         set network.lan.proto='static'\n\
+         {HERE}\n\
+         if uci -q get network.lan.netmask > /dev/null 2>&1; then\n\
+         \t# 老形态（24.10 及以前）：掩码在 option netmask 里，只换地址就够\n\
+         \tuci -q batch <<'{HERE}'\n\
+         {}\n\
+         {HERE}\n\
+         else\n\
+         \t# 新形态（25.12 / master）：地址是 CIDR list，必须带 /前缀，前缀沿用机型现值。\n\
+         \t# 引号只交给 shell：uci 把 argv 里第一个 = 之后的内容原样当值，\n\
+         \t# 写成 add_list \"path\"=\"'…'\" 会把单引号本身写进值里。\n\
+         \tlan_cur=\"$(uci -q get network.lan.ipaddr)\"\n\
+         \tlan_cur=\"${{lan_cur%% *}}\"\n\
+         \tlan_pfx=\"${{lan_cur##*/}}\"\n\
+         \tcase \"$lan_pfx\" in ''|*[!0-9]*) lan_pfx=24 ;; esac\n\
+         \t[ \"$lan_pfx\" -ge 1 ] && [ \"$lan_pfx\" -le 32 ] || lan_pfx=24\n\
+         \tuci -q delete network.lan.ipaddr\n\
+         \tuci -q add_list \"network.lan.ipaddr\"'='{ip}/\"$lan_pfx\"\n\
+         fi\n",
+        batch_line("network.lan.ipaddr", ip)
+    )
+}
+
 /// 按 spec 生成脚本。`root_pw_hash` 是构建机上 `openssl passwd -6` 的结果；
 /// 用户没填 root 密码时传 `None`（整段不生成，**不是**在脚本里写 `if`）。
 pub fn render(spec: &BuildSpec, root_pw_hash: Option<&str>) -> Overlay {
@@ -230,19 +289,26 @@ pub fn render(spec: &BuildSpec, root_pw_hash: Option<&str>) -> Overlay {
     // ---- LAN IPv4 ----
     let lan = spec.lan_ip.trim();
     if !lan.is_empty() {
-        push(
-            "lan_ip",
-            format!(
-                "\n# LAN IPv4（出厂默认 192.168.1.1）\nuci -q batch <<'{HERE}'\n{}\n{HERE}\n",
-                batch_line("network.lan.ipaddr", lan)
-            ),
-        );
+        push("lan_ip", lan_ip_block(lan));
     }
 
     // ---- PPPoE ----
     if spec.pppoe.enabled {
         // 用户名/口令是用户原文，一律走 uci_set_line（见那里的注释：here-doc 会被 uci 二次解析）
-        let lines = [batch_line("network.wan.proto", "pppoe")];
+        //
+        // 顺手清掉出厂 wan 里的静态地址残留：出厂 `wan` 是 static 的机型（x86 部分 profile、
+        // 一些厂商定制机）切到 pppoe 后，那些 `ipaddr`/`netmask`/`gateway` 还挂在 section 上，
+        // 现象是"拨号能上，但从这台设备访问局域网 / 路由行为怪"。出厂 wan 是 dhcp 时这三项
+        // 根本不存在，`uci -q delete` 对不存在的 option 返回 1，但**不会中断同一个 batch 里
+        // 后面的行**（实测 batch 整体退出码 0、后面的 set 照常生效），所以不需要 `if` 包；
+        // 脚本末尾固定 `exit 0` 兜住退出码（uci-defaults 靠返回 0 才删掉自己）。
+        // 本次不清 `wan` 的 `dns`：只有出厂 static 且写死 dns 的机型会受影响，遇到了再加一行。
+        let lines = [
+            batch_line("network.wan.proto", "pppoe"),
+            "delete network.wan.ipaddr".to_string(),
+            "delete network.wan.netmask".to_string(),
+            "delete network.wan.gateway".to_string(),
+        ];
         let mut sets = vec![uci_set_line(
             "network.wan.username",
             spec.pppoe.username.trim(),
@@ -253,7 +319,8 @@ pub fn render(spec: &BuildSpec, root_pw_hash: Option<&str>) -> Overlay {
         push(
             "pppoe",
             format!(
-                "\n# WAN 改为 PPPoE（账号口令用单条 uci set，避免 here-doc 被 uci 二次解引号）\n\
+                "\n# WAN 改为 PPPoE（账号口令用单条 uci set，避免 here-doc 被 uci 二次解引号；\n\
+                 # 并清掉出厂 static wan 留下的地址/网关残留）\n\
                  uci -q batch <<'{HERE}'\n\
                  {}\n\
                  {HERE}\n\
@@ -406,6 +473,39 @@ mod tests {
 
     const HASH: &str = "$6$rounds=656000$abcdefgh$X1y2Z3aB4cD5eF6gH7iJ8kL9mN0oP1qR2sT3uV4wX5yZ6aB7cD8eF9gH0iJ1kL2mN3oP4qR5sT6uV7wX8yZ9aB0cD1eF2gH3";
 
+    /// here-doc 里允许出现的“无 =值”行：只有 PPPoE 清出厂 static wan 残留那三条。
+    /// 列出来而不是“没值就放行”：否则将来误把一个拼错的行放进 here-doc 也会被放过。
+    const BARE_BATCH_LINES: [&str; 3] = [
+        "delete network.wan.ipaddr",
+        "delete network.wan.netmask",
+        "delete network.wan.gateway",
+    ];
+
+    /// 取包含 `needle` 那个 here-doc 的正文（不包含定界符本身）。
+    fn here_doc_body(script: &str, needle: &str) -> Option<String> {
+        let mut body = String::new();
+        let mut in_here = false;
+        for l in script.lines() {
+            if l.trim_start().starts_with("uci -q batch <<'IWRT_UCI'") {
+                in_here = true;
+                body.clear();
+                continue;
+            }
+            if l == HERE {
+                in_here = false;
+                if body.contains(needle) {
+                    return Some(body);
+                }
+                continue;
+            }
+            if in_here {
+                body.push_str(l);
+                body.push('\n');
+            }
+        }
+        None
+    }
+
     #[test]
     fn golden_file_matches_generated_script() {
         let o = render(&full_spec(), Some(HASH));
@@ -498,11 +598,18 @@ mod tests {
         }
         assert!(!inside.is_empty());
         for l in &inside {
-            let val = l
-                .split_once("='")
-                .and_then(|(_, v)| v.strip_suffix('\''))
-                .unwrap_or(l);
-            assert!(is_here_doc_safe(val), "here-doc 里出现了不安全值：{l}");
+            let l = l.trim_start();
+            match l.split_once("='") {
+                Some((_, v)) => assert!(
+                    is_here_doc_safe(v.strip_suffix('\'').unwrap_or(v)),
+                    "here-doc 里出现了不安全值：{l}"
+                ),
+                // 没值的行（PPPoE 那三条 delete）只认白名单里的常量
+                None => assert!(
+                    BARE_BATCH_LINES.contains(&l),
+                    "here-doc 里出现了意料外的无值行：{l}"
+                ),
+            }
         }
         for secret in [spec.pppoe.username.as_str(), "p$ss", "s3cr3t", "My AP"] {
             assert!(
@@ -525,7 +632,15 @@ mod tests {
     fn empty_options_are_dropped_whole() {
         // 只有 LAN IP（默认值）：其余整段不出现，而不是脚本里写 if
         let o = render(&BuildSpec::default(), None);
-        for absent in ["pppoe", "wifi", "sed -i", "hostname", "wan6", "ra="] {
+        for absent in [
+            "pppoe",
+            "wifi",
+            "sed -i",
+            "hostname",
+            "wan6",
+            "ra=",
+            "delete network.wan.ipaddr",
+        ] {
             assert!(
                 !o.script.contains(absent),
                 "未填的 {absent} 出现在了脚本里：\n{}",
@@ -537,6 +652,68 @@ mod tests {
         assert!(o.warnings.is_empty());
         // IPv6 勾上（默认）时不该出现任何 ipv6 语句
         assert!(!o.script.contains("dhcpv6"));
+    }
+
+    /// 真机 bug 回归（x86/64 刷完 ping 不通）：25.12 出厂 lan 是 `list ipaddr 'ip/24'`、
+    /// 没有 option netmask；只写一行 `set network.lan.ipaddr` 会把 list 打平成单值 option，
+    /// /24 跟着没，netifd 就按 /32 配。所以这一段必须按机型形态写、把掩码带着走。
+    #[test]
+    fn lan_block_inherits_the_firmware_netmask_instead_of_dropping_it() {
+        for ip in [DEFAULT_LAN_IP, "192.168.9.1"] {
+            let spec = BuildSpec {
+                lan_ip: ip.into(),
+                ..Default::default()
+            };
+            let s = render(&spec, None).script;
+            // 填了 LAN IP 就是静态：出厂 lan 是 dhcp 的机型上不置 static 等于没填
+            assert!(s.contains("set network.lan.proto='static'"), "{s}");
+            // 分辨形态看“有没有 option netmask”，不看版本号（24.10→25.12 这个形态就换过一次）
+            assert!(
+                s.contains("if uci -q get network.lan.netmask > /dev/null 2>&1; then"),
+                "{s}"
+            );
+            // 新形态：先删 list 再 add_list 带前缀的 CIDR，前缀沿用机型现值
+            assert!(s.contains("uci -q delete network.lan.ipaddr"), "{s}");
+            assert!(
+                s.contains(&format!(
+                    r#"uci -q add_list "network.lan.ipaddr"'='{ip}/"$lan_pfx""#
+                )),
+                "拼 CIDR 必须是三段拼接（引号只给 shell，uci 收到的 argv 不带引号），实际：{s}"
+            );
+            // 前缀是从设备自配置里读的，必须净化：非数字、越界一律回落 24
+            assert!(
+                s.contains(r#"case "$lan_pfx" in ''|*[!0-9]*) lan_pfx=24 ;; esac"#),
+                "{s}"
+            );
+            assert!(
+                s.contains(r#"[ "$lan_pfx" -ge 1 ] && [ "$lan_pfx" -le 32 ] || lan_pfx=24"#),
+                "{s}"
+            );
+            // 老形态那句 set 只允许出现一次（只换地址，option netmask 一子不动）
+            assert_eq!(
+                s.matches("set network.lan.ipaddr").count(),
+                1,
+                "只该在老形态分支里换一次地址：{s}"
+            );
+            // 旧的那个形态：`uci -q set network.lan.ipaddr=…` 单行（掩码没人管）不能回来
+            assert!(!s.contains("uci -q set network.lan.ipaddr"), "{s}");
+            // 把引号写进值的错写法（实测得到 list ipaddr ''\''…'\'''）不能回来
+            assert!(!s.contains(r#"network.lan.ipaddr"=""#), "{s}");
+        }
+    }
+
+    /// 出厂 wan 是 static 的机型切 pppoe 后，残留的 ipaddr/netmask/gateway 还挂在 section 上，
+    /// 现象是“拨号能上，但从这台设备访问局域网 / 路由行为怪”，所以要跟 proto 在同一个 batch 里清掉。
+    #[test]
+    fn pppoe_block_clears_static_wan_leftovers() {
+        let o = render(&full_spec(), Some(HASH));
+        let body = here_doc_body(&o.script, "set network.wan.proto='pppoe'")
+            .expect("PPPoE 那个 batch 段不见了");
+        for d in BARE_BATCH_LINES {
+            assert!(body.contains(d), "{d} 应与 proto 同一个 batch：{body}");
+        }
+        // 只清点名的三项：dns 本次不动（没真测过写死 dns 的机型，不在本次范围）
+        assert!(!body.contains("delete network.wan.dns"), "{body}");
     }
 
     #[test]
@@ -675,10 +852,11 @@ mod tests {
             o.script
         );
         // 每个 here-doc 定界符都必须带单引号，否则 $ 会被展开
+        // （LAN 老形态分支里那个 batch 缩进在 if 里，以 trim_start 比对）
         let open = o
             .script
             .lines()
-            .filter(|l| l.starts_with("uci -q batch <<'IWRT_UCI'"))
+            .filter(|l| l.trim_start().starts_with("uci -q batch <<'IWRT_UCI'"))
             .count();
         let bare = o
             .script
@@ -687,7 +865,7 @@ mod tests {
             .count();
         assert!(open >= 3, "应有多个 here-doc，实际 {open}");
         assert_eq!(bare, 0);
-        // 定界符行数必须是成对的，且没有第三处
+        // 定界符行数是成对的（终止符固定在第 0 列，否则 shell 会把后面整段当正文）
         assert_eq!(o.script.lines().filter(|l| *l == HERE).count(), open);
         // uci 调用统一 -q：机型少一个 option 也算"正常"，不然脚本会非 0 退出
         for l in o

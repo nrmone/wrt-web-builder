@@ -117,6 +117,12 @@ pub enum RepoError {
     #[error("[校验] {name} 的 control 文件不对：{detail}")]
     BadControl { name: String, detail: String },
 
+    #[error(
+        "[包名] 「包名」里填的这些在第三方来源里找不到：{want}；扫到的包名有：{available}。\
+         请把要装的那几个照抄进「包名」框（多个用空格或逗号分隔）"
+    )]
+    PackageNotFound { want: String, available: String },
+
     #[error("[部署] 把 {name} 放进 ImageBuilder 的 packages/ 失败：{detail}")]
     Deploy { name: String, detail: String },
 
@@ -133,6 +139,7 @@ impl RepoError {
             | RepoError::TooLarge { .. } => "下载",
             RepoError::Unpack { .. } => "解包",
             RepoError::NoValidPackage { .. } => "扫描",
+            RepoError::PackageNotFound { .. } => "包名",
             RepoError::BadControl { .. } => "校验",
             RepoError::Deploy { .. } => "部署",
             RepoError::BadUrl { .. } | RepoError::UnsupportedExt { .. } => "校验地址",
@@ -561,6 +568,13 @@ pub enum RepoWarning {
     SymlinkSkipped { name: String },
     /// 版本号认不出，格式没做校验
     UnknownVersionFormat { version: String },
+    /// 第三方来源里扫到多个包，但用户没填「包名」—— 全部会烘进固件。
+    /// 为什么只 warn 不 fail：单个 ipk/apk 直链本来就没得选，强制必填会把这种常见用法挡死；
+    /// 但归档里常同时放着互斥的包（实测 2026-12-01：nikki 归档里 `mihomo-alpha` 与 `mihomo-meta`
+    /// 都提供 `mihomo`、互相 conflicts，两个一起进 PACKAGES 时 apk 直接无解），所以要把名单摊开给人看。
+    AllPackagesSelected {
+        names: Vec<String>,
+    },
 }
 
 /// 格式与版本是否配得上（**只 warn 不 fail**：万一某个包同时提供两种格式，硬拦反而挡路）。
@@ -609,6 +623,103 @@ pub fn require_packages(scan: Scan, where_: &str) -> Result<Scan, RepoError> {
         });
     }
     Ok(scan)
+}
+
+// ---------------------------------------------------------- 「包名」白名单 ----
+
+/// 包名的分隔符：空白 + 半角/全角逗号分号 + 顿号（中文输入法下顺手打出的就是后面那几个）。
+const NAME_FILTER_SEPS: &[char] = &[' ', '\t', '\n', '\r', ',', '，', ';', '；', '、'];
+
+/// 一格「包名」→ 去重保序的名字列表；空列表 = 不过滤（扫到的全装）。
+///
+/// 这是**唯一一份**分隔规则：前端 `lib/thirdparty.ts` 照抄这里（连报错文案一起），
+/// 两处各切一遍早晚会对不上 —— 对不上的现象是页面上看着合法、构建时却说“包名不存在”。
+pub fn parse_name_filter(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tok in raw.split(NAME_FILTER_SEPS) {
+        let t = tok.trim();
+        if !t.is_empty() && !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+/// 是不是一个能拿去 `PACKAGES=` 的包名（opkg/apk 的字符集）。
+/// 首字符必须字母或数字：`-htop` 会被 make 当成选项，`.foo` 在索引里也没意义。
+fn is_pkg_name(s: &str) -> bool {
+    let mut ch = s.chars();
+    match ch.next() {
+        Some(c) if c.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    ch.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+}
+
+/// 「包名」这格填得对不对；`None` = 没问题（含留空）。
+pub fn name_filter_issue(raw: &str) -> Option<String> {
+    let bad: Vec<String> = raw
+        .split(NAME_FILTER_SEPS)
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !is_pkg_name(t))
+        .map(str::to_string)
+        .collect();
+    if bad.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "第三方包的包名不对：{} 不是合法包名（只允许字母、数字与 . _ + -，多个包名用空格或逗号分隔；\
+         要的是包名而不是文件名，例如 nikki 而不是 nikki-2026.10.10-r1.apk）",
+        bad.iter().map(|s| format!("「{s}」")).collect::<Vec<_>>().join("、")
+    ))
+}
+
+/// 一个来源扫到的包名里，哪些真要装进固件、哪些只是“放进本地仓库备用”。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PackageSelection {
+    /// 进 `make image` 的 `PACKAGES`、也参与 manifest 核对的名字
+    pub install: Vec<String>,
+    /// 包文件会放进 `<IB>/packages/`、但不在 `PACKAGES` 里（当依赖时才被 apk 挑走）
+    pub in_repo_only: Vec<String>,
+}
+
+/// 按「包名」收窄要装的包；`filter` 为空 = 全装。
+///
+/// 为什么名字找不到要**判失败**（而不是 warn 后继续）：找不到的名字既不会进 `PACKAGES`、
+/// 也不会进 `thirdparty` 名字表，最后那道 manifest 核对（`thirdparty_not_in_manifest`）根本不知道
+/// 要查它 —— 现象是“页面显示构建成功、刷完机固件里就是这个包没有”，这种错比一次失败难发现得多。
+pub fn select_install_names(all: &[String], filter: &[String]) -> Result<PackageSelection, RepoError> {
+    if filter.is_empty() {
+        return Ok(PackageSelection {
+            install: all.to_vec(),
+            in_repo_only: Vec::new(),
+        });
+    }
+    // 按扫到（已排序）的顺序取交集：日志里每次打印的名单顺序一致，好对 diff
+    let install: Vec<String> = all.iter().filter(|n| filter.iter().any(|f| f == *n)).cloned().collect();
+    let missing: Vec<String> = filter.iter().filter(|f| !all.iter().any(|n| n == *f)).cloned().collect();
+    if !missing.is_empty() {
+        return Err(RepoError::PackageNotFound {
+            want: missing.iter().map(|s| format!("「{s}」")).collect::<Vec<_>>().join("、"),
+            available: if all.is_empty() { "（一个都没扫到）".into() } else { all.join("、") },
+        });
+    }
+    let in_repo_only = all.iter().filter(|n| !install.iter().any(|i| i == *n)).cloned().collect();
+    Ok(PackageSelection { install, in_repo_only })
+}
+
+/// 没填「包名」却扫到多个包 → 要提醒的那一条（纯函数，pipeline 只负责发事件）。
+///
+/// 条件为何是“**没有任何一条**记录填了包名 + 扫到 ≥ 2 个包”：
+/// - 单个包（典型是 .ipk/.apk 直链）本来就没得选，喊一句只会噪；
+/// - 只要他给某条记录填过包名，就证明这个框他知道了，混用情形再弹同一句不增加信息。
+/// 只提醒不拦的原因见 [`RepoWarning::AllPackagesSelected`]：互斥包不是必然坏（只选一个就能装），
+/// 硬拦会把“归档里本来就摆了两个实现”这种常见发布形式变成用不了。
+pub fn selection_warnings(any_filter: bool, all_names: &[String]) -> Vec<RepoWarning> {
+    if any_filter || all_names.len() < 2 {
+        return Vec::new();
+    }
+    vec![RepoWarning::AllPackagesSelected { names: all_names.to_vec() }]
 }
 
 /// `curl` 的结果 → 人话。stdout 是 `-w` 打的 HTTP 状态码。
@@ -1228,6 +1339,80 @@ Description:  Utility for the Unified Configuration Interface (UCI)\n";
             text.contains(".ipk/.apk") && text.contains("unpacked"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn name_filter_splits_dedups_and_keeps_order() {
+        // 中文输入法的全角逗号、顿号、多行粘贴，都得当分隔符而不是非法字符
+        assert_eq!(
+            parse_name_filter(" nikki,\tluci-app-nikki，luci-i18n-nikki-zh-cn、nikki \n"),
+            vec!["nikki", "luci-app-nikki", "luci-i18n-nikki-zh-cn"]
+        );
+        assert!(parse_name_filter("   ").is_empty(), "留空 = 不过滤");
+    }
+
+    #[test]
+    fn name_filter_issue_rejects_what_make_cannot_take() {
+        assert!(name_filter_issue("").is_none());
+        assert!(name_filter_issue("nikki luci-app-nikki").is_none());
+        assert!(name_filter_issue("luci-i18n-nikki-zh-cn").is_none(), "包名里的 - 不能误拦");
+        for bad in ["nikki 我的包", "nikki! 与中文标点，", "-htop"] {
+            let msg = name_filter_issue(bad).unwrap_or_else(|| panic!("{bad} 应该报错"));
+            assert!(msg.contains("不是合法包名"), "{bad} → {msg}");
+            // 报错要顺带把“要包名不要文件名”说清：把 nikki-….apk 当包名填是归档场景最常见的错法
+            // （这种名字字符合法，往后会在 select_install_names 里以“找不到”拦下）
+            assert!(msg.contains("而不是文件名"), "报错缺文件名提醒：{msg}");
+        }
+    }
+
+    #[test]
+    fn empty_name_filter_installs_everything_scanned() {
+        let all = ["mihomo-alpha".to_string(), "nikki".to_string()];
+        let s = select_install_names(&all, &[]).unwrap();
+        assert_eq!(s.install, all.to_vec());
+        assert!(s.in_repo_only.is_empty(), "没收窄就没有‘只放仓库’那部分");
+    }
+
+    /// 白名单只收窄 PACKAGES；没选中的包另列一份（日志与 summary 要能回答“mihomo 哪来的”）。
+    #[test]
+    fn name_filter_narrows_but_keeps_the_rest_available() {
+        let all: Vec<String> = [
+            "luci-app-nikki",
+            "luci-i18n-nikki-zh-cn",
+            "mihomo-alpha",
+            "mihomo-meta",
+            "nikki",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let filter = parse_name_filter("nikki luci-app-nikki luci-i18n-nikki-zh-cn");
+        let s = select_install_names(&all, &filter).unwrap();
+        assert_eq!(
+            s.install,
+            vec!["luci-app-nikki", "luci-i18n-nikki-zh-cn", "nikki"],
+            "取交集后要保持扫到的顺序"
+        );
+        assert_eq!(s.in_repo_only, vec!["mihomo-alpha", "mihomo-meta"]);
+    }
+
+    /// 填了归档里没有的名字：必须失败，并把扫到的名字全列出来（否则用户只能重跑一次猜）。
+    #[test]
+    fn unknown_name_in_filter_fails_and_lists_options() {
+        let all = vec!["nikki".to_string(), "nikki-tools".to_string()];
+        let err = select_install_names(&all, &["nikki2".into(), "nikki".into()]).unwrap_err();
+        assert_eq!(err.stage(), "包名");
+        let text = err.to_string();
+        assert!(text.contains("nikki2") && text.contains("nikki、nikki-tools"), "{text}");
+        assert!(matches!(err, RepoError::PackageNotFound { .. }), "{text}");
+    }
+
+    #[test]
+    fn no_filter_but_many_packages_scanned_is_warned() {
+        let two = vec!["mihomo-alpha".to_string(), "mihomo-meta".to_string()];
+        assert_eq!(selection_warnings(false, &two).len(), 1, "全装又要装好几个，得把名单摊开");
+        assert!(selection_warnings(true, &two).is_empty(), "他已填过包名，不用再提醒");
+        assert!(selection_warnings(false, &["htop".to_string()]).is_empty(), "直链单包没得选，不用提醒");
     }
 
     #[test]

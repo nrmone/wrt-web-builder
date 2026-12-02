@@ -20,3 +20,6 @@ frontend/dist/
 plans/
 # 浏览器走查截图（本地验证证据，不进仓库）
 frontend/e2e/shots/
+
+# 从页面导出的构建日志（排查时丢在仓库里用，不进仓库）
+build-*.log

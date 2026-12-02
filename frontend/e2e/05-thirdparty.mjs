@@ -27,6 +27,9 @@ ok &= (await page.getByTestId('thirdparty-gate').getAttribute('data-blocked')) =
 
 // ---------- 2. 填了名字没填地址 → 前端拦住（对应后端 url_required） ----------
 await page.getByTestId('tp-add').click()
+// 备注框已换掉（换成「包名」）：那个“给自己看的说明”不参与构建，占着一行反而挡住真正要填的东西
+ok &= (await page.getByTestId('tp-note-0').count()) === 0 ? log('备注框已取消') : fail('备注框还在')
+ok &= (await page.getByTestId('tp-pkgs-0').count()) === 1 ? log('有「包名」输入框') : fail('没有包名框')
 await page.getByTestId('tp-name-0').fill('我的采集工具')
 let err = await firstError(0)
 ok &= err.code === 'url_required' ? log(`只有名字时报 [${err.code}]：${err.message}`) : fail(`应报 url_required，实际 ${JSON.stringify(err)}`)
@@ -72,7 +75,54 @@ ok &= err.code === 'package_format_mismatch' && /opkg/.test(err.message)
 await page.getByTestId('version-chip').filter({ hasText: '25.12.2' }).first().click()
 await page.waitForTimeout(400)
 
-// ---------- 6. 和真后端的 field/code 对齐（现场打一次，不抄文档） ----------
+// ---------- 5.5 「包名」：归档留空只警告；包名填错直接拦（前后端同一个 code） ----------
+// 为什么不拦“全装”：单个 .ipk/.apk 直链本来就没得选；为什么必须拦“填错字符”：
+// 不拦的话要排队 → 下载几十 MB → 解压 → 跑 make image，最后才以 repo_package_not_found 挂掉。
+await page.getByTestId('tp-url-0').fill('https://github.com/nikkinikki-org/OpenWrt-nikki/releases/download/v1.26.2/nikki_x86_64-openwrt-25.12.tar.gz')
+let pkgWarn = await firstWarnByCode(0, 'repo_all_packages_selected')
+ok &= pkgWarn
+  ? log(`归档 + 包名留空只警告：[${pkgWarn.code}] ${pkgWarn.message.slice(0, 40)}…`)
+  : fail('归档不填包名应当给 repo_all_packages_selected（实测那个归档里有互斥的 mihomo-alpha/mihomo-meta）')
+ok &= (await page.getByTestId('thirdparty-gate').getAttribute('data-blocked')) === 'false' ? log('归档全装不拦提交（与后端一致：只 warn）') : fail('归档全装被当成阻塞')
+
+await page.getByTestId('tp-pkgs-0').fill('nikki luci-app-nikki luci-i18n-nikki-zh-cn')
+pkgWarn = await firstWarnByCode(0, 'repo_all_packages_selected')
+ok &= !pkgWarn ? log('填了包名就不再喊“全装”') : fail(`填了包名却还在警告：${pkgWarn.message}`)
+const pickedText = await page.getByTestId('tp-pkgs-count-0').innerText()
+ok &= /nikki luci-app-nikki luci-i18n-nikki-zh-cn/.test(pickedText)
+  ? log(`页面上回显要装的包：${pickedText}`)
+  : fail(`没回显挑中的包名：${pickedText}`)
+
+await page.getByTestId('tp-pkgs-0').fill('nikki 我的采集工具')
+const pkErr = page.getByTestId('tp-pkgs-error-0').first()
+ok &= (await pkErr.count()) > 0 && (await pkErr.getAttribute('data-code')) === 'invalid_package_name'
+  ? log(`非法包名报 [invalid_package_name]：${(await pkErr.innerText()).slice(0, 66)}…`)
+  : fail('非法包名没在提交前拦住（那就只能等构建期发现，白跑一趟）')
+ok &= (await page.getByTestId('tp-pkgs-0').getAttribute('aria-invalid')) === 'true' ? log('包名框标红') : fail('包名框没有 aria-invalid')
+ok &= (await page.getByTestId('thirdparty-gate').getAttribute('data-blocked')) === 'true' ? log('非法包名阻塞提交') : fail('非法包名没阻塞提交')
+
+// 与真后端对一遍：同一个 code/field，后端打回时错误才能挂回这个输入框
+const resp2 = await page.request.post(`${BASE}/api/builds`, {
+  data: {
+    version: '25.12.2',
+    target: 'ath79',
+    subtarget: 'generic',
+    profile_key: '8dev_carambola2',
+    packages: [],
+    thirdparty: [
+      { name: '', url: 'https://github.com/nikkinikki-org/OpenWrt-nikki/releases/download/v1.26.2/nikki_x86_64-openwrt-25.12.tar.gz', packages: 'nikki 我的采集工具' },
+    ],
+  },
+  headers: { 'content-type': 'application/json' },
+})
+ok &= resp2.status() === 400 ? log(`后端也以 400 拒非法包名（HTTP ${resp2.status()}）`) : fail(`期望 400，实际 ${resp2.status()}`)
+const be2 = (await resp2.json())?.error?.detail?.errors?.find((e) => e.code === 'invalid_package_name')
+ok &= be2?.field === 'thirdparty[0].packages'
+  ? log(`后端 field = ${be2.field}，与前端挂错误的 key 同一套`)
+  : fail(`后端没按 thirdparty[0].packages 回：${JSON.stringify(be2)}`)
+await page.getByTestId('tp-pkgs-0').fill('')
+
+// ---------- 6. 和真后端的 field/code 对齐（现场打一次，不拄文档） ----------
 const badUrl = 'ftp://repo.example.com/tool_1.0_mips_24kc.apk'
 await page.getByTestId('tp-url-0').fill(badUrl) // 让页面上正好是同一份输入
 const resp = await page.request.post(`${BASE}/api/builds`, {
@@ -140,6 +190,14 @@ async function firstWarn(i) {
   const el = page.getByTestId(`tp-warn-${i}`).first()
   if ((await el.count()) === 0) return {}
   return parse(el)
+}
+
+/** 第 i 行上指定 code 的警告；没有返回 undefined（一行可能同时有格式警告 + 全装警告） */
+async function firstWarnByCode(i, code) {
+  for (const el of await page.getByTestId(`tp-warn-${i}`).all()) {
+    if ((await el.getAttribute('data-code')) === code) return parse(el)
+  }
+  return undefined
 }
 
 async function parse(el) {

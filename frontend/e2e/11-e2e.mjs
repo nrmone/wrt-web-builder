@@ -209,7 +209,8 @@ try {
   await page.getByTestId('tp-add').click()
   await page.getByTestId('tp-name-0').fill(TP_NAME)
   await page.getByTestId('tp-url-0').fill(TP_URL)
-  await page.getByTestId('tp-note-0').fill('端到端走查用：官方 feed 之外的地址')
+  // 备注输入框在 2f8854e（归档挑包改版）里取消了，"没有备注框"由 05-thirdparty.mjs 断言；
+  // 这里别再填 tp-note-0 —— 那个 testid 已不存在，等它只会超时。
   await page.getByTestId('thirdparty-gate').waitFor({ timeout: 10_000 })
   const gate = await page.getByTestId('thirdparty-gate').getAttribute('data-blocked')
   ok.v &= gate === 'false' ? log(`4) 第三方包填好（apk，${TP_URL.split('/').pop()}），前端校验不拦`) : fail(`第三方包被前端拦了：gate=${gate}`)

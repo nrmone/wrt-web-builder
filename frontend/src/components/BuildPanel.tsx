@@ -7,6 +7,7 @@ import { BuildWatch } from '@/components/BuildWatch'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { fmtTime } from '@/lib/format'
+import { formatSummaryList, imageFormatErrors } from '@/lib/imageformats'
 import { networkErrors, SECRET_MASK } from '@/lib/network'
 import { packageRuleErrors } from '@/lib/packages'
 import { validateThirdParty } from '@/lib/thirdparty'
@@ -23,7 +24,12 @@ export function BuildPanel({ onBackendIssues, onCreated }: { onBackendIssues: (p
 
   const deviceReady = Boolean(spec.version && spec.target && spec.subtarget && spec.profile_key)
   const problems = useMemo<SpecProblem[]>(
-    () => [...networkErrors(spec), ...packageRuleErrors(spec.packages), ...validateThirdParty(spec.thirdparty, spec.version).errors],
+    () => [
+      ...networkErrors(spec),
+      ...packageRuleErrors(spec.packages),
+      ...validateThirdParty(spec.thirdparty, spec.version).errors,
+      ...imageFormatErrors(spec),
+    ],
     [spec],
   )
 
@@ -152,6 +158,7 @@ function PreSubmitSummary() {
     ['无线', spec.wifi.ssid ? `${spec.wifi.ssid} · ${spec.wifi.key ? `加密（${SECRET_MASK}）` : '开放网络'}` : '（不改）'],
     ['root 口令', spec.root_password ? `已填（${SECRET_MASK}）` : '未设置'],
     ['IPv6', spec.ipv6 ? '启用' : '关闭'],
+    ['镜像格式', formatSummaryList(spec.image_formats)],
   ]
   return (
     <div className="rounded-md bg-muted/60 p-3" data-testid="build-summary">

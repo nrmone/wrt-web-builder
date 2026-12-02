@@ -7,18 +7,22 @@ import { Button } from '@/components/ui/button'
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { SUPPORTED_SUFFIXES, formatMismatch, issuesForField, validateThirdParty, type Issue } from '@/lib/thirdparty'
+import { SUPPORTED_SUFFIXES, formatMismatch, issuesForField, parseNameFilter, validateThirdParty, type Issue } from '@/lib/thirdparty'
 import { useSpec } from '@/state/spec'
 
 /**
  * 3.5 第三方包编辑器。
  *
- * 一件事要让用户明白：这里填的是**下载地址**，构建机在构建期才会真去下载、解包、校验，
- * 所以"页面没报错"不等于"包能用"。真正会出问题的地方都以 `repo_*` 事件行回来
- * （docs/api.md §15）：下载 404 / 太大 / 解不开 / 一个 ipk·apk 都没有 / 包本身不合法。
- * 解出来的包名会进 `summary.thirdparty_packages`，构建详情里会逐个和固件 manifest 对，
- * 对不上直接判失败（`thirdparty_not_in_manifest`）—— 因为"做出了固件但不是用户要的固件"
- * 比"构建失败"更糟。
+ * 两件事要让用户明白：
+ * 1. 这里填的是**下载地址**，构建时才会真去下载、解包、校验，所以“页面没报错”不等于“包能用”。
+ *    真正会出问题的地方都以 `repo_*` 事件行回来（docs/api.md §15）：下载 404 / 太大 / 解不开 /
+ *    一个 ipk·apk 都没有 / 包本身不合法 / 「包名」对不上（`repo_package_not_found`）。
+ * 2. 一个归档里往往不止一个包（实测一个 nikki 归档里有 7 个）。填了「包名」就只装那几个；
+ *    留空 = 扫到的全装，而归档里全装很容易撞互斥包（两个都提供 mihomo、互相 conflicts，apk 直接无解）。
+ *    所以没填时页面上先 warn 一句，构建时也会以 `repo_all_packages_selected` 列出全部名字。
+ * 装上的包名会进 `summary.thirdparty_packages`，构建详情里会逐个和固件 manifest 对，
+ * 对不上直接判失败（`thirdparty_not_in_manifest`）—— 因为“做出了固件但不是用户要的固件”
+ * 比“构建失败”更糟。
  */
 export function ThirdPartyEditor({ backendIssues = [] }: { backendIssues?: Issue[] }) {
   const { spec, patch } = useSpec()
@@ -34,7 +38,7 @@ export function ThirdPartyEditor({ backendIssues = [] }: { backendIssues?: Issue
   }
 
   function add() {
-    patch({ thirdparty: [...list, { name: '', url: '', note: '' }] })
+    patch({ thirdparty: [...list, { name: '', url: '', packages: '', note: '' }] })
   }
 
   function remove(i: number) {
@@ -46,8 +50,11 @@ export function ThirdPartyEditor({ backendIssues = [] }: { backendIssues?: Issue
       <CardHeader>
         <CardTitle>4. 第三方包（可选）</CardTitle>
         <CardDescription>
-          填包的显示名和下载地址（只支持 {SUPPORTED_SUFFIXES.join(' / ')}）。构建机上构建时才会下载并解包，地址错了会在构建日志里报{' '}
-          <span className="font-mono text-xs">repo_*</span>。
+          填包的显示名和下载地址（只支持 {SUPPORTED_SUFFIXES.join(' / ')}）。地址要直接指到文件本身（带文件名与后缀），
+          不填目录页或 GitHub 发布页 —— 这类地址在提交前就会被拦住，不用等构建。能过形状检查的，
+          构建时才会下载并解包，那时的问题（404、解不开、包不合法）会在日志里报{' '}
+          <span className="font-mono text-xs">repo_*</span>。归档里不止一个包时用「包名」挑：
+          填了只装这些，留空 = 归档里的全装。
         </CardDescription>
         <CardAction>
           <Badge variant={blocked ? 'destructive' : list.length ? 'secondary' : 'outline'} data-testid="thirdparty-gate" data-blocked={blocked}>
@@ -61,8 +68,12 @@ export function ThirdPartyEditor({ backendIssues = [] }: { backendIssues?: Issue
 
         {list.map((tp, i) => {
           const rowErrors = issuesForField(errors, `thirdparty[${i}].url`).concat(issuesForField(errors, `thirdparty[${i}]`))
-          const rowWarnings = issuesForField(check.warnings, `thirdparty[${i}].url`).concat(issuesForField(check.warnings, `thirdparty[${i}]`))
+          const pkgErrors = issuesForField(errors, `thirdparty[${i}].packages`)
+          const rowWarnings = issuesForField(check.warnings, `thirdparty[${i}].url`)
+            .concat(issuesForField(check.warnings, `thirdparty[${i}]`))
+            .concat(issuesForField(check.warnings, `thirdparty[${i}].packages`))
           const mismatch = formatMismatch(spec.version, tp.url)
+          const picked = parseNameFilter(tp.packages ?? '')
           return (
             <div key={i} className="space-y-2 rounded-md border p-3" data-testid={`thirdparty-row-${i}`}>
               <div className="grid gap-2 md:grid-cols-[minmax(0,1fr)_minmax(0,2.2fr)_auto]">
@@ -82,11 +93,18 @@ export function ThirdPartyEditor({ backendIssues = [] }: { backendIssues?: Issue
                     id={`tp-url-${i}`}
                     data-testid={`tp-url-${i}`}
                     value={tp.url}
-                    placeholder="https://repo.example.com/mytool_1.0_mips_24kc.ipk"
+                    placeholder="https://github.com/<owner>/<repo>/releases/download/<tag>/<pkg>.apk 或 https://repo.example.com/mytool_1.0_mips_24kc.ipk"
                     className="font-mono text-xs"
                     aria-invalid={rowErrors.length > 0}
                     onChange={(e) => update(i, { url: e.target.value })}
                   />
+                  {/* 实测最常见的错法是填发布页/目录页，所以把“去 Assets 里复制直链”写在场地上，
+                      而不是等报错才看到 */}
+                  <p className="text-[11px] text-muted-foreground">
+                    要文件直链。GitHub 上要在 Releases 的 Assets 里右键复制链接（带{' '}
+                    <span className="font-mono">/releases/download/</span>），不要填发布页；
+                    也可以指到一个装着 .ipk/.apk 的 .tar.gz / .zip 归档。
+                  </p>
                 </div>
                 <div className="flex items-end">
                   <Button variant="ghost" size="icon" onClick={() => remove(i)} aria-label={`删除第 ${i + 1} 条`} data-testid={`tp-remove-${i}`}>
@@ -96,10 +114,39 @@ export function ThirdPartyEditor({ backendIssues = [] }: { backendIssues?: Issue
               </div>
 
               <div className="space-y-1">
-                <Label htmlFor={`tp-note-${i}`} className="text-xs text-muted-foreground">
-                  备注（可选，不参与构建）
+                <Label htmlFor={`tp-pkgs-${i}`}>
+                  包名（可选，多个用空格或逗号分隔；留空 = 归档里的包全装）
                 </Label>
-                <Input id={`tp-note-${i}`} data-testid={`tp-note-${i}`} value={tp.note ?? ''} placeholder="给自己看的说明" onChange={(e) => update(i, { note: e.target.value })} />
+                <Input
+                  id={`tp-pkgs-${i}`}
+                  data-testid={`tp-pkgs-${i}`}
+                  value={tp.packages ?? ''}
+                  placeholder="例如 nikki luci-app-nikki luci-i18n-nikki-zh-cn"
+                  className="font-mono text-xs"
+                  aria-invalid={pkgErrors.length > 0}
+                  onChange={(e) => update(i, { packages: e.target.value })}
+                />
+                {/* 归档里“挑不挑包”是这次真机踩出来的坑（nikki 归档里的 mihomo-alpha 与 mihomo-meta 互斥），
+                    所以把后果写在场地上：留空不是“默认什么都不装”，而是“全装” */}
+                <p className="text-[11px] text-muted-foreground">
+                  要的是<b>包名</b>而不是文件名（<span className="font-mono">nikki</span>，不是{' '}
+                  <span className="font-mono">nikki-2026.10.10-r1.apk</span>）。填了只把这些包装进固件；
+                  没选中的包文件仍会留在构建机的本地仓库里，当依赖用时才会被挑走。
+                  <b>留空 = 这个来源扫到的包装进固件</b>，归档里如果有互斥的两个包，装包那步会失败。
+                </p>
+                {picked.length > 0 ? (
+                  <p className="text-[11px] text-muted-foreground" data-testid={`tp-pkgs-count-${i}`}>
+                    将装进固件的第三方包：{picked.join(' ')}
+                  </p>
+                ) : null}
+                {pkgErrors.map((e) => (
+                  <p key={e.code} className="flex items-start gap-1.5 text-xs text-destructive" data-testid={`tp-pkgs-error-${i}`} data-code={e.code}>
+                    <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
+                    <span>
+                      <span className="font-mono">[{e.code}]</span> {e.message}
+                    </span>
+                  </p>
+                ))}
               </div>
 
               {rowErrors.map((e) => (
@@ -111,7 +158,7 @@ export function ThirdPartyEditor({ backendIssues = [] }: { backendIssues?: Issue
                 </p>
               ))}
               {rowWarnings.map((w) => (
-                <p key={w.code} className="flex items-start gap-1.5 text-xs text-[var(--warn)]" data-testid={`tp-warn-${i}`} data-code={w.code}>
+                <p key={w.code + w.field} className="flex items-start gap-1.5 text-xs text-[var(--warn)]" data-testid={`tp-warn-${i}`} data-code={w.code}>
                   <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
                   <span>
                     <span className="font-mono">[{w.code}]</span> {w.message}
@@ -131,8 +178,9 @@ export function ThirdPartyEditor({ backendIssues = [] }: { backendIssues?: Issue
             添加一条
           </Button>
           <p className="text-xs text-muted-foreground">
-            构建期解出来的包名会写进构建详情的 <span className="font-mono">summary.thirdparty_packages</span>，
-            并逐个和固件 manifest 核对，对不上会以 <span className="font-mono">thirdparty_not_in_manifest</span> 判失败。
+            构建期实际烘进固件的第三方包名会写进构建详情的 <span className="font-mono">summary.thirdparty_packages</span>，
+            并逐个和固件 manifest 核对，对不上会以 <span className="font-mono">thirdparty_not_in_manifest</span> 判失败；
+            只进了仓库、没要求装的另有 <span className="font-mono">summary.thirdparty_in_repo</span>。
           </p>
         </div>
       </CardContent>

@@ -175,6 +175,19 @@ pub fn from_repo_warnings(list: &[RepoWarning]) -> Vec<Warning> {
                 "第三方包",
                 format!("认不出版本 {version} 该用 ipk 还是 apk，没做格式校验"),
             ),
+            // 归档里多个包全装的提醒。为什么必须把名单打全：互斥包（实测 nikki 归档里的
+            // mihomo-alpha / mihomo-meta）要到 make image 装包那步才会失败，
+            // 不列名单的话用户根本不知道该去滛哪一个。
+            RepoWarning::AllPackagesSelected { names } => Warning::new(
+                "repo_all_packages_selected",
+                Level::Warn,
+                "第三方包",
+                format!("没填「包名」，这个来源扫到的 {} 个包会全部烘进固件：{}", names.len(), names.join("、")),
+            )
+            .with_hint(
+                "这几个包如果互相冲突（典型：都提供同一个虚拟包、又互相 conflicts），装包那步会直接无解失败；\
+                 在第三方包的「包名」框里只留要装的那几个（空格或逗号分隔），没选中的包仍会留在本地仓库供依赖解析",
+            ),
         })
         .collect()
 }
@@ -291,6 +304,24 @@ mod tests {
         assert!(from_repo_warnings(&[]).is_empty() && from_overlay_warnings(&[]).is_empty());
     }
 
+    /// 归档“全装”的提醒必须把名单打全，并说出改哪一格。
+    /// 不这样做的后果（实测 2026-12-01）：要到 `make image` 装包那步看到一段 apk 原文，
+    /// 才知道自己那条归档里摆了两个互斥的 mihomo 实现。
+    #[test]
+    fn all_packages_selected_lists_names_and_the_fix() {
+        let names = vec!["mihomo-alpha".to_string(), "mihomo-meta".to_string(), "nikki".to_string()];
+        let mapped = from_repo_warnings(&crate::build::repo::selection_warnings(false, &names));
+        assert_eq!(mapped.len(), 1);
+        let w = &mapped[0];
+        assert_eq!(w.code, "repo_all_packages_selected");
+        assert_eq!(w.level, Level::Warn);
+        assert_eq!(w.stage, "第三方包", "前端按 stage 分组，归错组就没人看到");
+        assert!(w.message.contains("mihomo-alpha、mihomo-meta、nikki"), "{}", w.message);
+        let hint = w.hint.clone().unwrap_or_default();
+        assert!(hint.contains("「包名」") && hint.contains("冲突"), "{hint}");
+        // 填了包名就不应当再喊这一句
+        assert!(from_repo_warnings(&crate::build::repo::selection_warnings(true, &names)).is_empty());
+    }
     #[test]
     fn first_boot_install_says_it_was_not_validated() {
         let w = first_boot_install(&["mihomo".into()]);

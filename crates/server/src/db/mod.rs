@@ -16,9 +16,10 @@ const MIGRATION_001: &str = include_str!("migrations/001_init.sql");
 const MIGRATION_002: &str = include_str!("migrations/002_build_summary.sql");
 const MIGRATION_003: &str = include_str!("migrations/003_build_secret_flags.sql");
 const MIGRATION_004: &str = include_str!("migrations/004_artifact_origin.sql");
+const MIGRATION_005: &str = include_str!("migrations/005_artifact_note.sql");
 /// 当前 schema 版本；以后加迁移就追加常量 + 一条 `if current < N` 分支。
 /// 注意分支要**逐级**跑（不能一次跳到最新版），否则从 v1 升上来会漏掉中间的 ALTER。
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 
 pub async fn open_shared(path: &Path) -> Result<Db, ApiError> {
     if let Some(parent) = path.parent() {
@@ -66,6 +67,7 @@ fn migrate(conn: &Connection) -> Result<(), ApiError> {
         (2, "002_build_summary.sql", MIGRATION_002),
         (3, "003_build_secret_flags.sql", MIGRATION_003),
         (4, "004_artifact_origin.sql", MIGRATION_004),
+        (5, "005_artifact_note.sql", MIGRATION_005),
     ] {
         if current < target {
             conn.execute_batch("BEGIN;")

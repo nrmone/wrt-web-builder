@@ -1,4 +1,4 @@
-import { DEFAULT_SPEC, type BuildSpec } from '@/api/types'
+import { DEFAULT_IMAGE_FORMATS, DEFAULT_SPEC, type BuildSpec, type ImageFormatsSpec } from '@/api/types'
 
 /**
  * 本地草稿：填一半刷新页面不丢表单。
@@ -28,7 +28,7 @@ function stripSecrets(spec: BuildSpec): BuildSpec {
 /** 值不值得存：只填了口令（会被剥掉）或什么都没填，就不写盘、也不说"已保存" */
 export function draftWorthSaving(spec: BuildSpec): boolean {
   if (spec.version || spec.target || spec.subtarget || spec.profile_key) return true
-  if (spec.packages.length > 0 || spec.thirdparty.some((t) => t.name || t.url)) return true
+  if (spec.packages.length > 0 || spec.thirdparty.some((t) => t.name || t.url || t.packages)) return true
   if (spec.pppoe.enabled || spec.pppoe.username) return true
   if (spec.lan_ip !== DEFAULT_SPEC.lan_ip || spec.hostname) return true
   if (spec.wifi.ssid) return true
@@ -41,13 +41,29 @@ function sane(raw: unknown): BuildSpec | null {
   const d = raw as Record<string, unknown>
   const str = (v: unknown, def = '') => (typeof v === 'string' ? v : def)
   const bool = (v: unknown, def: boolean) => (typeof v === 'boolean' ? v : def)
+  // 第 6 步之前的老草稿没有 image_formats：整组按默认值兜底（与后端 serde(default) 同一策略），
+  // 单个字段类型不对也回默认，绝不拿老草稿里的怪值去猜
+  const formats = (v: unknown): ImageFormatsSpec => {
+    const f = (v && typeof v === 'object' ? v : {}) as Record<string, unknown>
+    const out = { ...DEFAULT_IMAGE_FORMATS }
+    for (const k of Object.keys(out) as (keyof ImageFormatsSpec)[]) {
+      out[k] = bool(f[k], DEFAULT_IMAGE_FORMATS[k])
+    }
+    return out
+  }
   const p = d.pppoe as Record<string, unknown> | undefined
   const w = d.wifi as Record<string, unknown> | undefined
   if (!p || !w) return null
   const thirdparty = Array.isArray(d.thirdparty)
     ? d.thirdparty
         .filter((t) => t && typeof t === 'object')
-        .map((t) => ({ name: str((t as Record<string, unknown>).name), url: str((t as Record<string, unknown>).url), note: str((t as Record<string, unknown>).note) }))
+        .map((t) => ({
+          name: str((t as Record<string, unknown>).name),
+          url: str((t as Record<string, unknown>).url),
+          // 老草稿没这个字段 → 空串 = “没填包名”，行为与改前一致（归档全装）
+          packages: str((t as Record<string, unknown>).packages),
+          note: str((t as Record<string, unknown>).note),
+        }))
     : []
   return {
     version: str(d.version),
@@ -62,6 +78,7 @@ function sane(raw: unknown): BuildSpec | null {
     wifi: { ssid: str(w.ssid), key: '' },
     root_password: '',
     ipv6: bool(d.ipv6, true),
+    image_formats: formats(d.image_formats),
   }
 }
 

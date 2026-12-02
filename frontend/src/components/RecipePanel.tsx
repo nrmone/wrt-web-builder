@@ -17,6 +17,7 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { fromNow } from '@/lib/format'
+import { formatSummaryList } from '@/lib/imageformats'
 import { validateThirdParty } from '@/lib/thirdparty'
 import { useApi } from '@/lib/useApi'
 import { useApplyResult } from '@/state/applyResult'
@@ -261,6 +262,9 @@ export function RecipePanel({ onBackendIssues }: { onBackendIssues?: (issues: Sp
                         </span>
                         <span>{(r.spec.packages?.length ?? 0) > 0 ? `可选包 ${(r.spec.packages ?? []).length} 个` : '无可选包'}</span>
                         <span>{(r.spec.thirdparty?.length ?? 0) > 0 ? `第三方 ${(r.spec.thirdparty ?? []).length} 条` : '无第三方包'}</span>
+                        {/* 第 6 步之前的老配方没有这个字段：后端按默认值补过再回传，所以这里恒有值；
+                            没有 image_formats 只可能是后端没升级，显示"未记录"而不是拿默认值冒充 */}
+                        <span>格式：{r.spec.image_formats ? formatSummaryList(r.spec.image_formats) : '未记录（按默认）'}</span>
                         <span>改于 {fromNow(r.updated_at)}</span>
                         <span>用过 {fromNow(r.last_used_at)}</span>
                       </p>

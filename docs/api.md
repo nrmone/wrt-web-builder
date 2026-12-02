@@ -245,17 +245,24 @@
 {
   "version": "24.10.7", "target": "ath79", "subtarget": "generic", "profile_key": "8dev_carambola2",
   "packages": ["curl"],
-  "thirdparty": [ { "name": "我的包", "url": "https://…/a.ipk", "note": "" } ],
+  "thirdparty": [ { "name": "我的包", "url": "https://…/a.ipk", "packages": "", "note": "" } ],
   "pppoe": { "enabled": false, "username": "", "password": "" },
   "lan_ip": "192.168.1.1",
   "hostname": "",
   "wifi": { "ssid": "", "key": "" },
   "root_password": "",
-  "ipv6": true
+  "ipv6": true,
+  "image_formats": {
+    "grub_images": true, "grub_efi_images": true,
+    "iso_images": false, "qcow2_images": false, "vdi_images": false, "vmdk_images": false, "vhdx_images": false,
+    "target_rootfs_squashfs": true, "target_rootfs_ext4fs": false, "target_rootfs_targz": false
+  }
 }
 ```
 
 默认值：PPPoE 关闭、LAN `192.168.1.1`、root 密码空、SSID/密钥空、hostname 空、IPv6 开启。字段缺省即按这些默认（前端可以只送用户改过的字段）。
+
+`image_formats` 是「镜像格式」步（第 6 步）的 10 个开关，对应 ImageBuilder `.config` 里的同名 `CONFIG_*` 符号（见 `内部设计记录 04` §9）。**整个字段缺省 = 全用上面这组默认值** —— 老配方、老草稿没有这个字段也按这组补，绝不从 ImageBuilder 缓存里的 `.config` 反读当默认（缓存是共享的，上一单改过它；而且默认值跟着前端走，用户永远知道选了啥）。两组各至少一个：`grub_images`/`grub_efi_images` 是一组，另外 8 个格式是一组。
 
 > **重要：配方里不保存任何密码。** 存的时候 `pppoe.password`、`wifi.key`、`root_password` 会被清空，后端只在 `secret_flags` 里记"原本填过哪些"。所有读取配方的接口都不可能返回明文密码。
 
@@ -328,15 +335,42 @@
 
 # P2 新增接口
 
-## 9. 构建机体检 `GET /api/env-check`
+## 9. 构建环境体检 `GET /api/env-check`
 
 **用途**：把"构建一定会失败的前提条件"一次问清。构建流程在第一个阶段也会跑同一套检查，
-所以页面上这个按钮和构建开头的日志内容是一致的。
+所以这个接口给出的明细与构建日志开头那段完全一致（页面上没有独立按钮，排查时用 curl 看这份）。
 
 - 代码：`crates/server/src/api/envcheck.rs`（handler）+ `crates/server/src/build/envcheck.rs`（检查项与文案）
 - **永远返回 200**，体检没过也是数据（`ok=false`），不是 HTTP 错误
 - 已经有一次体检在跑 → `409 invalid_request`（"已有一次体检在跑，请等它结束"）
 - 实测耗时：全绿 1.9s；SSH 不通 0.003s（后面的项直接 `skipped`，不会白等 8 次超时）
+- 2026-11-30 起可选参数：`GET /api/env-check?version=snapshots&target=airoha&subtarget=an7583`。
+  带了机型坐标才会算 `repo_index` 那一项（比官方 target 包索引与 arch 基础包索引的 `Last-Modified`）；
+  不带就是 `skipped` + `not_checked`，不猜机型。坐标里有非法字符同样走 `skipped` ——
+  体检永远返回数据，不返回 4xx
+- 下面的“真实响应”是 2026-11-25 抓的（`IWRT_BUILDER_MODE=ssh`），那时还没有 `repo_index` 这一项
+
+### 模式差异（`IWRT_BUILDER_MODE=local` 时不一样在哪）
+
+本机模式没有 SSH，所以**第一项换成 `exec`**（不是 `ssh`），`builder` 也不再是 `user@host:port`：
+
+```json
+{ "ok": true, "duration_ms": 386, "builder": "本容器（uid 1000）", "workdir": "/data/builder",
+  "items": [
+    { "key": "exec",  "title": "在本容器内执行命令", "status": "ok", "code": null,
+      "detail": "可以直接在这里跑 make image：本容器（uid 1000）", "fix": null },
+    { "key": "zstd",  "title": "zstd（解压 ImageBuilder 必需）", "status": "error", "code": "zstd_missing_in_image",
+      "detail": "本容器里没有 zstd：解压 ImageBuilder 必需。这类工具应在构建镜像时装好…",
+      "fix": "重建镜像：apt-get install -y zstd（清单见 Dockerfile 运行层那段注释）" } ] }
+```
+
+三条要记住的差别：
+
+1. 标题里的“构建机”换成“本容器”（同一份文案由 `BuilderMode::where_label` 决定），
+   `disk`/`workdir`/`cache` 这些项的**语义不变**，只是路径变成 `IWRT_WORKDIR`。
+2. **不会自动装东西**：`fixed` 这个 status 只在 ssh 模式出现；本机模式缺工具一律 `error`
+   （`zstd_missing_in_image` / `missing_tool`），`fix` 指向 Dockerfile 而不是 `apt-get` 现装。
+3. `workdir` 那一项的“属主”是 `stat -c %U` 实测出来的，不是把配置里的用户名抄一遍。
 
 ### 真实响应（构建机正常，2026-11-25）
 
@@ -382,14 +416,19 @@
 | `ssh_timeout` | error | TCP 连上但握手/执行超时 | "防火墙只放行了一半，或构建机负载过高" |
 | `no_outbound` | error | 构建机访问不了下载站 | `detail` 已按 curl 退出码分开写：`6`=解析不了域名、`7`=连不上、`28`=超时、`35`=TLS 被中间设备断开、`60`=证书链、`22`=HTTP 错误 |
 | `missing_curl_or_ca` | error | 没有 curl 或缺 CA 证书 | 给 `sudo apt-get install -y ca-certificates curl` |
-| `wrong_arch` | error | 不是 x86_64 | 换构建机（官方只有 Linux-x86_64 的 ImageBuilder） |
+| `wrong_arch` | error | 不是 x86_64 | 换 x86_64 的机器；本机模式还可以 `IWRT_BUILDER_MODE=ssh` 指到一台 x86_64 构建机（官方只发 Linux-x86_64 的 ImageBuilder） |
 | `disk_too_low` | error | 可用 < 5 GB | 清 `builds/` 与旧 `ib/` 组合 |
 | `disk_tight` | warn | 可用 5~10 GB | "能跑，但同盘再放第二个组合可能中途爆盘" |
 | `zstd_install_failed` | error | 自动安装 zstd 失败 | 给 `sudo apt-get update && sudo apt-get install -y zstd`（顺序不能反，见 `内部设计记录 04` §4.3 ①） |
-| `missing_tool` | error | 缺 make/flock/tar/sha256sum | 给整条 `apt-get install -y …` |
+| `local_exec_failed` | error | 本机模式：`/bin/sh -c` 起不来（镜像被换过 / 进程数被限制） | 先 `docker exec <容器> sh -c 'echo ok'`；再看宿主机 dmesg 有没有 OOM |
+| `zstd_missing_in_image` | error | 本机模式：镜像里缺 zstd（**不会**在运行容器里现装） | 改 Dockerfile 运行层并重建镜像；Dockerfile 里的 `command -v` 自检下次构建就会拦住 |
+| `missing_tool` | error | 缺 make/wget/flock/tar/sha256sum（`wget` 是实测补的：`make image` 组镜像时 ImageBuilder 自己会调它） | ssh 模式给 `apt-get install -y …`；本机模式改 Dockerfile |
 | `missing_optional_tool` | warn | 缺 file / openssl | 说明缺 openssl 时 root 密码改走设备端设置 |
-| `workdir_not_writable` | error | 工作目录建不出文件 | `chown` 或改 `IWRT_SSH_WORKDIR` |
+| `ib_cache_not_writable` | error | 工具链缓存目录建不出文件。最常见是升级后 .env 里还留着**远程构建机的路径**（`/opt/wrtbuilder/ib`），而本机模式的容器只把数据目录挂成 `/data`；现象是构建跑到工具链阶段才炸在 `mkdir: … Permission denied`，看起来像下载失败 | 留空 `IWRT_IB_CACHE_DIR`（默认 `<数据目录>/builder/ib`），或给那个路径加一条卷 |
+| `workdir_not_writable` | error | 工作目录建不出文件 | ssh 模式：`chown -R <user> <dir>`；本机模式：宿主机上 `chmod 777 <数据目录>`（docker 首次创建是 root 755），或 `IWRT_WORKDIR` 换到别的盘 |
 | `check_failed` | warn | 探测命令本身没跑成 | 只显示 `detail`，不猜原因 |
+| `repo_index_skew` | warn | 官方 `snapshots` 的 **target 包索引**与 **arch 基础包索引**不是同一次构建（相差 > 3 天）。`detail` 带两个日期与相差天数 | **不挡构建**，但要提前说：两侧不同期时机型出厂包依赖的库很可能在旧索引里不存在，最后会挂在 `packages_unresolvable` 上。`fix` 里给了在构建机上自证的命令 |
+| `not_checked` | skipped | 没带机型坐标（或查不到该机型的 arch），没法比两侧索引 | 灰，不解释原因即可 |
 
 ### 两个失败样例（实测）
 
@@ -553,6 +592,10 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
 | `package_starts_with_dash` | 可选包名以 `-` 开头 | ImageBuilder 的 `PACKAGES` 语法里 `-包名` 表示**把这个包从固件里删掉**。写成 `-curl` 的现象是"构建成功但固件里没有 curl"，属于最难查的那类，所以当场拒 |
 | `package_name_has_space` | 一个包里写了空格（`"curl htop"`） | `PACKAGES` 是空白分隔的，一条里塞两个名字会被拆开，用户以为只装了一个 |
 | `newline_in_value` | 口令/SSID 里有换行 | 换行会把一行 uci 命令劈成两条，第二条是垃圾命令；这种值也没法安全引起来 |
+| `bad_url_shape` | 第三方包地址根本不是“一个文件”：空 / 末尾是 `/` 的目录或网页 / 只剩域名 / 文件名不安全或带不支持的字符 | 实测（2026-11-30）有人填了 GitHub 的**发布页**。不拦的话它会入队、下载、跑一分多钟才在构建里报 `repo_bad_url`，而且日志里看不出是地址填错。`message` 里带直链示例 |
+| `unsupported_suffix` | 第三方包地址后缀不在 `.ipk`/`.apk`/`.tar.gz`/`.tgz`/`.zip` 里 | 以前只警告、到构建期才报 `repo_bad_url`；现在提交时就拒。看着像发布页时（路径有 `/releases` 但没有 `/releases/download/`）`message` 会直接点名去 Assets 里复制直链 |
+| `invalid_package_name` | 第三方包的 `packages`（「包名」框）里有不是合法包名的 token（只允许字母数字与 `. _ + -`，首个字符字母/数字；多个用空白或半/全角逗号分号顿号分隔） | 不拦的话：排队 → 下载几十 MB → 解压 → 跑 `make image`，最后才在第三方包阶段以 `repo_package_not_found` 挂掉，日志里看不出是拼错（实测最常见的错法是写了文件名 `nikki-2026.10.10-r1.apk` 或打了中文）。`field` 是 `thirdparty[i].packages`，前端把错挂到那个框上 |
+| `image_format_group_empty` | 「镜像格式」两组各要求至少一个：引导组（`grub_images`/`grub_efi_images`）全关，或格式组（ISO/qcow2/vdi/vmdk/vhdx/squashfs/ext4/targz）全关。`field` 是 `image_formats.boot` / `image_formats.rootfs`，前端按它挂到对应分组标题上 | 全关的 spec 送进 ImageBuilder 只会做出一台**没有可刷镜像**的构建：引导全关在 x86 上 `make` 直接以 `_check_profile` 式的报错挂掉，格式全关则退出码 0、产物目录空 —— 后者连错都不报，只有提交时拦得住 |
 
 `warnings[].code`：
 
@@ -624,11 +667,11 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
     { "name": "immortalwrt-24.10.7-ath79-generic-8dev_carambola2-squashfs-sysupgrade.bin",
       "kind": "sysupgrade", "filesystem": "squashfs", "size": 8126464,
       "sha256": "…64 位…", "present": true, "origin": "build", "built_here": true,
-      "url": "/api/builds/…/artifacts/…" },
+      "note": "", "url": "/api/builds/…/artifacts/…" },
     { "name": "immortalwrt-24.10.7-ath79-generic-8dev_carambola2-initramfs-kernel.bin",
       "kind": "kernel", "filesystem": "initramfs", "size": 8446979,
       "sha256": "b7365aca…75fef", "present": true, "origin": "official", "built_here": false,
-      "url": "/api/builds/…/artifacts/…" }
+      "note": "", "url": "/api/builds/…/artifacts/…" }
   ],
   "artifacts_kept": true,
   "event_count": 214,
@@ -643,6 +686,10 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
     "artifacts": [ { "name": "…", "kind": "sysupgrade", "size": 8126464, "sha256": "…" } ],
     "missing_official_images": ["immortalwrt-…-initramfs-kernel.bin"],
     "official_reference_artifacts": ["immortalwrt-…-initramfs-kernel.bin"],
+    "image_formats": { "grub_images": true, "grub_efi_images": true, "iso_images": false, "qcow2_images": false, "vdi_images": false, "vmdk_images": false, "vhdx_images": false, "target_rootfs_squashfs": true, "target_rootfs_ext4fs": false, "target_rootfs_targz": false },
+    "disabled_official_images": [ { "name": "immortalwrt-…-x86-64-combined-ext4.img.gz", "symbol": "CONFIG_TARGET_ROOTFS_EXT4FS" } ],
+    "extra_image_artifacts": ["immortalwrt-…-x86-64-rootfs.ext4.gz"],
+    "compressed_image_variants": [ { "name": "immortalwrt-…-ext4-combined-efi.qcow2", "file": "immortalwrt-…-ext4-combined-efi.qcow2.gz" } ],
     "first_boot_install": false,
     "artifacts_pruned": ["b20261124-221005-9f8e7d"],
     "ib_evicted": ["23.05.5-x86-64"],
@@ -664,9 +711,14 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
 | `summary.overlay_sections` | 这次真写进 uci-defaults 的配置块（机器名，顺序即脚本里的顺序）：`hostname` 主机名 / `lan_ip` LAN IPv4 / `pppoe` WAN 改 PPPoE / `ipv6_off` 关 IPv6 / `wifi` SSID+PSK / `root_password` root 口令。没填的项不会出现在这里 —— 空数组是"你什么都没配"，不是"注入失败" |
 | `summary.missing_official_images` | 官方 `images[]` 里列了、但这次 ImageBuilder 没产出的文件名。**不等于构建失败**（ImageBuilder 对某些机型不产 `initramfs-kernel.bin`），但要在页面上说明白，否则用户会以为少了固件 |
 | `summary.official_reference_artifacts` | 上表里 `origin=official` 那几个文件名（= 本机没做、附的官方原件）。空数组说明官方列的文件 ImageBuilder 全做出来了 |
+| `artifacts[].note` | 空串 = 正常。三个非空值（前端必须把它显示成人话，见 §14）：`not_in_official_list` = 这个文件是本次按你选的格式多做出来的（官方清单没有）；`disabled_by_choice` = 官方清单里有、但因为你在第 6 步关了对应开关所以**故意没做** —— 这是「按你的选择」，不是构建故障；`compressed_variant` = 官方列的是未压缩名，本次实际落盘的是同名 `.gz`（去那条下载）|
+| `summary.image_formats` | 第 6 步 10 个开关**写进 `.config` 后 grep 回读**到的生效值（不是前端提交值 —— 提交值可能和生效值不同：ib 缓存被手改过时日志里会有 `image_format_unexpected_value`）。老构建没有这个字段（缺省 = 不知道，历史页显示「该构建没有记录」） |
+| `summary.disabled_official_images` | 官方清单里被用户关掉的开关点名没产出的条目 `{name, symbol}`。它与 `missing_official_images` **刻意分开**：前者是「你让它别做的」，后者是「ImageBuilder 做不出来/构建真失败了」，混在一起用户就没法区分「我的选择生效了」和「构建坏了」 |
+| `summary.extra_image_artifacts` | 产物目录里出现、但官方清单没有、且扩展名在镜像白名单里的文件（第 6 步勾了 ext4/targz/虚拟盘时会出现）。它们可以下载，产物区要标注「官方清单没有此文件，本次按你选的格式生成」 |
 | `summary.ib.reused` | 这次有没有命中 `ib/` 缓存（`false` = 真下了一次） |
 | `summary.artifacts_pruned` / `summary.ib_evicted` | 这次收尾时保留策略删了什么：前者是被清掉产物文件的**其它**构建 id（`IWRT_KEEP_BUILD_ARTIFACTS`，默认 10），后者是被 LRU 淘汰的 `ib/` 组合目录（`IWRT_IB_MAX_GB`，默认 20 GB）。两者都只是"发生了什么"的记录，**不影响本次构建结论**；对应的人话说明在同一次构建的日志 `stage=清理` 里 |
-| `summary.thirdparty_packages` | 本次实际处处理的第三方**包名**（不是文件名）：ipk 读 `control` 里的 `Package`，apk 读 `.PKGINFO` 的 `pkgname`，25.12 官方 apk 是 ADB 二进制格式读不到字段时按文件名切（`htop-3.5.3-r1.apk` → `htop`）。这些名字会被一并送进 `make image` 的 `PACKAGES`，并且逐个到 manifest 里核对 —— 没对上就判失败（`thirdparty_not_in_manifest`） |
+| `summary.thirdparty_packages` | 本次实际要烘进固件的第三方**包名**（不是文件名）：ipk 读 `control` 里的 `Package`，apk 读 `.PKGINFO` 的 `pkgname`，25.12 官方 apk 是 ADB 二进制格式读不到字段时按文件名切（`htop-3.5.3-r1.apk` → `htop`）。填了「包名」则这份名单已按白名单收窄（= 扫到的 ∩ 用户填的）。这些名字会被一并送进 `make image` 的 `PACKAGES`，并且逐个到 manifest 里核对 —— 没对上就判失败（`thirdparty_not_in_manifest`） |
+| `summary.thirdparty_in_repo` | 只放进 ImageBuilder 的 `packages/`、**没**写进 `PACKAGES` 的第三方包名（即归档里没被「包名」选中的那几个）。为什么要记：像 `mihomo-alpha` 这类会被 apk 当依赖自己挑一个进固件（官方 25.12.2 仓库里没有 mihomo），manifest 里会出现、但不在本次指定名单里；不记一行事后没法回答“这个包哪来的” |
 | `summary.first_boot_install` | `true` 表示第三方包**没有**烘进固件，改成首次开机安装；同时意味着**构建期没有验证过它能装上**（离线装 apk 这条路在 ImageBuilder 里不通，见 `内部设计记录 04` §4）。前端要把这句话原样显示出来 |
 
 失败态的取数建议：`status` 变成 `failed` 后，页面显示 `err_code` + `err_text`，并把 `GET /api/builds/{id}/events?from=<最后一条>` 的尾巴也拉一次 —— 三段式摘要之外，用户往往还要看上下文才知道怎么改。
@@ -704,7 +756,21 @@ $ sha256sum immortalwrt-…-squashfs-sysupgrade.bin      # 应与下面这个头
 | 409 | `present=0`、`origin=official`：ImageBuilder 不产出这个文件，我们代抓官方原件也失败了 | "…本次抓取失败，原因见构建日志「产物/回传」阶段" → 与上一行的下一步动作不同，别合并 |
 | 409 | 产物文件已按保留策略清理（`artifacts_kept=0`） | "记录与日志还在，需要的话请重新构建" |
 
-**为什么只允许下载官方清单里出现过的名字**：`BIN_DIR` 里可能出现我们认不出来源的文件（例如 ImageBuilder 自己留下的临时物）。把来路不明的字节当成"你的固件"发给用户，比拒绝下载更糟。对不齐的文件会以 `present=0` 记录在产物清单里，看得到、下不了。
+**为什么下载有白名单**：`BIN_DIR` 里可能出现我们认不出来源的文件（例如 ImageBuilder 自己留下的临时物）。把来路不明的字节当成"你的固件"发给用户，比拒绝下载更糟。默认只放行官方清单里的名字，对不齐的文件以 `present=0` 记录在产物清单里，看得到、下不了。
+
+**第 6 步带来的两个例外**：
+
+- 官方清单没有、但扩展名在**镜像类白名单**（`.img .img.gz .img.xz .bin .iso .qcow2 .vdi .vmdk .vhdx .tar.gz .cpio.gz` 加虚拟盘的压缩变体 `.qcow2.gz .vdi.gz .vmdk.gz .vhdx.gz`）里的文件：`present=1` 可下载，`note="not_in_official_list"`。它们几乎必然是所选格式做出来的（勾 vdi 却冒出个 `.qcow2` 是没道理的），文件名可核对。不在白名单且不在官方清单的照旧 `present=0`。
+- 官方清单有、对应开关被用户关了：`present=0`，`note="disabled_by_choice"`。它的 409 文案与"ImageBuilder 不产"那条**必须分开** —— 前者问"要不要重新勾上再构建"，后者问"要不要重跑/换机型"。
+
+**第 6 步的第三种情况：压缩变体 `compressed_variant`**（真机二轮实测，armsr 与 x86 都有）：官方清单列的是未压缩名（`ext4-combined-efi.qcow2`、`.vmdk`、`.vhdx`），但 ImageBuilder 对 ext4 底盘的虚拟盘**总是 gzip 后才落进 BIN_DIR**（只有 `.qcow2.gz`/`.vmdk.gz`/`.vhdx.gz`，未压缩原名根本不存在）。
+这时产物清单里出现两行：
+- 未压缩名那行 `present=0`、`note="compressed_variant"`（不可下载，只指路）；
+- 同名 `.gz` 那行进镜像类白名单 → `present=1` 可下载（`note="not_in_official_list"`）。
+`summary.compressed_image_variants` 给出 `[{name（官方名）, file（实际落盘的 .gz 名）}]` 配对；告警 code `artifact_compressed_variant`。
+不做这个互认会怎样：用户同时看到「qcow2 没产出（ib_does_not_produce）」和「多了个来路不明的 .gz」两条互相矛盾的提示 —— 其实文件就在列表里，只是压缩过。点未压缩名的下载会 409，文案指向配对的 `.gz` 行。
+
+非镜像类对不齐文件保持 `present=0`：白名单只放行能对上格式语义的扩展名，其它一律拒 —— 放行"看起来像东西"的文件，就是把来源不明的字节当固件发出去。
 
 ## 15. 构建相关 code 全表（前端按 code 分支，别按文案）
 
@@ -719,13 +785,18 @@ $ sha256sum immortalwrt-…-squashfs-sysupgrade.bin      # 应与下面这个头
 | `unknown_coordinate` | 工具链 | 版本/target/subtarget 不在官方元数据里，先刷新（§2/§3） |
 | `toolchain_failed` | 工具链 | `sha256sums` 或 ImageBuilder 包下载/校验失败：多半是构建机出网或官方站抖动 |
 | `overlay_failed` | 配置注入 | 生成/上传 uci-defaults 脚本失败（构建机目录不可写、`openssl` 缺失） |
+| `image_format_tool_missing` | 配置注入 | 第 6 步选的格式需要构建机上没有的外部工具（qcow2/vdi/vmdk/vhdx → `qemu-img`；ISO → `mkisofs/genisoimage/xorrisofs` 全无，系统 PATH 与 IB 自带 host/bin 都查过）。**在下载包之前**就拦。不拦的话：make 先花 4 分钟上下下载装包，最后挂在组镜像那步只留一句 `WARNING: Install qemu-img to create VDI/VMDK images` + 退出码 1，现象像包出问题 |
+| `image_format_config_write_failed` | 配置注入 | 改写 `<IB>/.config` 这条链上任一步失败：文件不在（解压不完整）、下载/写回失败、生成的内容自检没过、写完 grep 回读不到块。宁可不构建也不带着没验证过的 `.config` 跑 make —— 那会做出**格式和你选的不一样**的固件，而且全程绿色 |
 | `wgetrc_failed` | `make image` | 写 wget 重试配置失败（构建目录不可写） |
-| `make_image_failed` | `make image` | 真正做镜像失败。`err_text` 是三段式：阶段 / 执行的命令 / 第一条报错 |
-| `repo_bad_url` | 第三方包 | 链接不是 http(s) 或后缀不支持（只收 `.ipk`/`.apk`/`.tar.gz`/`.tgz`/`.zip`） |
+| `make_image_failed` | `make image` | 真正做镜像失败。`err_text` 是三段式：阶段 / 执行的命令 / 第一条报错。**“第一条报错”现在是一整块 apk/opkg 报错（含 `required by:` 那几行），不是 `make[…]: *** [package_install] Error 5` 这种 make 记账行** |
+| `packages_unresolvable` | `make image` | 装包时 apk/opkg 解不出依赖（`ERROR: unable to select packages:` + `xxx (no such package)` + `required by: …`），并且**已经自动重跑过一次**。`err_text` 会点名缺哪个库、谁依赖它、以及这些包是不是用户加的。`snapshots` 上常见原因是 target / arch 两侧包索引不同期（见 `repo_index_skew`）。**注意先后**：如果日志里同时有 `WARNING: updating and opening …packages.adb: unexpected end of file`，那是官方索引**没拉到**（apk 手里一个索引都没有，于是所有包都显示"不存在"）—— 先按瞬时故障重跑，只有第二次仍解不开才走到这里。\n而索引 EOF 的第一嫌疑人**不是上游**：真机上定位过一次是我们自己传给我们的 `WGETRC` 权限太紧（0600），IB 里 apk 的取包助手跑在 fakeroot 里，那个状态的 wget 读不动它 → 索引取回空文件 → 全线 EOF（见下一行 `wgetrc_unreadable`） |
+| `packages_conflict` | `make image` | 包**互斥**：apk 报 `ERROR: unable to select packages:`，但段里是 `conflicts:` 行而不是 `(no such package)`。实测（构建 `b20261201-153243-6abe9f`）：一条第三方包归档（`nikki_x86_64-openwrt-25.12.tar.gz`）里同时放了 `mihomo-alpha` 与 `mihomo-meta`，两者都提供虚拟包 `mihomo`、又互相 conflicts，两个一起进 `PACKAGES` 时 apk 无解。`err_text` 会点名互斥的两个包、它们争哪个虚拟名，并给出下一步：去那条第三方包的「包名」框里只留一个（没选中的包文件仍留在 ImageBuilder 的本地仓库里，当依赖用时 apk 会自己挑）。**不自动重跑**：互斥是确定性的，重跑必然一样，白等几分钟 |
+| `wgetrc_unreadable` | `make image` | `make` 里的 wget 报 `WGETRC points to <文件>, which couldn't be accessed because of error: Permission denied.`。这条会连锁出索引 EOF + 一片"不存在"，长得极像网络问题。原因：IB 里 apk 的取包助手在 `fakeroot` 下（自认为 uid 0），GNU wget 在那种状态读不动 0600 的配置文件；本仓库改用 `Runner::write_public`（0644）写这个文件。日志里 `wgetrc 就位：-rw-r--r--… \| euid=… egid=…` 那行就是案发现场 || `repo_bad_url` | 第三方包 | 链接不是 http(s) 或后缀不支持（只收 `.ipk`/`.apk`/`.tar.gz`/`.tgz`/`.zip`）。“根本不是文件”的形状问题现在提交时就被 `bad_url_shape` 拦（§11），走到这里的多是下载后才发现的意外 |
 | `repo_download_failed` | 第三方包 | 下载非 2xx（404 会写明 URL 与状态码）或超限 |
 | `repo_too_large` | 第三方包 | 单个包超过 200 MiB |
 | `repo_unpack_failed` | 第三方包 | 归档解不开 |
 | `repo_no_valid_package` | 第三方包 | 解开以后一个 `.ipk`/`.apk` 都没有 |
+| `repo_package_not_found` | 第三方包 | 用户在「包名」框里填的名字在这个来源扫到的包里找不到。`err_text` 会把**扫到的全部包名**列出来（可直接拄）。为什么硬拦：这个名字既不会进 `PACKAGES`、也不会进 `thirdparty` 名单，最后的 manifest 核对（`thirdparty_not_in_manifest`）根本不会查它 —— 不拦的现象是“页面绿色、刷完机固件里就是这个包没有” |
 | `repo_invalid_package` | 第三方包 | 包本身不能用：ipk 缺 `control`/必填字段；apk 用构建机上的 `apk mkndx` 验失败（25.12 的官方包是 ADB 格式，见 `内部设计记录 04` §4.5） |
 | `thirdparty_not_in_manifest` | 产物 | `make image` 退出码 0，但固件的 manifest 里没有指定的第三方包 —— 固件不是用户要的东西，**故意判失败**（与 `packages_not_in_manifest` 的区别见 `内部设计记录 04` §8.2）。下一步：检查这个包是不是匹配机型的 arch |
 | `repo_deploy_failed` | 第三方包 | 复制进 `<IB>/packages/` 失败（构建机侧） |
@@ -740,6 +811,10 @@ $ sha256sum immortalwrt-…-squashfs-sysupgrade.bin      # 应与下面这个头
 | code | 级别 | 意思 |
 |---|---|---|
 | `ib_does_not_produce` | warn | 官方 `images[]` 里的这个文件 ImageBuilder 不产出（典型是 `initramfs-kernel.bin`）；回传阶段会补官方原件并标 `origin=official` |
+| `artifact_disabled_by_choice` | warn | 官方清单里的这个条目因第 6 步关了开关而没产出（点名是哪个开关）。与 `ib_does_not_produce` 严格分开：那是构建问题，这是你的选择生效了 |
+| `artifact_not_in_official_list` | warn | 产物目录里有官方清单没有、但扩展名属于镜像类白名单的文件（勾了 ext4/targz/虚拟盘常见）。已放行下载，产物区标注「官方清单没有此文件，本次按你选的格式生成」 |
+| `artifact_compressed_variant` | warn | 官方清单列的是未压缩名（`ext4-combined-efi.qcow2/.vmdk/.vhdx`），本次 make 落盘的是同名 `.gz`。未压缩名那行 `note=compressed_variant` 指路、`.gz` 那行可下载 —— 不算缺产（见 §14）。armsr 与 x86 的 ext4 底盘虚拟盘实测这样 |
+| `image_format_unexpected_value` | warn | grep 回读发现某开关的值不是 `y` 也不是 not-set（比如有人手改过 ib 缓存里的 `.config` 写了 `=n`）。make 的 `ifdef` 只认「定义且非空」，按启用对待；这行日志说明**实际生效的可能和你勾的不一样** |
 | `official_reference_unverifiable` | warn | 官方清单里没有该文件的 sha256，没法证明抓到的原件没坏，所以**不附** |
 | `package_format_mismatch` | warn | 第三方包格式和该版本的官方包管理器不符（24.x 期望 ipk、25.x 期望 apk）。不硬拦：混用有时确实装得上 |
 | `manifest_missing` | warn | 产物里没有 `.manifest`，没法核对固件到底装了哪些包 |
@@ -747,7 +822,12 @@ $ sha256sum immortalwrt-…-squashfs-sysupgrade.bin      # 应与下面这个头
 | `factory_packages_missing` | error/warn | 出厂包不见了；缺 Web UI / WiFi / 首刷默认设置这类是 error，其它多半是官方改了包名（加 ABI 后缀） |
 | `unexpected_packages` | warn | manifest 里出现了预期之外的包（缓存没清干净或 profile 变了） |
 | `disk_low` / `disk_critical` / `disk_unknown` | warn/error | 构建机磁盘水位 |
-| `transient_retry` | warn | `make image` 撞到网络类报错，整条命令重跑一次 |
+| `wgetrc_probe` | warn | 写好的 wgetrc 连 `test -r` 都没过（权限/属主与 `user:` 不一致），日志给出 `ls -l` 与 euid/egid。注意它**抓不到**上面那条 fakeroot 读不动的情况，所以权限位要打出来给人看 |
+| `repo_all_packages_selected` | warn | 没填「包名」且这个来源扫到 ≥ 2 个包：**全部会烘进固件**，日志里把名单逐个列出。为什么只 warn：单个直链本来就没得选，归档里多包也不必然坏。为什么必须 warn：实测一个 nikki 归档里 `mihomo-alpha` 与 `mihomo-meta` 都提供 `mihomo`、又互相 conflicts，两个一起进 `PACKAGES` 时 apk 直接无解（→ `packages_conflict`）；不列名单的话用户根本该滛哪一个 |
+| `repo_probe` | warn | 网络类失败后，在**同一个构建执行处**对 `<IB>/repositories` 里每个地址做一次 curl，一行一个：`<url> -> <http_code> <字节> <耗时>`。判读：`200 + 正常大小` = 地址没问题，问题在 apk 那次取法或本机 TLS 链路（代理 / 透明网关 / MTU / IPv6）；`000` / 超时 / 大小不对 = 就是这台机器的链路或上游。这份结果也会拼进最终 `err_text` |
+| `repo_probe_failed` | warn | 自证命令本身没跑成（比如 IB 目录都不在） |
+| `transient_retry` | warn | `make image` 撞到网络类报错，整条命令重跑一次。判定**先看瞬时信号再看依赖解不开**：真机实测过官方索引拉断（`unexpected end of file`）时 apk 会吐一大片 `(no such package)`，长得跟配置错误一模一样，按"包不存在"处理就等于既不重试又把用户往错方向引。重试不是立刻：会先做 `repo_probe` 自证再等 10 s（官方站/CDN 抖动一般几秒到几十秒，立刻重跑等于没等） |
+| `repo_index_skew` | warn | 官方 target / arch 包索引不同期（`snapshots` 专属，日志里带两侧日期与相差天数）。不拦构建，但最后的装包可能解不出依赖（→ `packages_unresolvable`）。体检阶段就会发，赶在下载工具链之前 |
 | `cores_unknown` | warn | 读不到 `nproc`，按 4 路并发跑 |
 | `too_large` / `symlink_skipped` | warn/info | 第三方归档里的超限文件 / 软链接（软链接只列出不部署，防穿越） |
 | `residue_left` | warn | 收尾没删干净的东西（远端构建目录或 IB 里上传的包）。只说明"有残留"，不改变构建结论 |

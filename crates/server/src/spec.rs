@@ -42,6 +42,15 @@ pub struct BuildSpec {
     pub root_password: String,
     #[serde(default = "default_true")]
     pub ipv6: bool,
+    /// 镜像格式（第 6 步）。构建时写进 ImageBuilder 根目录的 `.config`，见 [`crate::build::imagefmt`]。
+    /// `#[serde(default = ...)]` 而不是 `default`：老配方/老草稿里整个字段缺失时取 [`ImageFormats::default`]，
+    /// 字段在但少某个 key 时取该 key 自己的默认（两处必须一致，见 [`ImageFormats`] 的注释）。
+    #[serde(default = "default_image_formats")]
+    pub image_formats: ImageFormats,
+}
+
+fn default_image_formats() -> ImageFormats {
+    ImageFormats::default()
 }
 
 fn default_lan_ip() -> String {
@@ -69,16 +78,97 @@ impl Default for BuildSpec {
             wifi: Wifi::default(),
             root_password: String::new(),
             ipv6: true,
+            image_formats: ImageFormats::default(),
         }
     }
 }
 
+/// 镜像格式开关。**字段名 = ImageBuilder 里那个 Kconfig 符号去掉开头 `CONFIG_` 后小写**，
+/// 这样符号名可以由字段名机械推出来（见 [`crate::build::imagefmt::FORMATS`]），不会出现
+/// “前端叫 ext4、后端叫 TARGET_ROOTFS_EXT4FS、写进 .config 又是另一个名字”的三份漂移。
+///
+/// 只有“选/不选”两个状态，落到 `.config` 上是两形：启用 → `CONFIG_X=y`；
+/// 不选 → `# CONFIG_X is not set`。**绝不写 `=n`**：`include/image.mk:343` 的
+/// `ifdef CONFIG_TARGET_ROOTFS_TARGZ` 只判“定义且非空”，`TARGZ=n` 反而会把 targz 生成出来。
+///
+/// 分两组，每组至少选一个（[`BuildSpec::check`] 里拦）：
+/// - 引导（boot）：`grub_images` / `grub_efi_images`，默认全选；
+/// - 格式（rootfs/虚拟盘/iso）：其余八个，默认只选 squashfs。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageFormats {
+    /// `CONFIG_GRUB_IMAGES`：BIOS 引导的整盘镜像（x86）
+    #[serde(default = "const_true")]
+    pub grub_images: bool,
+    /// `CONFIG_GRUB_EFI_IMAGES`：UEFI 引导的整盘镜像
+    #[serde(default = "const_true")]
+    pub grub_efi_images: bool,
+    /// `CONFIG_ISO_IMAGES`
+    #[serde(default)]
+    pub iso_images: bool,
+    /// `CONFIG_QCOW2_IMAGES`
+    #[serde(default)]
+    pub qcow2_images: bool,
+    /// `CONFIG_VDI_IMAGES`
+    #[serde(default)]
+    pub vdi_images: bool,
+    /// `CONFIG_VMDK_IMAGES`
+    #[serde(default)]
+    pub vmdk_images: bool,
+    /// `CONFIG_VHDX_IMAGES`
+    #[serde(default)]
+    pub vhdx_images: bool,
+    /// `CONFIG_TARGET_ROOTFS_SQUASHFS`
+    #[serde(default = "const_true")]
+    pub target_rootfs_squashfs: bool,
+    /// `CONFIG_TARGET_ROOTFS_EXT4FS`
+    #[serde(default)]
+    pub target_rootfs_ext4fs: bool,
+    /// `CONFIG_TARGET_ROOTFS_TARGZ`
+    #[serde(default)]
+    pub target_rootfs_targz: bool,
+}
+
+/// 默认值（产品上定的）：引导两项都开、格式组只开 squashfs。
+/// 这也是老配方/老草稿缺字段时的兼容值 —— 必须和上面每个字段的 `serde(default = ...)` 一致。
+impl Default for ImageFormats {
+    fn default() -> Self {
+        Self {
+            grub_images: true,
+            grub_efi_images: true,
+            iso_images: false,
+            qcow2_images: false,
+            vdi_images: false,
+            vmdk_images: false,
+            vhdx_images: false,
+            target_rootfs_squashfs: true,
+            target_rootfs_ext4fs: false,
+            target_rootfs_targz: false,
+        }
+    }
+}
+
+fn const_true() -> bool {
+    true
+}
+
+/// 一条第三方包来源（一个下载地址 + 可选的“只装这几个包”）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ThirdParty {
+    /// 显示名：只用来在日志里认出是哪一条（`处理「xxx」`），不参与装哪些包
     #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub url: String,
+    /// “包名”那一格：用户原样填的文本（多个用空格或逗号分隔），解析规则只有一份，
+    /// 在 [`crate::build::repo::parse_name_filter`]。
+    /// 为什么存文本而不是数组：前端输入框就是这一格文本；前端自己切一份、后端再切一份，
+    /// 早晚会出现“前端按空格切、后端按逗号切”的漂移 —— 漂移的后果是页面上看着合法、
+    /// 构建时却说包名不存在。
+    /// 留空 = 这个来源扫到的包全装（见 `内部设计记录 04` §4.6）。
+    #[serde(default)]
+    pub packages: String,
+    /// 老数据里的备注：界面上已经没这个框了（换成“包名”），但字段留着 ——
+    /// 删掉的话，从旧配方/旧草稿另存一次构建就会把当时的备注静默丢掉。
     #[serde(default)]
     pub note: String,
 }
@@ -179,6 +269,35 @@ impl BuildSpec {
             );
         }
 
+        // 镜像格式：两组各自“不能一个都不选”。不拦的后果不是“少一个文件”而是干不出可用的固件：
+        // 引导组全关时 x86 上 combined/ISO/qcow2/vdi/vmdk/vhdx 全不产（二级门）；
+        // 格式组全关时 rootfs 一种文件系统都不编，现象是 `make image` 挂在 install-images 或产出一个刷不进的镜像。
+        // 引导组只要选了一项，x86 的二级门（`IMAGES-$(CONFIG_GRUB_IMAGES)` /
+        // `IMAGES-$(CONFIG_GRUB_EFI_IMAGES)`）就至少有一条路，所以不需要对 iso/qcow2/…再单独告警。
+        let f = &self.image_formats;
+        if !f.grub_images && !f.grub_efi_images {
+            err(
+                "image_formats.boot",
+                "image_format_group_empty",
+                "引导镜像至少要选一个（GRUB / GRUB EFI）：两个都不选时，x86 上的整盘镜像、ISO、qcow2/vdi/vmdk/vhdx 全都不会产出".into(),
+            );
+        }
+        if !(f.iso_images
+            || f.qcow2_images
+            || f.vdi_images
+            || f.vmdk_images
+            || f.vhdx_images
+            || f.target_rootfs_squashfs
+            || f.target_rootfs_ext4fs
+            || f.target_rootfs_targz)
+        {
+            err(
+                "image_formats.rootfs",
+                "image_format_group_empty",
+                "镜像格式至少要选一个（squashfs / ext4 / targz / iso / qcow2 / vdi / vmdk / vhdx）：一个都不选就没有任何根文件系统，固件刷不进".into(),
+            );
+        }
+
         if self.pppoe.enabled && self.pppoe.username.trim().is_empty() {
             err(
                 "pppoe.username",
@@ -190,11 +309,14 @@ impl BuildSpec {
         for (i, tp) in self.thirdparty.iter().enumerate() {
             let name = tp.name.trim();
             let url = tp.url.trim();
-            if !name.is_empty() && url.is_empty() {
+            if (!name.is_empty() || !tp.packages.trim().is_empty()) && url.is_empty() {
                 err(
                     &format!("thirdparty[{i}].url"),
                     "url_required",
-                    format!("填了第三方包名 {name} 就必须填下载地址（只支持 .ipk/.apk/.tar.gz/.tgz/.zip）"),
+                    format!(
+                        "填了第三方包的{}就必须填下载地址（只支持 .ipk/.apk/.tar.gz/.tgz/.zip）",
+                        if name.is_empty() { "包名" } else { "显示名/包名" }
+                    ),
                 );
             }
             if !url.is_empty() && !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -218,11 +340,17 @@ impl BuildSpec {
                     err(&format!("thirdparty[{i}].url"), code, e.to_string());
                 }
             }
-            if name.is_empty() && url.is_empty() {
+            // “包名”填得对不对，提交时就按构建期同一套规则判（见 repo::name_filter_issue）。
+            // 不拦的后果：这条记录会走完整条流水线（下载几十 MB、解压、跑 make image），
+            // 最后才在“第三方包”阶段以 repo_package_not_found 失败，日志里看不出是拼错。
+            if let Some(bad) = crate::build::repo::name_filter_issue(&tp.packages) {
+                err(&format!("thirdparty[{i}].packages"), "invalid_package_name", bad);
+            }
+            if name.is_empty() && url.is_empty() && tp.packages.trim().is_empty() {
                 c.warnings.push(Problem {
                     field: format!("thirdparty[{i}]"),
                     code: "empty_entry",
-                    message: "有一条第三方包记录名和地址都是空的，会被忽略".into(),
+                    message: "有一条第三方包记录的显示名、包名和地址都是空的，会被忽略".into(),
                 });
             }
         }
@@ -324,7 +452,7 @@ impl BuildSpec {
             "profile_key": self.profile_key,
             "packages": self.packages,
             "thirdparty": self.thirdparty.iter().map(|t| serde_json::json!({
-                "name": t.name, "url": t.url, "note": t.note
+                "name": t.name, "url": t.url, "packages": t.packages, "note": t.note
             })).collect::<Vec<_>>(),
             "pppoe": {
                 "enabled": self.pppoe.enabled,
@@ -340,6 +468,8 @@ impl BuildSpec {
             },
             "root_password_set": !self.root_password.is_empty(),
             "ipv6": self.ipv6,
+            // 不是秘密：直接原样带上，历史详情与日志就能说清“那次到底出了哪些格式”
+            "image_formats": self.image_formats,
         })
     }
 }
@@ -430,7 +560,7 @@ mod tests {
         s.thirdparty.push(ThirdParty {
             name: "mihomo".into(),
             url: String::new(),
-            note: String::new(),
+            ..Default::default()
         });
         let c = s.check();
         assert!(
@@ -454,7 +584,7 @@ mod tests {
             s.thirdparty.push(ThirdParty {
                 name: "ddns-go".into(),
                 url: url.into(),
-                note: String::new(),
+                ..Default::default()
             });
             let c = s.check();
             let hit = c.errors.iter().find(|e| e.field == "thirdparty[0].url");
@@ -479,10 +609,48 @@ mod tests {
             s.thirdparty.push(ThirdParty {
                 name: String::new(),
                 url: url.into(),
-                note: String::new(),
+                ..Default::default()
             });
             let c = s.check();
             assert!(c.is_valid(), "{url} 不该报错：{:?}", c.errors);
+        }
+    }
+
+    /// “包名”里有不支持的字符（多半是顺手打了中文或全角逗号）→ 提交时就拒。
+    #[test]
+    fn thirdparty_bad_package_name_is_rejected_at_submit() {
+        for raw in ["nikki 我的包", "luci-app-nikki!", "-htop"] {
+            let mut s = ok_spec();
+            s.thirdparty.push(ThirdParty {
+                url: "https://host/nikki_x86_64-openwrt-25.12.tar.gz".into(),
+                packages: raw.into(),
+                ..Default::default()
+            });
+            let c = s.check();
+            let hit = c.errors.iter().find(|e| e.field == "thirdparty[0].packages");
+            let Some(e) = hit else {
+                panic!("{raw} 应该被拒，实际 errors={:?}", c.errors);
+            };
+            assert_eq!(e.code, "invalid_package_name", "{raw} → {e:?}");
+        }
+    }
+
+    /// 正常填法（空格分隔、逗号分隔、留空）不能被误拦。
+    #[test]
+    fn thirdparty_package_name_filter_accepts_normal_input() {
+        for raw in [
+            "",
+            "nikki luci-app-nikki luci-i18n-nikki-zh-cn",
+            "nikki,luci-app-nikki，luci-i18n-nikki-zh-cn",
+        ] {
+            let mut s = ok_spec();
+            s.thirdparty.push(ThirdParty {
+                url: "https://host/nikki_x86_64-openwrt-25.12.tar.gz".into(),
+                packages: raw.into(),
+                ..Default::default()
+            });
+            let c = s.check();
+            assert!(c.is_valid(), "“{raw}” 不该报错：{:?}", c.errors);
         }
     }
 
@@ -565,6 +733,89 @@ mod tests {
         assert!(s.wifi.ssid.is_empty() && s.root_password.is_empty());
     }
 
+    /// 老配方/老草稿里没有 `image_formats`：必须落回与新建时完全一样的默认（组 A 全选、组 B 只 squashfs）。
+    /// 不一致的话现象是“同一个旧配方，套用后镜像格式和新建时不同”，而且没人会发现。
+    #[test]
+    fn image_formats_default_when_field_missing() {
+        let s: BuildSpec =
+            serde_json::from_str(r#"{"version":"24.10.7","profile_key":"x"}"#).unwrap();
+        assert_eq!(s.image_formats.grub_images, ImageFormats::default().grub_images);
+        assert!(s.image_formats.grub_efi_images, "引导默认两项都开");
+        assert!(s.image_formats.target_rootfs_squashfs, "格式默认只开 squashfs");
+        assert!(
+            !s.image_formats.target_rootfs_ext4fs && !s.image_formats.vdi_images,
+            "其余默认关：{:?}",
+            s.image_formats
+        );
+    }
+
+    /// `Default` 与逐字段的 `serde(default = ...)` 必须同一套值：两处各写一份就会漂移。
+    #[test]
+    fn image_formats_serde_defaults_match_default() {
+        let from_empty: ImageFormats = serde_json::from_str("{}").unwrap();
+        let d = ImageFormats::default();
+        assert_eq!(
+            serde_json::to_string(&from_empty).unwrap(),
+            serde_json::to_string(&d).unwrap()
+        );
+    }
+
+    /// 两组都不能空。两组都空时要一次报两条（跟“三项错一次报全”同一条约定）。
+    #[test]
+    fn image_format_groups_cannot_be_empty() {
+        let mut s = ok_spec();
+        s.image_formats.grub_images = false;
+        s.image_formats.grub_efi_images = false;
+        let c = s.check();
+        let boot = c.errors.iter().find(|e| e.field == "image_formats.boot");
+        assert!(boot.is_some(), "引导组全关必须报错：{:?}", c.errors);
+        assert_eq!(boot.unwrap().code, "image_format_group_empty");
+
+        let mut s2 = ok_spec();
+        s2.image_formats.target_rootfs_squashfs = false;
+        let c2 = s2.check();
+        let root = c2.errors.iter().find(|e| e.field == "image_formats.rootfs");
+        assert!(
+            root.is_some(),
+            "默认只勾了 squashfs，把它取消就是格式组全空，应该报错：{:?}",
+            c2.errors
+        );
+        assert_eq!(root.unwrap().code, "image_format_group_empty");
+
+        let mut s3 = ok_spec();
+        s3.image_formats = ImageFormats {
+            grub_images: false,
+            grub_efi_images: false,
+            target_rootfs_squashfs: false,
+            ..ImageFormats::default()
+        };
+        let both = s3.check();
+        let hits: Vec<_> = both
+            .errors
+            .iter()
+            .filter(|e| e.code == "image_format_group_empty")
+            .collect();
+        assert_eq!(hits.len(), 2, "两组都空要一次报两条：{:?}", both.errors);
+    }
+
+    /// 只选一项引导（例如只留 EFI）是合法的：x86 的二级门还剩 `combined-efi.*` 这条路。
+    #[test]
+    fn single_boot_option_is_enough() {
+        let mut s = ok_spec();
+        s.image_formats.grub_images = false;
+        assert!(s.check().is_valid(), "只留 GRUB EFI 应该能提交：{:?}", s.check().errors);
+    }
+
+    /// 镜像格式不是秘密，必须原样进摘要（历史页要说清“那次出了哪些格式”）。
+    #[test]
+    fn summary_carries_image_formats() {
+        let mut s = ok_spec();
+        s.image_formats.vdi_images = true;
+        let v = serde_json::to_string(&s.redacted_summary()).unwrap();
+        assert!(v.contains("\"image_formats\""), "{v}");
+        assert!(v.contains("\"vdi_images\":true"), "{v}");
+    }
+
     #[test]
     fn spec_roundtrips_through_json() {
         let mut s = ok_spec();
@@ -573,6 +824,11 @@ mod tests {
         let back: BuildSpec = serde_json::from_str(&text).unwrap();
         assert_eq!(back.packages, s.packages);
         assert!(back.ipv6, "ipv6 默认必须是勾选");
+        assert_eq!(
+            serde_json::to_string(&back.image_formats).unwrap(),
+            serde_json::to_string(&s.image_formats).unwrap(),
+            "镜像格式必须原样往回传"
+        );
         assert_eq!(back.lan_ip, DEFAULT_LAN_IP);
     }
 }

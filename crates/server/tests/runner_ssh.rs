@@ -299,9 +299,33 @@ async fn wrong_password_reports_auth_not_connect() {
     );
     eprintln!("  错口令 → {}", err);
 
+    // 「这台机器上保证没人监听的端口」是**会漂移的环境假设**，不是不变量：
+    // 写死 2224 的那年它确实空着，后来宿主机上新起的容器把 2224/2225 都占了（真机实测 2026-12-02），
+    // 于是这条断言在代码没动的情况下开始红。改成现场探：裸 TCP 连不上的端口才拿来当错端口，
+    // 分类逻辑（Auth vs Connect）一点没让步，只是不再依赖某个常数的环境状态。
+    let probe = |p: u16| {
+        let host2 = host.clone();
+        std::thread::spawn(move || {
+            let addr = match std::net::ToSocketAddrs::to_socket_addrs(&format!("{host2}:{p}")) {
+                Ok(mut it) => match it.next() {
+                    Some(a) => a,
+                    None => return false,
+                },
+                Err(_) => return false,
+            };
+            std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).is_err()
+        })
+        .join()
+        .unwrap_or(false)
+    };
+    let dead_port = [2224u16, 2226, 2227, 2228, 2229, 41223]
+        .into_iter()
+        .find(|p| probe(*p) && *p != port)
+        .expect("候选端口全被监听了：换更高位端口或检查宿主机上还开着什么");
+    eprintln!("  现场选定的错端口：{dead_port}");
     let bad_port = SshRunner::new(SshConfig {
         host,
-        port: 2224, // 实测该端口在这台机器上没有监听
+        port: dead_port,
         user: "builder".into(),
         password: "whatever".into(),
         connect_timeout_secs: 10,

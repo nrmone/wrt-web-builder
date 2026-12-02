@@ -344,16 +344,16 @@ async fn serve_artifact(cfg: &crate::config::Config, db: &Db, id: &str, name: &s
     if artifact::base_name_safe(name).is_none() {
         return Err(ApiError::bad(format!("产物名不合法：{name}")));
     }
-    let row: Option<(i64, String, i64, String)> = {
+    let row: Option<(i64, String, i64, String, String)> = {
         let g = db.lock().await;
         g.query_row(
-            "SELECT a.present, a.sha256, b.artifacts_kept, a.origin FROM artifacts a JOIN builds b ON b.id=a.build_id WHERE a.build_id=?1 AND a.name=?2",
+            "SELECT a.present, a.sha256, b.artifacts_kept, a.origin, a.note FROM artifacts a JOIN builds b ON b.id=a.build_id WHERE a.build_id=?1 AND a.name=?2",
             params![id, name],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .ok()
     };
-    let Some((present, sha, kept, origin)) = row else {
+    let Some((present, sha, kept, origin, note)) = row else {
         let exists = build_status(db, id).await?.is_some();
         return Err(if exists {
             ApiError::not_found(Code::BuildNotFound, format!("构建 {id} 的产物清单里没有 {name}"))
@@ -364,7 +364,11 @@ async fn serve_artifact(cfg: &crate::config::Config, db: &Db, id: &str, name: &s
     if present == 0 {
         // 两种"没有"要分开说：IB 没做出来（我们去抓官方原件也没抓到）和用户自己没构建成功，
         // 用户下一步该做的事完全不同（前者重试/查网络，后者看构建日志）
-        let why = if origin == "official" {
+        let why = if note == "compressed_variant" {
+            // 官方清单的未压缩名，实际落盘的是同名 .gz（armsr ext4 虚拟盘实测）：
+            // 文件在，只是名字不同 —— 指用户去下配对的压缩名那条
+            format!("{name}：官方清单里的这个未压缩名没有直接落盘，IB 实际保存的是 {name}.gz —— 产物列表里找这一条下载")
+        } else if origin == "official" {
             format!("{name} 是 ImageBuilder 不产出的官方原件，本次抓取失败，不能下载（原因见构建日志「产物/回传」阶段）")
         } else {
             format!("{name} 没有产出，不能下载（构建可能失败，或该文件对不上官方清单）")

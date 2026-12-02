@@ -27,6 +27,16 @@ wireless.default_radio0.ssid='ImmortalWrt'\n\
 wireless.@wifi-iface[1]='wifi-iface'\n\
 wireless.@wifi-iface[1].disabled='0'\n";
 
+/// 出厂 network 形态样本，`path=value` 一行一条；假 uci 的 `get` 按它回话，
+/// 样本里没有的 path 返回码 1（与真 uci 一致）—— LAN 那一段就是靠这个分辨机型的写法。
+/// 24.10 及以前：掩码在独立的 option netmask 里。
+const FW_24_10: &str = "network.lan.device=br-lan\nnetwork.lan.proto=static\nnetwork.lan.ipaddr=192.168.1.1\nnetwork.lan.netmask=255.255.255.0\nnetwork.wan.proto=dhcp\n";
+/// 25.12 / master：地址是 CIDR list，**没有** option netmask（真机那次故障的机型）。
+const FW_25_12_PFX22: &str =
+    "network.lan.device=br-lan\nnetwork.lan.proto=static\nnetwork.lan.ipaddr=192.168.100.1/22\nnetwork.wan.proto=dhcp\n";
+/// 出厂 lan 是 dhcp：既没 netmask 也没 ipaddr（前缀只能回落 24）。
+const FW_LAN_DHCP: &str = "network.lan.device=br-lan\nnetwork.lan.proto=dhcp\nnetwork.wan.proto=dhcp\n";
+
 struct Harness {
     root: PathBuf,
     /// 调用次数
@@ -35,6 +45,11 @@ struct Harness {
 
 impl Harness {
     fn run(script: &str, wireless: &str) -> Harness {
+        // 默认按 24.10 那种“掩码在 option netmask 里”的机型跑
+        Harness::run_with_firmware(script, wireless, FW_24_10)
+    }
+
+    fn run_with_firmware(script: &str, wireless: &str, firmware: &str) -> Harness {
         let root = std::env::temp_dir().join(format!(
             "iwrt-overlay-{}-{}",
             std::process::id(),
@@ -48,6 +63,7 @@ impl Harness {
         fs::create_dir_all(root.join("uci-defaults")).unwrap();
         fs::write(root.join("n"), "0").unwrap();
         fs::write(root.join("wireless"), wireless).unwrap();
+        fs::write(root.join("firmware"), firmware).unwrap();
 
         fs::write(root.join("bin/uci"), UCI_SHIM).unwrap();
         fs::write(root.join("bin/sed"), SED_SHIM).unwrap();
@@ -74,6 +90,7 @@ impl Harness {
             .env("IWRT_CALLS", root.join("calls"))
             .env("IWRT_CALLN", root.join("n"))
             .env("IWRT_WIRELESS", root.join("wireless"))
+            .env("IWRT_FIRMWARE", root.join("firmware"))
             .output()
             .expect("跑 dash 失败");
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -109,6 +126,23 @@ impl Harness {
 
     fn argv(&self) -> Vec<Vec<String>> {
         (1..=self.calls).map(|n| self.call(n).0).collect()
+    }
+
+    /// 每个 here-doc 的正文（uci 实际收到的行）
+    fn bodies(&self) -> Vec<String> {
+        (1..=self.calls).filter_map(|n| self.call(n).1).collect()
+    }
+
+    /// 是否存在某次调用，argv 逐项等于给定内容（逐字节比，不看引号）
+    fn has_call(&self, argv: &[&str]) -> bool {
+        self.argv()
+            .iter()
+            .any(|a| a.iter().map(String::as_str).eq(argv.iter().copied()))
+    }
+
+    /// 包含 `needle` 行的那个 here-doc 正文
+    fn body_with(&self, needle: &str) -> Option<String> {
+        self.bodies().into_iter().find(|b| b.contains(needle))
     }
 
     /// 单条 `uci -q set path=value` 里的 `path=value`（不含 here-doc 里的行）
@@ -172,13 +206,23 @@ fn chmod_x(p: &Path) {
 #[cfg(not(unix))]
 fn chmod_x(_p: &Path) {}
 
-/// 假 uci：argv 逐个存文件；`-q batch` 时把 stdin 也存下来；`show wireless` 回放预置内容
+/// 假 uci：argv 逐个存文件；`-q batch` 时把 stdin 也存下来；`show wireless` 回放预置内容；
+/// `get <path>` 按 IWRT_FIRMWARE 样本回话（没这个 path 就退 1）—— 脚本里那个
+/// `uci -q get network.lan.netmask` 探测就是靠它的返回码选分支的。
 const UCI_SHIM: &str = r#"#!/bin/sh
 n=$(cat "$IWRT_CALLN"); n=$((n + 1)); printf '%s' "$n" > "$IWRT_CALLN"
 i=1
 for a in "$@"; do printf '%s' "$a" > "$IWRT_CALLS/$n.$i"; i=$((i + 1)); done
 if [ "$1" = "-q" ] && [ "$2" = "batch" ]; then cat > "$IWRT_CALLS/$n.stdin"; fi
 if [ "$1" = "show" ] && [ "$2" = "wireless" ]; then cat "$IWRT_WIRELESS"; fi
+if [ "$2" = "get" ]; then
+	while IFS= read -r line; do
+		case "$line" in
+			"$3="*) printf '%s\n' "${line#*=}"; exit 0 ;;
+		esac
+	done < "$IWRT_FIRMWARE"
+	exit 1
+fi
 exit 0
 "#;
 
@@ -261,17 +305,21 @@ fn heredoc_body_is_passed_verbatim_to_uci_batch() {
         &overlay::render(&spec, Some(HASH)).script,
         WIRELESS_2_SECTIONS,
     );
-    let bodies: Vec<String> = (1..=h.calls).filter_map(|n| h.call(n).1).collect();
+    let bodies: Vec<String> = h.bodies();
     assert_eq!(
         bodies.len(),
-        4,
-        "hostname / lan / pppoe.proto / ipv6 各一个 here-doc，实际 {bodies:?}"
+        5,
+        "hostname / lan.proto / lan.ipaddr（老形态分支）/ pppoe.proto / ipv6 各一个 here-doc，实际 {bodies:?}"
     );
     assert_eq!(bodies[0], "set system.@system[0].hostname='wrt-node'\n");
-    assert_eq!(bodies[1], "set network.lan.ipaddr='192.168.1.50'\n");
-    assert_eq!(bodies[2], "set network.wan.proto='pppoe'\n");
+    assert_eq!(bodies[1], "set network.lan.proto='static'\n");
+    assert_eq!(bodies[2], "set network.lan.ipaddr='192.168.1.50'\n");
     assert_eq!(
         bodies[3],
+        "set network.wan.proto='pppoe'\ndelete network.wan.ipaddr\ndelete network.wan.netmask\ndelete network.wan.gateway\n"
+    );
+    assert_eq!(
+        bodies[4],
         "set dhcp.lan.ra='disabled'\nset dhcp.lan.dhcpv6='disabled'\nset dhcp.lan.ndp='disabled'\nset network.wan6.proto='none'\n"
     );
     // 用户原文一个都不在 here-doc 里（uci 会二次解引号，那里只能放简单值）
@@ -405,7 +453,7 @@ fn minimal_spec_only_touches_lan_and_exits_zero() {
         &overlay::render(&BuildSpec::default(), None).script,
         WIRELESS_2_SECTIONS,
     );
-    // 只有 LAN 一条赋值（在 here-doc 里）+ 一次 commit，没有单条 set
+    // 只有 LAN 两条赋值（都在 here-doc 里）+ 一次 commit，没有单条 set
     assert!(
         h.sets().is_empty(),
         "没填账号口令/SSID 就不该有单条 set：{:?}",
@@ -413,13 +461,111 @@ fn minimal_spec_only_touches_lan_and_exits_zero() {
     );
     assert_eq!(
         h.batch_values(),
-        vec!["network.lan.ipaddr=192.168.1.1".to_string()]
+        vec![
+            "network.lan.proto=static".to_string(),
+            "network.lan.ipaddr=192.168.1.1".to_string()
+        ]
     );
     let last = h.call(h.calls).0;
     assert_eq!(
         last,
         vec!["-q", "commit"],
         "最后一步应是 uci -q commit，实际 {last:?}"
+    );
+    h.drop();
+}
+
+/// 24.10 及以前的机型：掩码在独立的 `option netmask` 里。
+/// 只换地址，掩码一个字都不动（出厂是 /16 也照原样），也不能冒出 delete/add_list。
+#[test]
+fn lan_ip_on_old_style_firmware_only_changes_the_address() {
+    let spec = BuildSpec {
+        lan_ip: "192.168.9.1".into(),
+        ..Default::default()
+    };
+    let h = Harness::run_with_firmware(&overlay::render(&spec, None).script, "", FW_24_10);
+
+    // 分支是靠"有没有 option netmask"选的，不是靠版本号
+    assert!(
+        h.has_call(&["-q", "get", "network.lan.netmask"]),
+        "应先探一下机型写法：{:?}",
+        h.argv()
+    );
+    assert!(
+        h.body_with("set network.lan.proto='static'").is_some(),
+        "填了 LAN IP 就要置 static：{:?}",
+        h.bodies()
+    );
+    assert_eq!(
+        h.body_with("set network.lan.ipaddr=").expect("老形态应走 here-doc 换地址"),
+        "set network.lan.ipaddr='192.168.9.1'\n"
+    );
+    assert!(
+        !h.has_call(&["-q", "delete", "network.lan.ipaddr"]),
+        "老形态不该动 list：{:?}",
+        h.argv()
+    );
+    assert!(
+        h.argv().iter().all(|a| a.get(1).map(String::as_str) != Some("add_list")),
+        "老形态不该拼 CIDR：{:?}",
+        h.argv()
+    );
+    h.drop();
+}
+
+/// 25.12 / master 的机型：地址是 CIDR list（`192.168.100.1/22`），没有 option netmask。
+/// 必须 delete 掉旧 list 再 add_list 带前缀的新值，且前缀沿用机型的 /22（不是硬写 /24）。
+/// argv 逐字节断言：写成 `add_list "path"="'…'"` 的话单引号会被 uci 当值的一部分。
+#[test]
+fn lan_ip_on_cidr_firmware_keeps_the_prefix_and_passes_clean_argv() {
+    let spec = BuildSpec {
+        lan_ip: "192.168.9.1".into(),
+        ..Default::default()
+    };
+    let h = Harness::run_with_firmware(&overlay::render(&spec, None).script, "", FW_25_12_PFX22);
+
+    assert!(
+        h.has_call(&["-q", "delete", "network.lan.ipaddr"]),
+        "CIDR 形态要先删掉旧 list：{:?}",
+        h.argv()
+    );
+    assert!(
+        h.has_call(&["-q", "add_list", "network.lan.ipaddr=192.168.9.1/22"]),
+        "前缀必须继承机型的 /22，且 argv 里不带引号：{:?}",
+        h.argv()
+    );
+    assert!(
+        h.body_with("set network.lan.proto='static'").is_some(),
+        "{:?}",
+        h.bodies()
+    );
+    assert!(
+        h.bodies().iter().all(|b| !b.contains("network.lan.ipaddr")),
+        "CIDR 形态不该再用 here-doc 写地址（会把 list 打平、前缀丢失）：{:?}",
+        h.bodies()
+    );
+    h.drop();
+}
+
+/// 出厂 lan 是 dhcp 的机型：没 netmask 也没 ipaddr，前缀回落 24；
+/// 同时必须把 proto 置 static —— 否则"填了 LAN IP"在这类机型上等于没填。
+#[test]
+fn lan_ip_on_dhcp_lan_firmware_falls_back_to_24_and_forces_static() {
+    let spec = BuildSpec {
+        lan_ip: "192.168.9.1".into(),
+        ..Default::default()
+    };
+    let h = Harness::run_with_firmware(&overlay::render(&spec, None).script, "", FW_LAN_DHCP);
+
+    assert!(
+        h.has_call(&["-q", "add_list", "network.lan.ipaddr=192.168.9.1/24"]),
+        "读不到前缀要回落 /24：{:?}",
+        h.argv()
+    );
+    assert!(
+        h.body_with("set network.lan.proto='static'").is_some(),
+        "lan 出厂 dhcp 时必须置 static，否则填的 IP 不生效：{:?}",
+        h.bodies()
     );
     h.drop();
 }

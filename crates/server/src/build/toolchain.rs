@@ -332,6 +332,23 @@ pub async fn download(
             runner.exec(&format!("rm -f {}", sh_quote(f))).await?;
         }
         let resumed = runner.remote_size(&part).await?.unwrap_or(0);
+        // 断点可能其实已经是完整包：08 那类"下载中途 kill 后端"的场景里，远端 curl 是我们
+        // nohup 起来的孤儿进程，服务端死了它照跑不误，把包下完就走了。下一次构建拿着
+        // 完整断点再 `curl -C -`，等于从文件末尾续传 → 站方回 416 → curl 退出码 22，
+        // 于是"包明明在盘上，构建却永远起不来"。所以每轮开头先算断点 sha：对上就直接进校验收尾。
+        // 100 MB 的 sha256sum 在构建机上约 1 s（283 行的复用路径同款判断），比白下 100 MB 便宜得多。
+        if resumed > 0 {
+            let pre = runner
+                .exec(&format!("sha256sum {}", sh_quote(&part)))
+                .await?;
+            if pre.stdout.split_whitespace().next().unwrap_or_default() == want_sha {
+                sink.line(
+                    Level::Info,
+                    "断点其实已经是完整包（上次下载其实跑完了，多半是重启后端时 curl 还在远端继续跑），跳过下载直接校验",
+                );
+                break;
+            }
+        }
         // 记下这份断点属于哪个包，下次（包括服务重启后）才能判断能不能接着用
         runner.write_text(&meta, want_sha).await?;
         // `-C -` 只在已有断点时用：有的站不支持 Range，curl 会直接报 33
@@ -396,6 +413,18 @@ pub async fn download(
         // 33 = 站不支持 Range：断点留着也没用，删了不续传重来
         if rc_curl == 33 {
             sink.line(Level::Warn, "下载站不支持断点续传（curl 33），作废断点从头下");
+            for f in [&part, &meta] {
+                runner.exec(&format!("rm -f {}", sh_quote(f))).await.ok();
+            }
+            if attempt < DOWNLOAD_ATTEMPTS {
+                continue;
+            }
+        }
+        // 22 + 已有断点：多半是断点字节数已到（或超过）文件大小，续传被站方拒绝（416）。
+        // 每轮开头的 sha 预检已接住"断点是完整好包"的情况；走到这里说明断点要么内容坏了、
+        // 要么站方文件换过 —— 续传永远修不好它，作废从头下。
+        if rc_curl == 22 && resumed > 0 {
+            sink.line(Level::Warn, "续传被下载站拒绝（curl 22，通常是断点已到文件末尾但内容对不上），作废断点从头下");
             for f in [&part, &meta] {
                 runner.exec(&format!("rm -f {}", sh_quote(f))).await.ok();
             }
@@ -523,6 +552,18 @@ async fn poll_once(
             });
         }
         if let Some(c) = read_rc(runner, at.rc_path).await? {
+            // 落码这刻补一条**对齐终值**的进度再返回：下载常常在两次轮询之间跑完，
+            // 不补的话最后一条事件停在上一轮的字节数上，前端进度条永远差一截（真机实测停在 95%）。
+            // `max(last_bytes)` 防回退：失败路径上 .part 可能已被清（rc 33 作废重来那类），
+            // 别把进度从 100% 拉回 0。
+            let final_bytes = runner.remote_size(at.part).await?.unwrap_or(0).max(last_bytes);
+            let secs = started.elapsed().as_secs_f64().max(0.001);
+            sink.progress(
+                final_bytes,
+                total,
+                (final_bytes.saturating_sub(at.resumed_from) as f64 / secs) as u64,
+                "下载 ImageBuilder",
+            );
             return Ok(c);
         }
         let got = runner.remote_size(at.part).await?.unwrap_or(0);

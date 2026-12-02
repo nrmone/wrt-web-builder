@@ -67,13 +67,70 @@ RUN grep -a -q '<div id="root"' target/release/iwrt-builder \
 # ───────────────────────── 3. 运行层 ─────────────────────────
 FROM debian:bookworm-slim AS runtime
 
-# 为什么必须有 ca-certificates：reqwest 0.13 默认走 rustls + rustls-platform-verifier
-# （在依赖树里，实测），信任根取自**系统** CA store。不装的话第一次抓官方站就会失败，
-# 现象是接口回 upstream_unreachable / TLS 报 UnknownIssuer —— 而不是一个明确的"证书"提示。
-# 换内网镜像源用自签证书时，也是往 /usr/local/share/ca-certificates 放 .crt 再 update-ca-certificates。
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates \
- && rm -rf /var/lib/apt/lists/*
+# DEBIAN_FRONTEND=noninteractive：apt 不问时区/不弹配置页。少了它会卡在交互提示上，
+# 现象是 `docker build` 看似卡死在运行层，没有任何报错。
+ENV DEBIAN_FRONTEND=noninteractive
+
+# 换内网 apt 镜像用 --build-arg APT_MIRROR=http://mirrors.internal.example.com/debian
+ARG APT_MIRROR=deb.debian.org
+
+# ── 为什么运行层要装“构建依赖” ──
+# 默认 `IWRT_BUILDER_MODE=local`：`make image` 就在**这个容器里**跑（不再需要第二台构建机），
+# 所以镜像必须自带跑 ImageBuilder 所需的全套命令。下面这份清单不是抄官方文档，
+# 而是在 Debian 12（与运行层同一系统）里真跑一遍 25.12.2 x86-64 ImageBuilder 测出来的：
+# 每缺一个就在下面那个表里对应一条真实报错（完整记录见 plans/one-image-with-build.md 步骤 0）。
+#
+#   zstd              解压工具链时报 `tar (child): zstd: Cannot exec`，挂在 100+ MB 下载之后
+#   gawk              ImageBuilder 前提检查 `Checking 'GNU awk'... failed`（slim 自带的是 mawk）
+#   python3-distutils `Checking 'python3-distutils'... failed`（检查就是 `from distutils import util`）
+#   wget              组镜像时 ImageBuilder 自己调 wget 拉包（我们传的 WGETRC 就是给它用的）
+#   qemu-utils        x86/64 的 qcow2/vdi/vhdx：`Install qemu-img to create VDI/VMDK images` + Error 1
+#   genisoimage       x86 的 ISO：`mkisofs: command not found` → Error 127
+#   mtools            ISO 里的 mcopy
+#   unzip / patch / diffutils / file / perl / rsync / cpio
+#                       缺了就是中途一个难懂的错（cpio 解内核镜像、file 识固件、perl 跑脚本）
+#
+# 为什么还要 ca-certificates：reqwest 0.13 默认走 rustls + rustls-platform-verifier，
+# 信任根取自**系统** CA store。不装的话第一次抓官方站就会失败，现象是 upstream_unreachable /
+# TLS 报 UnknownIssuer，而不是一个明确的"证书"提示。换内网镜像源用自签证书时，
+# 也是往 /usr/local/share/ca-certificates 放 .crt 再 update-ca-certificates。
+#
+# 有意**不**装 build-essential：实测 x86/64 的 ImageBuilder 全程不用宿主机的编译器
+# （gcc/cc1 在包自带的 staging_dir/host/bin 里），装它要多 300 MB 以上。
+# 代价写在 内部决策记录 05「单镜像自带构建能力」第 3 条：部分路由器机型会在 ImageBuilder 里编 .dts，撞到 dtc 时
+# 只需补一个 `device-tree-compiler`（约 200 KB），不需要整套 gcc；在那之前可用 IWRT_BUILDER_MODE=ssh。
+RUN set -eux; \
+    # bookworm 用 deb822 格式的 debian.sources；老镜像只有 sources.list。两个都试，
+    # 写死一个的话换基础镜像小版本时会直接 sed: can't read ... 把构建弄挂。
+    if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+    else \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list; \
+    fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      ca-certificates tzdata \
+      curl wget openssl \
+      tar zstd bzip2 gzip xz-utils cpio unzip \
+      make bash patch diffutils gawk which file perl python3 python3-distutils \
+      qemu-utils genisoimage mtools \
+      rsync; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/*
+
+# 自检：少一个命令就在**打镜像时**失败，而不是让用户等完下载再卡在构建中途。
+# 这份清单与运行时体检 build/envcheck.rs 的 TOOLS_PROBE 同根：那边查“运行环境不对”，
+# 这边查“镜像里就少了”。不写这一句的后果：依赖漏装只有到第 5、6 阶段才会暴露，
+# 而那时用户已经等了 5–10 分钟，报错（`tar: zstd: Cannot exec`）也看不出是镜像的问题。
+RUN set -eux; \
+    for t in curl wget openssl tar zstd bzip2 gzip xz cpio unzip \
+             make bash patch diff gawk awk which file perl python3 \
+             qemu-img mkisofs mcopy rsync \
+             sha256sum md5sum find sed grep flock dpkg; do \
+      command -v "$t" >/dev/null 2>&1 || { echo "运行镜像缺命令：$t"; exit 1; }; \
+    done; \
+    awk --version 2>&1 | grep -qi 'GNU Awk'; \
+    python3 -c 'from distutils import util; print("distutils ok")'
 
 # UID/GID 默认 1000:100：100 在 Debian 和 Unraid 里都叫 users（见 另一台构建机的 Dockerfile），
 # 这样 bind mount 出来的数据目录落在同一台机器上时不容易出现"容器写不进去"。
@@ -103,6 +160,6 @@ WORKDIR /data
 
 EXPOSE 8080
 
-# 没写 HEALTHCHECK：这个镜像里有意不带 curl/wget，为一条健康检查塞进下载工具不值当。
-# 要健康检查就用 compose 侧的办法，或在宿主机上 curl http://127.0.0.1:8080/api/health。
+# 没写 HEALTHCHECK：本机模式虽然装了 curl，但把健康检查绑到一个可能被镜像源坑到的
+# 工具上不值当。要健康检查就用 compose 侧的办法，或在宿主机上 curl http://127.0.0.1:8080/api/health。
 ENTRYPOINT ["/usr/local/bin/iwrt-builder"]

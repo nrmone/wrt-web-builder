@@ -6,6 +6,7 @@ import { ArtifactPanel } from '@/components/ArtifactPanel'
 import { BuildPanel } from '@/components/BuildPanel'
 import { DevicePicker } from '@/components/DevicePicker'
 import { HistoryPanel } from '@/components/HistoryPanel'
+import { ImageFormatPanel } from '@/components/ImageFormatPanel'
 import { NetworkForm } from '@/components/NetworkForm'
 import { PackagePicker } from '@/components/PackagePicker'
 import { RecipePanel } from '@/components/RecipePanel'
@@ -80,6 +81,9 @@ function Shell() {
         <ThirdPartyEditor backendIssues={backendIssues} />
 
         <NetworkForm backendIssues={backendIssues} />
+
+        {/* 第 6 步在配方之前：格式选择会影响后面产物区的样子，配方也要把它存进去 */}
+        <ImageFormatPanel backendIssues={backendIssues} />
 
         <RecipePanel onBackendIssues={setBackendIssues} />
 

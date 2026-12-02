@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use crate::build::warn;
 use crate::build::{artifact, envcheck, events, index_fresh, queue, retention, Bridge, Tee, Level, Progress};
 use crate::build::events::EventBus;
-use crate::build::{overlay, repo, toolchain};
+use crate::build::{imagefmt, overlay, repo, toolchain};
 use crate::config::{BuilderMode, Config};
 use crate::db::Db;
 use crate::meta::http::Http;
@@ -178,11 +178,14 @@ pub fn transient_signal(lines: &[String]) -> Option<String> {
     None
 }
 
-/// `make image` 失败怎么归类。三种处置方式完全不同，所以先分类再报错。
+/// `make image` 失败怎么归类。四种处置方式完全不同，所以先分类再报错。
 #[derive(Debug)]
 pub enum ImageFailure {
     /// 依赖解不开：重跑一次结果一模一样，要用户改包名/版本
     Solver(SolverFailure),
+    /// 包互斥（典型：一个第三方归档里放了两个都提供同一虚拟包的实现）：重跑必然一样，
+    /// 要用户在「包名」里只留一个
+    Conflict(ConflictFailure),
     /// 网络抖动：原样重跑一次往往就好
     Transient(String),
     /// 认不出来：把第一条报错原样交给用户
@@ -265,8 +268,13 @@ pub fn classify_image_failure(lines: &[String], requested: &[String]) -> ImageFa
         return ImageFailure::Transient(sig);
     }
     match solver_failure(lines, requested) {
+        // 缺包优先于互斥：apk 两件事用同一句标题，先判缺包才不会把“仓库里压根没这个包”
+        // 说成“你自己选了两个互斥包”
         Some(f) => ImageFailure::Solver(f),
-        None => ImageFailure::Plain,
+        None => match conflict_failure(lines) {
+            Some(c) => ImageFailure::Conflict(c),
+            None => ImageFailure::Plain,
+        },
     }
 }
 
@@ -408,6 +416,130 @@ pub fn solver_conclusion(f: &SolverFailure, freshness: Option<&str>) -> String {
     if let Some(fresh) = freshness {
         out.push('\n');
         out.push_str(fresh);
+    }
+    out
+}
+
+/// 包互斥（apk 的 `conflicts:` 写法）的结构化结果。
+///
+/// 为什么要与“依赖解不开”分家：两者处置完全相反 —— `packages_unresolvable` 多半是上游索引不同期，
+/// 用户改不了、只能等；互斥是“你加的这批包里有两个不能共存”，改一个填法就能成。
+/// 不分的后果（实测 2026-12-01 构建 b20261201-153243-6abe9f）：只有 `make_image_failed` + 一段 apk 原文，
+/// 看不出来是用户自己那条第三方包归档里同时放了 `mihomo-alpha` 与 `mihomo-meta`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictFailure {
+    /// 互相冲突的包（已去版本、按出现顺序去重）
+    pub pkgs: Vec<String>,
+    /// 它们争的（虚拟）包名：`[...]` 里 `=` 左边那个，例：`mihomo`
+    pub virtuals: Vec<String>,
+    /// 给用户看的原文那一段
+    pub block: String,
+}
+
+/// apk 互斥段的边界：make 记账行、第二个 `ERROR:`、空行都算结束。
+/// 与 [`solver_block`] 分开写是因为互斥那段实测有 8~9 行，限 8 行会切掉第二个包那一组。
+fn conflict_segment(lines: &[String], from: usize) -> Vec<String> {
+    const MAX_LINES: usize = 14;
+    let mut out = vec![lines[from].trim().to_string()];
+    for l in lines[from + 1..].iter() {
+        let t = l.trim();
+        if out.len() >= MAX_LINES
+            || t.is_empty()
+            || t.starts_with("make")
+            || t.starts_with("*** [")
+            || t.contains("ERROR:")
+        {
+            break;
+        }
+        out.push(t.to_string());
+    }
+    out
+}
+
+/// 从 `make image` 输出里认出“包互斥”。实测原文（25.12.2 x86_64 + nikki 归档）：
+///
+/// ```text
+/// ERROR: unable to select packages:
+///   mihomo-alpha-2026.08.16:
+///     conflicts: mihomo-meta-1.19.32[mihomo=2026.08.16]
+///     satisfies: world[mihomo-alpha]
+///                nikki-2026.10.10-r1[mihomo]
+///   mihomo-meta-1.19.32:
+///     conflicts: mihomo-alpha-2026.08.16[mihomo=1.19.32]
+/// ```
+///
+/// 标题行与“包不存在”是同一句（`unable to select packages:`），所以**必须看到 `conflicts:` 才算互斥**；
+/// 否则一次缺包会被报成互斥，用户会去改一个本来没错的白名单。
+/// 24.10 的 opkg 冲突写法没有实测原文，这里不猜：认不出就仍然落 `make_image_failed` 把原文交出去。
+pub fn conflict_failure(lines: &[String]) -> Option<ConflictFailure> {
+    let head = lines.iter().position(|l| l.contains("unable to select packages"))?;
+    let seg = conflict_segment(lines, head);
+    if !seg.iter().any(|l| l.starts_with("conflicts:")) {
+        return None;
+    }
+    let mut pkgs: Vec<String> = Vec::new();
+    let mut virtuals: Vec<String> = Vec::new();
+    // apk 先打一行候选包 `xxx-<版本>:`，再打它的 conflicts:/satisfies:
+    let mut candidate: Option<String> = None;
+    for raw in seg.iter().skip(1) {
+        let t = raw.trim();
+        if let Some(rest) = t.strip_prefix("conflicts:") {
+            if let Some(c) = candidate.take() {
+                push_unique(&mut pkgs, &c);
+            }
+            for tok in rest.split_whitespace() {
+                let (name, bracket) = match tok.split_once('[') {
+                    Some((n, b)) => (n, Some(b)),
+                    None => (tok, None),
+                };
+                let name = name.trim_end_matches(',');
+                if !name.is_empty() {
+                    push_unique(&mut pkgs, &strip_pkg_version(name));
+                }
+                if let Some(b) = bracket {
+                    let v = b.trim_start_matches('[').split(['=', ']']).next().unwrap_or("").trim();
+                    if !v.is_empty() {
+                        push_unique(&mut virtuals, v);
+                    }
+                }
+            }
+        } else if t.ends_with(':') && !t.contains(' ') {
+            candidate = Some(strip_pkg_version(t.trim_end_matches(':')));
+        }
+    }
+    if pkgs.len() < 2 {
+        return None;
+    }
+    Some(ConflictFailure { pkgs, virtuals, block: seg.join("\n") })
+}
+
+/// 互斥的结论段：点名谁和谁打架、争什么、下一步改哪一格。
+/// `thirdparty` 是本次要烘进固件的第三方包名（已经按「包名」白名单收窄过）。
+pub fn conflict_conclusion(f: &ConflictFailure, thirdparty: &[String]) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("互斥的包：{}", f.pkgs.join("、")));
+    if !f.virtuals.is_empty() {
+        out.push_str(&format!(
+            "；它们都提供 {}，又互相 conflicts —— 同时要求安装时 apk 没有解，重跑多少次结果都一样",
+            f.virtuals.join("、")
+        ));
+    }
+    out.push('\n');
+    let mine: Vec<&String> = thirdparty.iter().filter(|p| f.pkgs.iter().any(|c| c == *p)).collect();
+    if mine.len() >= 2 {
+        out.push_str(&format!(
+            "下一步：{} 都来自你加的第三方包（本次要烘进固件的第三方包名：{}）。\
+             在那条第三方包的「包名」框里只留其中一个（多个用空格或逗号分隔），把互斥的另一个去掉；\
+             没选中的包文件仍会留在 ImageBuilder 的本地仓库里，真当依赖用时 apk 会自己挑一个。",
+            mine.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("、"),
+            thirdparty.join(" ")
+        ));
+    } else {
+        out.push_str(&format!(
+            "下一步：互斥的两个包不全在第三方包名单里（本次第三方包名：{}），光改「包名」框不一定能解；\
+             先从可选包里去掉其中一个，或换个版本试试。",
+            if thirdparty.is_empty() { "无".to_string() } else { thirdparty.join(" ") }
+        ));
     }
     out
 }
@@ -683,7 +815,14 @@ impl BuildJob {
         bus.info(STAGE_IB, format!("工具链就绪：{}（{}）", ib.key, if ib.reused { "复用缓存，未重新下载" } else { "本次新下载" }));
 
         // ── 3. 配置注入 ────────────────────────────────────────────
-        self.enter(build_id, bus, STAGE_OVERLAY, "生成 uci-defaults 配置脚本").await?;
+        self.enter(build_id, bus, STAGE_OVERLAY, "注入配置（镜像格式 → uci-defaults）").await?;
+        // 3a. 镜像格式：改写 <IB 根>/.config 的 10 个开关（工具预检 + 整块重写 + 回读）。
+        // 必须在 make image 之前：命令行传 CONFIG_* 进不去（`image:` 目标 unset MAKEFLAGS），
+        // 唯一可靠做法就是改文件。机制与三态语义见 build/imagefmt.rs 模块头。
+        let image_formats_effective = imagefmt::apply(&*self.runner, &ib.root, &full.image_formats, bus, STAGE_OVERLAY)
+            .await
+            .map_err(|e| Fail::new(STAGE_OVERLAY, e.code, e.text))?;
+        // 3b. uci-defaults（网络/WiFi/口令等）
         let root_pw_hash = if full.root_password.is_empty() {
             bus.info(STAGE_OVERLAY, "未填 root 口令：保持固件出厂状态");
             None
@@ -719,6 +858,8 @@ impl BuildJob {
 
         // ── 4. 第三方包 ────────────────────────────────────────────
         let mut thirdparty: Vec<String> = Vec::new();
+        // 已放进 <IB>/packages/、但本次不要求装进固件的名字（靠依赖才会被挑走）
+        let mut thirdparty_in_repo: Vec<String> = Vec::new();
         if full.thirdparty.is_empty() {
             self.enter(build_id, bus, STAGE_REPO, "没有第三方包，跳过").await?;
         } else {
@@ -777,10 +918,39 @@ impl BuildJob {
                 files.push(p.path.clone());
                 names.push(ctl.get("Package").unwrap_or("?").to_string());
             }
+            // 「包名」白名单：只收窄“要装进固件的名字”（进 PACKAGES、也进 manifest 核对），
+            // 包文件**仍然全部**放进 <IB>/packages/。为什么不删没选中的：第三方包之间会有依赖，
+            // 而官方仓库里没有这些包（实测 25.12.2 x86_64 的 base/packages/luci/routing 四个 feed
+            // 都没有 mihomo、nikki）—— 删了的话 `nikki` 的 `mihomo` 依赖无处可解，
+            // 现象是失败变成 packages_unresolvable，反而更难懂。
+            let filters: Vec<String> = full
+                .thirdparty
+                .iter()
+                .flat_map(|t| repo::parse_name_filter(&t.packages))
+                .collect();
+            let sel = repo::select_install_names(&names, &filters).map_err(repo_fail)?;
+            for w in warn::from_repo_warnings(&repo::selection_warnings(!filters.is_empty(), &names)) {
+                bus.warn(STAGE_REPO, &w);
+            }
             let deployed = repo::deploy(&*self.runner, &dirs, &files).await.map_err(repo_fail)?;
             bus.info(STAGE_REPO, format!("已放入 {}（共 {} 个包；IB 会自己重建索引，构建结束删掉）", dirs.ib_packages, files.len()));
+            if filters.is_empty() {
+                bus.info(STAGE_REPO, format!("要装进固件的第三方包名：{}（没填「包名」，扫到的全装）", sel.install.join(" ")));
+            } else {
+                bus.info(
+                    STAGE_REPO,
+                    format!(
+                        "按「包名」只装 {} 个：{}；另有 {} 个已放进本地仓库供依赖解析、不会主动装进固件：{}",
+                        sel.install.len(),
+                        sel.install.join(" "),
+                        sel.in_repo_only.len(),
+                        sel.in_repo_only.join("、")
+                    ),
+                );
+            }
             cleanup.deployed = Some(deployed);
-            thirdparty = names;
+            thirdparty = sel.install;
+            thirdparty_in_repo = sel.in_repo_only;
         }
 
         // ── 5. make image ──────────────────────────────────────────
@@ -795,7 +965,7 @@ impl BuildJob {
         let img_packages = image_packages(&full.packages, &thirdparty);
         let cmd = make_image_command(&ib.root, &full.profile_key, &img_packages, &out_dir, cores, &wgetrc, overlay_arg.as_deref());
         bus.info(STAGE_IMAGE, format!("执行：{cmd}"));
-        self.run_image(&cmd, &ib.root, &img_packages, fresh.as_ref(), sink, bus).await?;
+        self.run_image(&cmd, &ib.root, &img_packages, &thirdparty, fresh.as_ref(), sink, bus).await?;
         bus.info(STAGE_IMAGE, format!("make image 完成（累计用时 {:.0} s）", started.elapsed().as_secs_f64()));
 
         // ── 6. 产物发现 + 与官方 images[] 对齐 ──────────────────────
@@ -813,9 +983,27 @@ impl BuildJob {
         for p in &produced {
             bus.info(STAGE_ARTIFACT, format!("找到 {}（{}）", p.name, human_bytes(p.size)));
         }
-        let mut plan = artifact::align(&official, &produced, &out_dir);
+        let mut plan = artifact::align(&official, &produced, &out_dir, &full.image_formats);
         for m in &plan.missing {
             bus.warn(STAGE_ARTIFACT, &warn::ib_does_not_produce(m));
+        }
+        // 官方条目缺产但原因是「用户把对应格式关了」→ 单独标注。
+        // 不混进 ib_does_not_produce，也不去抓官方原件：用户明确不要这个格式。
+        for (name, sym) in &plan.disabled {
+            bus.warn_line(STAGE_ARTIFACT, "artifact_disabled_by_choice", format!("{name} 按你的镜像格式选择未生成（{sym} 没勾）—— 预期结果，不是失败"));
+        }
+        // 官方列未压缩名、IB 实际落盘同名 .gz（armsr 25.12.2 的 ext4 虚拟盘实测这样）。
+        // 不点名的话用户会看到「qcow2 没产出」+「多了个 .gz」两条误导并排出现。
+        for (name, gz) in &plan.compressed {
+            bus.warn_line(STAGE_ARTIFACT, "artifact_compressed_variant", format!("{name}：官方清单的未压缩名没有直接落盘，IB 实际保存的是压缩变体 {gz}（在产物列表里可下载）—— 不算缺产"));
+        }
+        // 本次造出来、官方清单里没有的镜像类文件：放开下载，但必须把来源说破
+        if !plan.extra_published.is_empty() {
+            bus.warn_line(
+                STAGE_ARTIFACT,
+                "artifact_not_in_official_list",
+                format!("官方清单里没有这些文件，已放开下载：{} —— 它们是按你选的格式在构建机上生成的，官网没有对应记录", plan.extra_published.join("、")),
+            );
         }
         if plan.firmware().is_empty() {
             return Err(Fail::new(
@@ -908,9 +1096,20 @@ impl BuildJob {
             "root_password_set": !full.root_password.is_empty(),
             "packages_requested": full.packages,
             "thirdparty_packages": thirdparty,
+            // 只进了本地仓库、没进 PACKAGES 的名字：像 mihomo-* 这类会被 apk 当依赖自己挑一个进固件，
+            // manifest 里会出现、但不在本次指定名单里；不记一行事后没法回答“这个包哪来的”。
+            "thirdparty_in_repo": thirdparty_in_repo,
             "manifest_packages": manifest_count,
+            // 第 6 步：本次真正生效的 10 个开关（按 .config 回读，不按提交值 ——
+            // 历史页要说清「那次到底出了哪些格式」，两者不一致本身就是必须暴露的问题）
+            "image_formats": image_formats_effective,
             "artifacts": plan.rows.iter().filter(|r| r.present).map(|r| json!({"name": r.name, "kind": r.kind, "size": r.size, "sha256": r.sha256, "origin": r.origin})).collect::<Vec<_>>(),
             "missing_official_images": plan.missing,
+            // 按选择未生成的官方条目（name + 责任开关）：历史页与产物区都按它出「按你的选择未生成」
+            "disabled_official_images": plan.disabled.iter().map(|(n, s)| json!({"name": n, "symbol": s})).collect::<Vec<_>>(),
+            "extra_image_artifacts": plan.extra_published,
+            // 官方名 → 实际压缩名 的配对（present=false 的官方行 note=compressed_variant）
+            "compressed_image_variants": plan.compressed.iter().map(|(n, f)| json!({"name": n, "file": f})).collect::<Vec<_>>(),
             // 这些不是本机做的固件（IB 不产出的那类文件，取官方原件），前端要单独标注
             "official_reference_artifacts": plan.rows.iter().filter(|r| r.present && r.origin == "official").map(|r| r.name.clone()).collect::<Vec<_>>(),
             // 走"首次开机安装"时才置 true 并附说明；本次是烘进固件（路线 A）
@@ -993,6 +1192,7 @@ impl BuildJob {
         cmd: &str,
         ib_dir: &str,
         requested: &[String],
+        thirdparty: &[String],
         fresh: Option<&index_fresh::Freshness>,
         sink: &Arc<dyn Progress>,
         bus: &EventBus,
@@ -1024,6 +1224,19 @@ impl BuildJob {
                 );
                 bus.error_line(STAGE_IMAGE, "packages_unresolvable", format!("依赖解不开：缺 {}", f.missing.join("、")));
                 return Err(Fail::new(STAGE_IMAGE, "packages_unresolvable", text));
+            }
+            // “包互斥”：确定性的，重跑必然一样 → 不重试（白等几分钟），直接把“改哪一格”说清
+            ImageFailure::Conflict(c) => {
+                bus.error_line(STAGE_IMAGE, "packages_conflict", format!("包互斥：{}", c.pkgs.join("、")));
+                return Err(Fail::new(
+                    STAGE_IMAGE,
+                    "packages_conflict",
+                    format!(
+                        "make image 失败（退出码 {code}）\n执行的命令：{cmd}\n第一条报错：{}\n{}",
+                        c.block,
+                        conflict_conclusion(&c, thirdparty)
+                    ),
+                ));
             }
             ImageFailure::Plain => {
                 return Err(Fail::command(
@@ -1115,18 +1328,33 @@ impl BuildJob {
             ));
         }
         // 第二次仍失败：这时才按“依赖解不开”报，因为索引若在第二次拉到了，缺包就是真的缺
-        if let ImageFailure::Solver(f) = classify_image_failure(&lines2, requested) {
-            let note = fresh.and_then(|x| x.conclusion());
-            bus.error_line(STAGE_IMAGE, "packages_unresolvable", format!("依赖解不开（已自动重试一次）：缺 {}", f.missing.join("、")));
-            return Err(Fail::new(
-                STAGE_IMAGE,
-                "packages_unresolvable",
-                format!(
-                    "make image 失败（退出码 {code2}，已自动重试一次；首次报错：{first}）\n执行的命令：{cmd}\n第一条报错：{}\n{}{probe_tail}",
-                    f.block,
-                    solver_conclusion(&f, note.as_deref())
-                ),
-            ));
+        match classify_image_failure(&lines2, requested) {
+            ImageFailure::Solver(f) => {
+                let note = fresh.and_then(|x| x.conclusion());
+                bus.error_line(STAGE_IMAGE, "packages_unresolvable", format!("依赖解不开（已自动重试一次）：缺 {}", f.missing.join("、")));
+                return Err(Fail::new(
+                    STAGE_IMAGE,
+                    "packages_unresolvable",
+                    format!(
+                        "make image 失败（退出码 {code2}，已自动重试一次；首次报错：{first}）\n执行的命令：{cmd}\n第一条报错：{}\n{}{probe_tail}",
+                        f.block,
+                        solver_conclusion(&f, note.as_deref())
+                    ),
+                ));
+            }
+            ImageFailure::Conflict(c) => {
+                bus.error_line(STAGE_IMAGE, "packages_conflict", format!("包互斥（已自动重试一次）：{}", c.pkgs.join("、")));
+                return Err(Fail::new(
+                    STAGE_IMAGE,
+                    "packages_conflict",
+                    format!(
+                        "make image 失败（退出码 {code2}，已自动重试一次；首次报错：{first}）\n执行的命令：{cmd}\n第一条报错：{}\n{}{probe_tail}",
+                        c.block,
+                        conflict_conclusion(&c, thirdparty)
+                    ),
+                ));
+            }
+            _ => {}
         }
         Err(Fail::command(
             STAGE_IMAGE,
@@ -1268,6 +1496,7 @@ fn repo_fail(e: repo::RepoError) -> Fail {
         repo::RepoError::HttpStatus { .. } | repo::RepoError::Download { .. } => "repo_download_failed",
         repo::RepoError::TooLarge { .. } => "repo_too_large",
         repo::RepoError::NoValidPackage { .. } => "repo_no_valid_package",
+        repo::RepoError::PackageNotFound { .. } => "repo_package_not_found",
         repo::RepoError::BadControl { .. } => "repo_invalid_package",
         repo::RepoError::Unpack { .. } => "repo_unpack_failed",
         repo::RepoError::Deploy { .. } => "repo_deploy_failed",
@@ -1586,6 +1815,70 @@ mod tests {
             matches!(classify_image_failure(&fetched, &["6in4".into()]), ImageFailure::Solver(_)),
             "索引拉到了却缺包，就该报依赖问题"
         );
+    }
+
+    /// 实测原文（构建 b20261201-153243-6abe9f）：同一条第三方归档里的 `mihomo-alpha` 与 `mihomo-meta`
+    /// 都提供 `mihomo`、又互相 conflicts，两个一起进 PACKAGES 时 apk 直接无解。
+    #[test]
+    fn conflict_block_names_both_packages_and_the_virtual_they_fight_over() {
+        let lines: Vec<String> = [
+            "ERROR: unable to select packages:",
+            "  mihomo-alpha-2026.08.16:",
+            "    conflicts: mihomo-meta-1.19.32[mihomo=2026.08.16]",
+            "    satisfies: world[mihomo-alpha]",
+            "               nikki-2026.10.10-r1[mihomo]",
+            "  mihomo-meta-1.19.32:",
+            "    conflicts: mihomo-alpha-2026.08.16[mihomo=1.19.32]",
+            "    satisfies: world[mihomo-meta]",
+            "               nikki-2026.10.10-r1[mihomo]",
+            "make[2]: *** [Makefile:254: package_install] Error 7",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let f = conflict_failure(&lines).expect("应当认出包互斥");
+        assert_eq!(f.pkgs, vec!["mihomo-alpha", "mihomo-meta"], "版本号要去掉：{:?}", f.pkgs);
+        assert_eq!(f.virtuals, vec!["mihomo"], "要说出它们争的是哪个虚拟包：{:?}", f.virtuals);
+        assert!(f.block.contains("conflicts:"), "原文那段要原样带给用户：{}", f.block);
+        assert!(!f.block.contains("make[2]"), "make 记账行不该混在报错段里：{}", f.block);
+        // 不能落回 make_image_failed：那样用户只拿到一段 apk 原文，看不出是自己那条归档带进来的
+        match classify_image_failure(&lines, &["mihomo-alpha".into(), "mihomo-meta".into(), "nikki".into()]) {
+            ImageFailure::Conflict(_) => {}
+            other => panic!("应判成包互斥，实际 {other:?}"),
+        }
+        let text = conflict_conclusion(&f, &["luci-app-nikki".into(), "mihomo-alpha".into(), "mihomo-meta".into(), "nikki".into()]);
+        assert!(text.contains("mihomo-alpha、mihomo-meta"), "{text}");
+        assert!(text.contains("「包名」"), "结论要说出改哪一格：{text}");
+        assert!(text.contains("本地仓库"), "要说清没选中的包仍可用：{text}");
+    }
+
+    /// 缺包不是互斥（两者共用 `unable to select packages:` 这个标题）。
+    /// 误判的后果：一次“仓库里压根没这个包”被说成“你自己选了两个互斥包”，用户会去改本来没错的白名单。
+    #[test]
+    fn missing_packages_block_is_not_a_conflict() {
+        let lines: Vec<String> = [
+            "ERROR: unable to select packages:",
+            "  libubox20261103 (no such package):",
+            "    required by: procd-ujail-2026.11.03~fb611687-r2[libubox20261103]",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert!(conflict_failure(&lines).is_none(), "缺包不应算互斥");
+    }
+
+    /// 互斥的包不全来自第三方（比如官方包与机型默认包打架）时，
+    /// 不能让用户以为改「包名」框就能修。
+    #[test]
+    fn conflict_conclusion_without_thirdparty_packages_says_so() {
+        let f = ConflictFailure {
+            pkgs: vec!["wpad-openssl".into(), "wpad-mesh-openssl".into()],
+            virtuals: vec!["wpad".into()],
+            block: "…".into(),
+        };
+        let text = conflict_conclusion(&f, &["curl".into()]);
+        assert!(text.contains("不全在第三方包名单里"), "{text}");
+        assert!(text.contains("从可选包里去掉"), "要给得出下一步：{text}");
     }
 
     /// 认不出的失败不要瞎猜，把原文交出去

@@ -40,6 +40,33 @@ export function artifactView(a: Artifact, artifactsKept: boolean): ArtifactView 
   if (!artifactsKept) {
     return { canDownload: false, official, note: '文件已按保留策略清理，记录与日志还在；需要文件请重新构建一次' }
   }
+  // 第 6 步（镜像格式）带来的两种 note（迁移 005，机器可读，按它出文案）：
+  // 这两种行以前都不存在 —— 放开下载是为了能用，标注是为了别让用户以为官网也有这种文件
+  if (a.note === 'not_in_official_list') {
+    return {
+      canDownload: true,
+      official,
+      note: '官方清单没有这个文件，本次按你选的格式生成：它是这次构建做出来的真实文件，但官网没有对应记录，也不是搜这个机型会有的常规固件',
+    }
+  }
+  if (a.note === 'disabled_by_choice') {
+    return {
+      canDownload: false,
+      official,
+      note: '按你的镜像格式选择未生成（对应格式没勾）—— 预期结果，不是构建失败；想要它就在第 6 步勾上再构建一次',
+    }
+  }
+  // 官方清单写的是未压缩名（ext4-combined-efi.qcow2），但 IB 对 ext4 底盘虚拟盘
+  // 总是 gzip 后才落盘（真机实测只有 .qcow2.gz / .vmdk.gz，未压缩名根本不存在）。
+  // 这一行只是指路：真正能下载的是同列表里那条 .gz。不指路的话用户会看到
+  // 「qcow2 没产出」和「多了个 .gz」两条互相矛盾的提示。
+  if (a.note === 'compressed_variant') {
+    return {
+      canDownload: false,
+      official,
+      note: '这个未压缩名没有直接落盘：ImageBuilder 把这类虚拟盘 gzip 后才保存，产物列表里找同名的 .gz 那一条下载（内容一样，只是压缩过）',
+    }
+  }
   if (a.present) {
     return {
       canDownload: true,
@@ -74,7 +101,7 @@ export function shortSha(sha: string | null): string {
 export interface DownloadOutcome {
   name: string
   bytes: Uint8Array
-  /** 响应头 X-Sha256（origin=build 是构建机算的、origin=official 是官方值） */
+  /** 响应头 X-Sha256（origin=build 是构建环境算的、origin=official 是官方值） */
   headerSha: string | null
   /** 浏览器重算的 sha256；非安全上下文（http://内网IP）拿不到 crypto.subtle，就是 null */
   localSha: string | null

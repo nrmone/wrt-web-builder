@@ -24,12 +24,17 @@ export const WARNING_LABEL: Record<string, string> = {
   packages_not_in_manifest: '指定的可选包不在 manifest 里，很可能没装上',
   factory_packages_missing: '出厂包不见了',
   unexpected_packages: 'manifest 里出现了预期之外的包',
-  disk_low: '构建机磁盘水位偏低',
-  disk_critical: '构建机磁盘水位告急',
+  disk_low: '构建环境磁盘水位偏低',
+  disk_critical: '构建环境磁盘水位告急',
   transient_retry: 'make image 撞到网络类报错，整条命令重跑了一次',
   residue_left: '收尾有残留（远端构建目录或上传的包）',
   first_boot_install: '第三方包走"首次开机安装"，构建期没验证过能装上',
   wifi_open_network: 'WiFi 是开放网络（填了 SSID 但没密钥）',
+  // 第 6 步（镜像格式）新增的三种（docs/api.md §15）
+  artifact_disabled_by_choice: '官方清单里的这个文件按你勾的镜像格式没生成 —— 预期结果，不是失败',
+  artifact_not_in_official_list: '官方清单没有这个文件，是按你选的格式生成的，已放开下载（标注过来源）',
+  artifact_compressed_variant: '官方清单列的是未压缩名，这次实际落盘的是同名 .gz —— 去产物列表找那一条下载，不算缺产',
+  image_format_unexpected_value: 'ImageBuilder 的 .config 里这个开关的值不是 y（多半是缓存被手改过），按启用对待',
 }
 
 export function warningLabel(code: string): string {

@@ -464,7 +464,7 @@ pub async fn run(cfg: &Config, runner: &dyn Runner, fresh: IndexCheck<'_>) -> En
                     "make/flock/tar/sha256sum 等构建依赖",
                     CheckStatus::Ok,
                     None,
-                    "make wget flock tar sha256sum file openssl 全在".to_string(),
+                    "make wget flock tar sha256sum file openssl qemu-img mkisofs mcopy 全在".to_string(),
                     None,
                 ));
             } else if !hard.is_empty() {
@@ -477,6 +477,8 @@ pub async fn run(cfg: &Config, runner: &dyn Runner, fresh: IndexCheck<'_>) -> En
                     Some(format!("sudo apt-get install -y {}", hard.join(" "))),
                 ));
             } else {
+                // 工具名 ≠ apt 包名的那几个必须映射，否则给出去的可复制命令直接 apt 失败
+                let pkgs: Vec<&str> = soft.iter().copied().map(apt_pkg_for).collect();
                 report.items.push(item(
                     "tools",
                     "make/flock/tar/sha256sum 等构建依赖",
@@ -484,8 +486,8 @@ pub async fn run(cfg: &Config, runner: &dyn Runner, fresh: IndexCheck<'_>) -> En
                     Some("missing_optional_tool"),
                     format!("缺少可选工具：{}", soft.join(" ")),
                     Some(format!(
-                        "sudo apt-get install -y {}（缺 openssl 时 root 密码改走设备端设置，固件里会短暂出现明文哈希的生成过程）",
-                        soft.join(" ")
+                        "sudo apt-get install -y {}（缺 qemu-img 时选 qcow2/vdi/vmdk/vhdx 会在构建前被拦下；缺 genisoimage 时选 ISO 也会被构建前拦下 —— IB 包里的 mkisofs 只是指向它的软链，机器上没有就是没有；缺 openssl 时 root 密码改走设备端设置）",
+                        pkgs.join(" ")
                     )),
                 ));
             }
@@ -667,11 +669,28 @@ pub async fn run(cfg: &Config, runner: &dyn Runner, fresh: IndexCheck<'_>) -> En
 }
 
 /// 缺了会让构建直接失败的工具 vs 只影响功能的工具（见 `内部设计记录 04` §5）
-const SOFT_TOOLS: [&str; 2] = ["file", "openssl"];
+/// 缺了只警告、不当失败的软工具。
+/// qemu-img/mkisofs/mcopy 是第 6 步镜像格式带进来的：
+/// - qcow2/vdi/vmdk/vhdx 靠 `qemu-img`（走 PATH，**IB 包内不带**，实测 25.12.2 x86 没有）；
+/// - ISO 靠 mkisofs/genisoimage/xorrisofs：IB 包内 `staging_dir/host/bin/mkisofs` 只是指向
+///   系统 genisoimage 的软链（25.12.2 x86 实测），机器上没装就是悬空，所以这里缺只警告；
+///   真正选了 ISO 且 PATH 与 host/bin 两侧都没有可用候选时，构建前的格式预检会拦
+///   （见 `build/imagefmt.rs::tools_required`）；
+/// - mcopy（mtools）同样常由 IB 包自带，缺了只警告。
+const SOFT_TOOLS: [&str; 5] = ["file", "openssl", "qemu-img", "mkisofs", "mcopy"];
+/// 软工具名 → apt 包名（不给映射的话，照着提示敲会拿到 "Unable to locate package"）
+fn apt_pkg_for(tool: &str) -> &str {
+    match tool {
+        "qemu-img" => "qemu-utils",
+        "mkisofs" => "genisoimage",
+        "mcopy" => "mtools",
+        other => other,
+    }
+}
 /// 探测命令。`wget` 是实测要加的：`make image` 组镜像时由 ImageBuilder 自己调 wget 拉包
 /// （我们传 `WGETRC=` 就是给它用的），缺了会挂在最后一步。
 const TOOLS_PROBE: &str =
-    "for t in make wget flock tar sha256sum file openssl; do command -v $t >/dev/null 2>&1 || echo MISS $t; done; echo DONE";
+    "for t in make wget flock tar sha256sum file openssl qemu-img mkisofs mcopy; do command -v $t >/dev/null 2>&1 || echo MISS $t; done; echo DONE";
 /// `ib/` 缓存超过这个量就提示按 LRU 清（约 8 个组合）
 const IB_LRU_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
@@ -1021,9 +1040,22 @@ mod tests {
     #[test]
     fn tools_probe_covers_every_hard_tool() {
         // wget 是实测补上的：`make image` 组镜像时 ImageBuilder 自己会调 wget 拉包
-        for t in ["make", "wget", "flock", "tar", "sha256sum", "file", "openssl"] {
+        // qemu-img/mkisofs/mcopy 是第 6 步镜像格式加的软工具（缺了警告，不当失败）
+        for t in ["make", "wget", "flock", "tar", "sha256sum", "file", "openssl", "qemu-img", "mkisofs", "mcopy"] {
             assert!(TOOLS_PROBE.contains(t), "探测命令里少了 {t}");
         }
+        for t in SOFT_TOOLS {
+            assert!(TOOLS_PROBE.contains(t), "软工具也得探：{t}");
+        }
+    }
+
+    #[test]
+    fn soft_tool_hint_maps_names_to_apt_packages() {
+        // 照抄 apt 命令却报 "Unable to locate package" 是最劝退的提示错误
+        assert_eq!(apt_pkg_for("qemu-img"), "qemu-utils");
+        assert_eq!(apt_pkg_for("mkisofs"), "genisoimage");
+        assert_eq!(apt_pkg_for("mcopy"), "mtools");
+        assert_eq!(apt_pkg_for("openssl"), "openssl");
     }
 
     #[test]

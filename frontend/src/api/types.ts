@@ -201,8 +201,12 @@ export interface WifiSpec {
 }
 
 export interface ThirdpartySpec {
+  /** 显示名：只用来在日志里认出是哪一条，不决定装哪些包 */
   name: string
   url: string
+  /** 「包名」：只把这些包装进固件，多个用空格或逗号分隔；留空 = 这个来源扫到的包全装 */
+  packages?: string
+  /** 老数据里的备注：界面上已换成「包名」框，字段保留是为了不丢旧配方/旧草稿的内容 */
   note?: string
 }
 
@@ -220,6 +224,40 @@ export interface BuildSpec {
   wifi: WifiSpec
   root_password: string
   ipv6: boolean
+  /** 第 6 步：镜像格式。key 与后端 `spec.rs::ImageFormats` 字段一一对应（见 lib/imageformats.ts） */
+  image_formats: ImageFormatsSpec
+}
+
+/**
+ * 镜像格式开关（第 6 步）。字段名 = 后端 `CONFIG_<大写>` 符号去掉 `CONFIG_` 后小写，
+ * 三处（前端 key / spec 字段 / .config 符号）共用一套名字，防止漂移。
+ * 默认值与后端 `ImageFormats::default()` 必须一致：组 A 引导全选，组 B 只选 squashfs。
+ */
+export interface ImageFormatsSpec {
+  grub_images: boolean
+  grub_efi_images: boolean
+  iso_images: boolean
+  qcow2_images: boolean
+  vdi_images: boolean
+  vmdk_images: boolean
+  vhdx_images: boolean
+  target_rootfs_squashfs: boolean
+  target_rootfs_ext4fs: boolean
+  target_rootfs_targz: boolean
+}
+
+/** 与后端 `ImageFormats::default()` 一致（老配方/老草稿缺字段时也按这套兜底） */
+export const DEFAULT_IMAGE_FORMATS: ImageFormatsSpec = {
+  grub_images: true,
+  grub_efi_images: true,
+  iso_images: false,
+  qcow2_images: false,
+  vdi_images: false,
+  vmdk_images: false,
+  vhdx_images: false,
+  target_rootfs_squashfs: true,
+  target_rootfs_ext4fs: false,
+  target_rootfs_targz: false,
 }
 
 export const DEFAULT_SPEC: BuildSpec = {
@@ -235,6 +273,7 @@ export const DEFAULT_SPEC: BuildSpec = {
   wifi: { ssid: '', key: '' },
   root_password: '',
   ipv6: true,
+  image_formats: DEFAULT_IMAGE_FORMATS,
 }
 
 export interface SecretFlags {
@@ -343,6 +382,14 @@ export interface Artifact {
   origin: 'build' | 'official'
   built_here: boolean
   url: string
+  /**
+   * 机器可读标记（迁移 005，按它出文案，别去匹配中文句子）：
+  * - `not_in_official_list`：官方清单没有此文件，本次按你选的格式生成（可下载）
+  * - `disabled_by_choice`：按你的镜像格式选择未生成（官方清单里有这条）
+  * - `compressed_variant`：官方列的未压缩名没落盘，实际保存的是同名 `.gz`（去那条下载）
+  * - 空串：正常条目
+   */
+  note: string
 }
 
 export interface BuildSummary {
@@ -355,6 +402,12 @@ export interface BuildSummary {
   manifest_packages?: number
   artifacts?: { name: string; kind: string; size: number | null; sha256: string | null }[]
   missing_official_images?: string[]
+  /** 第 6 步：那次构建**回读 .config 后真正生效**的 10 个开关（字段名同 spec.image_formats） */
+  image_formats?: ImageFormatsSpec
+  /** 官方清单里有、但按选择没生成的条目（name + 责任开关） */
+  disabled_official_images?: { name: string; symbol: string }[]
+  /** 本次造出来、官方清单里没有的镜像类文件（已放开下载） */
+  extra_image_artifacts?: string[]
   official_reference_artifacts?: string[]
   first_boot_install?: boolean
   artifacts_pruned?: string[]

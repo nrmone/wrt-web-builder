@@ -8,13 +8,38 @@ set system.@system[0].hostname='wrt-node'
 IWRT_UCI
 
 # LAN IPv4（出厂默认 192.168.1.1）
+# 掩码必须跟着地址走：uci 的 set 会把 list 打平成单值 option，CIDR 里的 /前缀 会丢，
+# 而 netifd 的静态协议在既没有 option netmask、地址又没有 /前缀 时按 /32 配
+# → br-lan 没有子网路由，现象是刷完 ping 不通、LuCI 打不开、LuCI 里子网掩码是空的。
+# 所以先看机型自己怎么写（有没有 option netmask），再照同一种写法改，掩码原样继承。
 uci -q batch <<'IWRT_UCI'
+set network.lan.proto='static'
+IWRT_UCI
+if uci -q get network.lan.netmask > /dev/null 2>&1; then
+	# 老形态（24.10 及以前）：掩码在 option netmask 里，只换地址就够
+	uci -q batch <<'IWRT_UCI'
 set network.lan.ipaddr='192.168.1.50'
 IWRT_UCI
+else
+	# 新形态（25.12 / master）：地址是 CIDR list，必须带 /前缀，前缀沿用机型现值。
+	# 引号只交给 shell：uci 把 argv 里第一个 = 之后的内容原样当值，
+	# 写成 add_list "path"="'…'" 会把单引号本身写进值里。
+	lan_cur="$(uci -q get network.lan.ipaddr)"
+	lan_cur="${lan_cur%% *}"
+	lan_pfx="${lan_cur##*/}"
+	case "$lan_pfx" in ''|*[!0-9]*) lan_pfx=24 ;; esac
+	[ "$lan_pfx" -ge 1 ] && [ "$lan_pfx" -le 32 ] || lan_pfx=24
+	uci -q delete network.lan.ipaddr
+	uci -q add_list "network.lan.ipaddr"'='192.168.1.50/"$lan_pfx"
+fi
 
-# WAN 改为 PPPoE（账号口令用单条 uci set，避免 here-doc 被 uci 二次解引号）
+# WAN 改为 PPPoE（账号口令用单条 uci set，避免 here-doc 被 uci 二次解引号；
+# 并清掉出厂 static wan 留下的地址/网关残留）
 uci -q batch <<'IWRT_UCI'
 set network.wan.proto='pppoe'
+delete network.wan.ipaddr
+delete network.wan.netmask
+delete network.wan.gateway
 IWRT_UCI
 uci -q set "network.wan.username"'=ppscre@yahoo.com'
 uci -q set "network.wan.password"'=p$ss'\''w0rd`x'
