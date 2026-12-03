@@ -29,6 +29,25 @@ const here = dirname(fileURLToPath(import.meta.url))
 export const SHOT_DIR = resolve(here, 'shots')
 export const BASE = process.env.E2E_BASE ?? 'http://127.0.0.1:5173'
 
+/**
+ * 走查打哪个下载源（默认 immortalwrt；两个源都要走查就 `E2E_SOURCE=openwrt` 重跑一遍）。
+ *
+ * 为什么放在公共处：换源之后**每个** /api/* 都必须带 source —— 后端刻意不给默认值，
+ * 缺参数直接 400。各脚本自己写死字符串的话，"漏带 source"就表现为某条断言莫名失败，
+ * 报错只说 400，看不出来是没带参数。
+ */
+export const SRC = process.env.E2E_SOURCE ?? 'immortalwrt'
+
+/** 查询串：`srcQ('limit=10')` → `source=immortalwrt&limit=10` */
+export function srcQ(extra = '') {
+  return extra ? `source=${SRC}&${extra}` : `source=${SRC}`
+}
+
+/** POST body 里补 source（构建与配方都从 body 读它） */
+export function withSrc(body) {
+  return { ...body, source: SRC }
+}
+
 mkdirSync(SHOT_DIR, { recursive: true })
 
 /** 允许出现的"预期失败"请求（故意造的错、心跳、以及走查中途主动 kill 后端的窗口）。 */

@@ -10,6 +10,7 @@ import { isRunning } from '@/lib/builds'
 import { fmtTime } from '@/lib/format'
 import { artifactText, coordText, durationText, ibPurgeText, queueSummary, STATUS_LABEL, thirdpartyCacheText, warningLabel } from '@/lib/history'
 import { effectivePartsizeText, formatSummaryList } from '@/lib/imageformats'
+import { SOURCE_LABEL, type Source } from '@/lib/source'
 import { SECRET_MASK } from '@/lib/network'
 import { useApi } from '@/lib/useApi'
 
@@ -24,8 +25,21 @@ import { useApi } from '@/lib/useApi'
  * 3. 日志回放复用 `BuildWatch`（第 9 步那套 SSE + 阶段条 + 错误块），不另写一套回放。
  *    两套实现的结果一定是：实时那套修过的坑（代理判死、排队即 done、补发重叠）回放到那一套里没有。
  */
-export function HistoryPanel({ openId, onOpen, liveId }: { openId: string | null; onOpen: (id: string | null) => void; liveId: string | null }) {
-  const list = useApi<BuildsResponse>('/builds', { limit: 50 })
+export function HistoryPanel({
+  source,
+  openId,
+  onOpen,
+  liveId,
+}: {
+  source: Source
+  openId: string | null
+  onOpen: (id: string | null) => void
+  liveId: string | null
+}) {
+  // 历史按源分列：builds 表里两个源的记录同住一张表。不过滤就会在 OpenWrt 页看到一条
+  // ImmortalWrt 的构建，点开却被当成这一页的坐标来读（版本号两边一样，看不出区别）。
+  // `queue` 是全局的（同一时刻只跑一条），所以队列提示里出现另一源的构建是有意的。
+  const list = useApi<BuildsResponse>('/builds', { source, limit: 50 })
   const data = list.data
   const busy = Boolean(data?.queue?.running || (data?.queue?.queued?.length ?? 0) > 0 || data?.builds.some((b) => isRunning(b.status)))
 
@@ -50,7 +64,7 @@ export function HistoryPanel({ openId, onOpen, liveId }: { openId: string | null
           <div>
             <CardTitle className="text-base">11. 构建历史</CardTitle>
             <CardDescription>
-              最近 {data?.count ?? '—'} 条。点开一条可以看它的阶段、错误详情和完整日志；产物与下载切到上面第 10 步。
+              {SOURCE_LABEL[source]} 这边最近 {data?.count ?? '—'} 条。点开一条可以看它的阶段、错误详情和完整日志；产物与下载切到上面第 10 步。
               {busy ? '（队列里有东西，每 4 秒自动刷一次）' : ''}
             </CardDescription>
           </div>

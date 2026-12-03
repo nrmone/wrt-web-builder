@@ -18,9 +18,10 @@ const MIGRATION_003: &str = include_str!("migrations/003_build_secret_flags.sql"
 const MIGRATION_004: &str = include_str!("migrations/004_artifact_origin.sql");
 const MIGRATION_005: &str = include_str!("migrations/005_artifact_note.sql");
 const MIGRATION_006: &str = include_str!("migrations/006_settings.sql");
+const MIGRATION_007: &str = include_str!("migrations/007_source.sql");
 /// 当前 schema 版本；以后加迁移就追加常量 + 一条 `if current < N` 分支。
 /// 注意分支要**逐级**跑（不能一次跳到最新版），否则从 v1 升上来会漏掉中间的 ALTER。
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
 
 pub async fn open_shared(path: &Path) -> Result<Db, ApiError> {
     if let Some(parent) = path.parent() {
@@ -70,6 +71,7 @@ fn migrate(conn: &Connection) -> Result<(), ApiError> {
         (4, "004_artifact_origin.sql", MIGRATION_004),
         (5, "005_artifact_note.sql", MIGRATION_005),
         (6, "006_settings.sql", MIGRATION_006),
+        (7, "007_source.sql", MIGRATION_007),
     ] {
         if current < target {
             conn.execute_batch("BEGIN;")
@@ -92,6 +94,7 @@ pub fn now_ts() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::params;
 
     #[test]
     fn migrate_creates_all_tables_and_is_idempotent() {
@@ -128,33 +131,171 @@ mod tests {
 
     #[test]
     fn old_database_upgrades_to_settings_table() {
-        // 模拟一个停在 v5 的旧库：user_version 写 5，settings 表不存在。
-        // 升级必须只补 006，且不报「库比程序新」。
+        // 模拟一个停在 v5 的旧库：只跑 001..005，settings 表不存在。
+        // 升级必须逐级补上 006 与 007，且不报「库比程序新」。
         let conn = Connection::open_in_memory().unwrap();
         init_conn(&conn).unwrap();
-        migrate(&conn).unwrap();
+        for sql in [MIGRATION_001, MIGRATION_002, MIGRATION_003, MIGRATION_004, MIGRATION_005] {
+            conn.execute_batch(sql).unwrap();
+        }
         conn.pragma_update(None, "user_version", 5).unwrap();
-        conn.execute_batch("DROP TABLE settings;").unwrap();
         assert!(conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name='settings'", [], |r| r.get::<_, i64>(0)).unwrap() == 0);
         migrate(&conn).unwrap();
         assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0)).unwrap(), SCHEMA_VERSION);
         assert!(conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name='settings'", [], |r| r.get::<_, i64>(0)).unwrap() == 1);
+        // 007 也在这一轮里跑过了：meta 表带上了 source
+        let sql: String = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='meta_versions'", [], |r| r.get(0))
+            .unwrap();
+        assert!(sql.contains("source"), "006→007 必须逐级跑完：{sql}");
     }
 
     #[test]
-    fn recipes_name_is_unique() {
+    fn recipes_name_is_unique_per_source() {
         let conn = Connection::open_in_memory().unwrap();
         init_conn(&conn).unwrap();
         migrate(&conn).unwrap();
         let t = now_ts();
-        let ins = |name: &str| {
+        let ins = |source: &str, name: &str| {
             conn.execute(
-                "INSERT INTO recipes(id,name,note,spec_json,version,target,subtarget,profile_key,secret_flags,created_at,updated_at)
-                 VALUES(?1,?2,'','{}','24.10.7','ath79','generic','p','{}',?3,?3)",
-                rusqlite::params![format!("id-{name}"), name, t],
+                "INSERT INTO recipes(id,source,name,note,spec_json,version,target,subtarget,profile_key,secret_flags,created_at,updated_at)
+                 VALUES(?1,?2,?3,'','{}','24.10.7','ath79','generic','p','{}',?4,?4)",
+                rusqlite::params![format!("id-{source}-{name}"), source, name, t],
             )
         };
-        assert!(ins("同一个名字").is_ok());
-        assert!(ins("同一个名字").is_err(), "同名配方必须被 UNIQUE 挡住");
+        assert!(ins("immortalwrt", "ath79 常用").is_ok());
+        assert!(ins("immortalwrt", "ath79 常用").is_err(), "同源同名必须被 UNIQUE 挡住");
+        // 两个页面各存一条「ath79 常用」是正常用法，不该撞 recipe_name_conflict
+        assert!(ins("openwrt", "ath79 常用").is_ok(), "跨源同名必须共存");
+    }
+
+    /// 007 迁移的钉子：在**已经停在 v6 的库**上升级，老行必须原样在、且一律标成 immortalwrt；
+    /// 升级后同一版本号可以在两个源并存（这正是双源要解决的问题）。
+    /// 只在内存库里现建一版是不够的 —— 那等于测"新库"，测不到"老库带着数据升上来"。
+    #[test]
+    fn v6_database_upgrades_to_source_columns_without_losing_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_conn(&conn).unwrap();
+        // 手建一个 v6 库：001..006 逐个跑（跳过 007），并塞进 ImmortalWrt 的真实形状数据
+        for sql in [
+            MIGRATION_001, MIGRATION_002, MIGRATION_003, MIGRATION_004, MIGRATION_005, MIGRATION_006,
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 6).unwrap();
+        let t = now_ts();
+        conn.execute(
+            "INSERT INTO meta_versions(channel,display,version_number,series,base_url,fetched_at)
+             VALUES('release','24.10.7（24.10 系列最新）','24.10.7','24.10','https://downloads.immortalwrt.org/releases/24.10.7',?1)",
+            params![t],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO meta_targets(version,target,subtarget,arch_packages,profile_count,fetched_at)
+             VALUES('24.10.7','ath79','generic','mips_24kc',360,?1)",
+            params![t],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO meta_devices(version,target,subtarget,profile_key,model,image_prefix,arch_packages,fetched_at)
+             VALUES('24.10.7','ath79','generic','8dev_carambola2','8dev Carambola2','immortalwrt-24.10.7-ath79-generic','mips_24kc',?1)",
+            params![t],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO meta_packages(version,arch,feed,name,version_str)
+             VALUES('24.10.7','mips_24kc','packages','curl','8.23.0-r1')",
+                params![],
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO meta_status(version,kind,data,updated_at) VALUES('24.10.7','targets','{\"count\":94}',?1)",
+            params![t],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO recipes(id,name,spec_json,version,target,subtarget,profile_key,created_at,updated_at)
+             VALUES('r1','ath79 常用','{}','24.10.7','ath79','generic','8dev_carambola2',?1,?1)",
+            params![t],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO builds(id,created_at,status,spec_json,ib_key) VALUES('b1',?1,'succeeded','{}','24.10.7-ath79-generic')",
+            params![t],
+        ).unwrap();
+        // 老库的硬约束：同名配方、同版本号跨源都进不来（升级后要放开）
+        assert!(conn
+            .execute(
+                "INSERT INTO meta_versions(channel,display,version_number,base_url,fetched_at) VALUES('release','x','24.10.7','u',?1)",
+                params![t]
+            )
+            .is_err());
+
+        migrate(&conn).unwrap();
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0)).unwrap(),
+            SCHEMA_VERSION
+        );
+
+        // 行数不变、老行全部标成 immortalwrt
+        for table in ["meta_versions", "meta_targets", "meta_devices", "meta_packages", "meta_status", "recipes", "builds"] {
+            let n: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1, "{table} 的数据在升级后必须原样还在");
+            let iwrt: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table} WHERE source='immortalwrt'"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(iwrt, 1, "{table} 的老数据必须标成 immortalwrt（升级前只有这一个源）");
+        }
+        // 关键列没在"建新表 + 拷数据"里丢
+        let prefix: String = conn
+            .query_row("SELECT image_prefix FROM meta_devices WHERE source='immortalwrt'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(prefix, "immortalwrt-24.10.7-ath79-generic");
+        let name: String = conn
+            .query_row("SELECT name FROM recipes WHERE source='immortalwrt'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(name, "ath79 常用");
+        let ib_key: String = conn
+            .query_row("SELECT ib_key FROM builds WHERE source='immortalwrt'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ib_key, "24.10.7-ath79-generic", "builds.source 是新加的列，ib_key 不能被顺手改写");
+
+        // 升级后：同版本号可以在两个源并存（不放开这条，OpenWrt 页一抓就主键冲突）
+        conn.execute(
+            // 必须显式带 source：列默认值是 'immortalwrt'，不写就等于再插一条 ImmortalWrt 的同号版本
+            "INSERT INTO meta_versions(source,channel,display,version_number,base_url,fetched_at)
+             VALUES('openwrt','release','24.10.7（24.10 系列最新）','24.10.7','https://downloads.openwrt.org/releases/24.10.7',?1)",
+            params![t],
+        )
+        .expect("同版本号跨源必须能共存");
+        // 跨源同名配方也要能存
+        conn.execute(
+            "INSERT INTO recipes(id,source,name,spec_json,version,target,subtarget,profile_key,created_at,updated_at)
+             VALUES('r2','openwrt','ath79 常用','{}','24.10.7','ath79','generic','8dev_carambola2',?1,?1)",
+            params![t],
+        )
+        .expect("跨源同名配方必须能共存");
+        // 索引跟着重建了（按源查历史走的是 idx_builds_source）
+        let idx: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_devices_scope','idx_recipes_source','idx_builds_source')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(idx, 3, "007 重建的索引必须都在");
+    }
+
+    /// 五张 meta 表的主键**第一列**必须是 source：只要主键不带源，
+    /// 两个源的同名版本/机型就会互相覆盖（页面看起来都在，数据却是串源的）。
+    #[test]
+    fn meta_tables_pk_leads_with_source() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_conn(&conn).unwrap();
+        migrate(&conn).unwrap();
+        for table in ["meta_versions", "meta_targets", "meta_devices", "meta_packages", "meta_status"] {
+            let sql: String = conn
+                .query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name=?1", params![table], |r| r.get(0))
+                .unwrap();
+            assert!(sql.contains("source"), "{table} 的建表语句里没有 source 列：{sql}");
+        }
+        // meta_versions 的 UNIQUE 也要带源（它不是 INTEGER PRIMARY KEY 表）
+        let v: String = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='meta_versions'", [], |r| r.get(0))
+            .unwrap();
+        assert!(v.contains("UNIQUE (source, version_number)") || v.replace(' ', "").contains("UNIQUE(source,version_number)"), "meta_versions 的 UNIQUE 必须带源：{v}");
     }
 }

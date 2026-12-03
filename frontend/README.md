@@ -6,7 +6,7 @@ Vite + React + TypeScript + Tailwind v4 + 按需复制的 shadcn/ui 组件。
 
 ```bash
 # 终端 1：后端（默认 8080，SSH 口令只走环境变量）
-IWRT_SSH_PASSWORD='…' cargo run -p iwrt-builder
+IWRT_SSH_PASSWORD='…' cargo run -p wrt-web-builder
 
 # 终端 2：前端（5173，/api 由 vite 代理到 8080，见 vite.config.ts）
 cd frontend && npm install && npm run dev

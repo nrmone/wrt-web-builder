@@ -16,16 +16,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use iwrt_builder::build::events::BusRegistry;
-use iwrt_builder::build::pipeline::{SecretVault, BuildJob};
-use iwrt_builder::build::queue::{self, NewBuild};
-use iwrt_builder::build::{artifact, events};
-use iwrt_builder::config::{Config, SshConfig};
-use iwrt_builder::db;
-use iwrt_builder::meta::MetaService;
-use iwrt_builder::runner::ssh::SshRunner;
-use iwrt_builder::runner::Runner as _;
-use iwrt_builder::spec::BuildSpec;
+use wrt_web_builder::build::events::BusRegistry;
+use wrt_web_builder::build::pipeline::{SecretVault, BuildJob};
+use wrt_web_builder::build::queue::{self, NewBuild};
+use wrt_web_builder::build::{artifact, events};
+use wrt_web_builder::config::{Config, Source, SshConfig};
+use wrt_web_builder::db;
+use wrt_web_builder::meta::MetaService;
+use wrt_web_builder::runner::ssh::SshRunner;
+use wrt_web_builder::runner::Runner as _;
+use wrt_web_builder::spec::BuildSpec;
 use rusqlite::params;
 
 const VERSION: &str = "24.10.7";
@@ -63,6 +63,7 @@ fn env_cfg() -> Option<(Config, SshRunner, PathBuf)> {
         listen: "127.0.0.1:0".into(),
         data_dir: data.clone(),
         download_base: std::env::var("IWRT_DOWNLOAD_BASE").unwrap_or_else(|_| "https://downloads.immortalwrt.org".into()),
+        openwrt_download_base: std::env::var("OWRT_DOWNLOAD_BASE").unwrap_or_else(|_| "https://downloads.openwrt.org".into()),
         auto_refresh: false,
         refresh_interval_hours: 6,
         snapshots_ttl_hours: 24,
@@ -70,7 +71,7 @@ fn env_cfg() -> Option<(Config, SshRunner, PathBuf)> {
         keep_build_artifacts: 1,
         ib_max_gb: 20,
         repo_cache_max_gb: 2,
-        builder_mode: iwrt_builder::config::BuilderMode::Ssh,
+        builder_mode: wrt_web_builder::config::BuilderMode::Ssh,
         workdir: "/opt/wrtbuilder".into(),
         ib_cache_dir: "/opt/wrtbuilder/ib".into(),
         build_jobs: None,
@@ -93,7 +94,7 @@ fn spec() -> BuildSpec {
         subtarget: SUBTARGET.into(),
         profile_key: PROFILE.into(),
         packages: vec!["curl".into()],
-        thirdparty: vec![iwrt_builder::spec::ThirdParty {
+        thirdparty: vec![wrt_web_builder::spec::ThirdParty {
             name: "it-htop".into(),
             url: THIRD_IPK.into(),
             // 「包名」填上真包名：走一遍白名单这条路（直链 + 名字对得上 → 仍然要装）
@@ -106,11 +107,11 @@ fn spec() -> BuildSpec {
         lan_ip: "192.168.1.50".into(),
         root_password: ROOT_PW.into(),
         // PPPoE 口令刻意带 $ 与 '：拆包后要能看到脚本里的引号是对的（见 2.2 节"引号分工"）
-        pppoe: iwrt_builder::spec::Pppoe { enabled: true, username: "ituser@example.com".into(), password: "It$ppp'o`e".into() },
+        pppoe: wrt_web_builder::spec::Pppoe { enabled: true, username: "ituser@example.com".into(), password: "It$ppp'o`e".into() },
         ipv6: false,
         // 第 7 步：显式带上，且比默认多勾 ext4 + targz —— 顺带覆盖「.config 改写后多出
         // ext4-sysupgrade / rootfs.tar.gz 这类官方清单里没有的产物」这条放开路径。
-        image_formats: iwrt_builder::spec::ImageFormats {
+        image_formats: wrt_web_builder::spec::ImageFormats {
             target_rootfs_ext4fs: true,
             target_rootfs_targz: true,
             ..Default::default()
@@ -119,8 +120,9 @@ fn spec() -> BuildSpec {
 }
 
 async fn seed_meta(meta: &MetaService) {
-    meta.refresh_targets(VERSION).await.expect("刷 target 列表失败");
-    meta.ensure_profiles(VERSION, TARGET, SUBTARGET).await.expect("抓 profiles 失败");
+    // 这条真机构建走 ImmortalWrt 源（SSH 集成测试的固定坐标）
+    meta.refresh_targets(Source::Immortalwrt, VERSION).await.expect("刷 target 列表失败");
+    meta.ensure_profiles(Source::Immortalwrt, VERSION, TARGET, SUBTARGET).await.expect("抓 profiles 失败");
 }
 
 /// 一次真机构建跑到底，并检查"契约要能看见的那些证据"。
@@ -132,7 +134,7 @@ async fn pipeline_builds_and_fetches_on_real_builder() {
     };
     let _serial = builder_guard().await;
     let dbp = db::open_memory().unwrap();
-    let meta = Arc::new(MetaService::new(Arc::new(iwrt_builder::settings::Runtime::with_cfg(cfg.clone())), dbp.clone()));
+    let meta = Arc::new(MetaService::new(Arc::new(wrt_web_builder::settings::Runtime::with_cfg(cfg.clone())), dbp.clone()));
     seed_meta(&meta).await;
 
     let id = "it-pipeline-1".to_string();
@@ -141,6 +143,7 @@ async fn pipeline_builds_and_fetches_on_real_builder() {
     queue::insert_queued(
         &dbp,
         &NewBuild {
+            source: "immortalwrt".into(),
             id: id.clone(),
             spec_json: serde_json::to_string(&plain).unwrap(),
             version: VERSION.into(),
@@ -170,7 +173,7 @@ async fn pipeline_builds_and_fetches_on_real_builder() {
     let out = job.run_inner(&id).await;
     let log = events::replay(&dbp, &id, 0, 100_000).await.unwrap();
     println!("—— 构建 {}：{}（{:.0} s，{} 行日志）", id, out.status, started.elapsed().as_secs_f64(), log.len());
-    for e in log.iter().filter(|e| e.level != iwrt_builder::build::Level::Info) {
+    for e in log.iter().filter(|e| e.level != wrt_web_builder::build::Level::Info) {
         println!("  [{}] {}", e.level.as_str(), e.line);
     }
     if out.status != "succeeded" {
@@ -217,7 +220,7 @@ async fn pipeline_builds_and_fetches_on_real_builder() {
     // manifest：curl 在里面、出厂包还在
     let man = arts.iter().find(|a| a["kind"] == "manifest").unwrap_or_else(|| panic!("没有 manifest：{arts:?}"));
     let text = std::fs::read_to_string(artifact::local_path(&cfg, &id, man["name"].as_str().unwrap())).unwrap();
-    let pkgs = iwrt_builder::build::pipeline::parse_manifest(&text);
+    let pkgs = wrt_web_builder::build::pipeline::parse_manifest(&text);
     assert!(pkgs.iter().any(|p| p == "curl"), "manifest 里没有 curl");
     // 第三方包必须在：把 ipk/apk 拷进 IB 的 packages/ 只是放进了本地仓库，
     // make image 仍然只装 PACKAGES= 里点名的包。漏了这一步的现象是“全绿”：
@@ -337,6 +340,7 @@ dd if={bin} of={dir}/rootfs.bin bs=1024 skip=$((OFF/1024)) status=none
         &dbp,
         &NewBuild {
             id: id2.clone(),
+            source: "immortalwrt".into(),
             spec_json: serde_json::to_string(&plain).unwrap(),
             version: VERSION.into(),
             target: TARGET.into(),
@@ -402,7 +406,7 @@ async fn pipeline_reports_make_image_failure_with_actionable_text() {
     };
     let _serial = builder_guard().await;
     let dbp = db::open_memory().unwrap();
-    let meta = Arc::new(MetaService::new(Arc::new(iwrt_builder::settings::Runtime::with_cfg(cfg.clone())), dbp.clone()));
+    let meta = Arc::new(MetaService::new(Arc::new(wrt_web_builder::settings::Runtime::with_cfg(cfg.clone())), dbp.clone()));
     seed_meta(&meta).await;
 
     let id = "it-bad-profile".to_string();
@@ -412,6 +416,7 @@ async fn pipeline_reports_make_image_failure_with_actionable_text() {
     queue::insert_queued(
         &dbp,
         &NewBuild {
+            source: "immortalwrt".into(),
             id: id.clone(),
             spec_json: serde_json::to_string(&plain).unwrap(),
             version: VERSION.into(),

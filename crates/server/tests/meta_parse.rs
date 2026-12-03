@@ -10,7 +10,7 @@
 //! - `apk-index.sample.json`          `releases/25.12.2/packages/mips_24kc/packages/index.json` 前 12 条
 //! - `profiles-ath79-generic.sample.json` `releases/24.10.7/targets/ath79/generic/profiles.json` 取 3 个 profile
 
-use iwrt_builder::meta::{pkgindex, profiles, versions};
+use wrt_web_builder::meta::{pkgindex, profiles, versions};
 
 const RELEASES_HTML: &str = include_str!("../fixtures/releases-index.html");
 const MANIFEST: &str = include_str!("../fixtures/Packages.manifest.sample");

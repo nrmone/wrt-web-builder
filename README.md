@@ -1,4 +1,4 @@
-# ImmortalWrt 固件构建工具
+# WRT 固件构建工具
 
 一个自托管的网页工具：选 ImmortalWrt 版本 → 定位机型 → 看出厂包 / 加官方包 / 加第三方预编译包 →
 填 PPPoE、LAN IP、root 口令、主机名、保留/禁用 IPv6 → 选**镜像格式**（引导 / ISO / 虚拟盘 / 文件系统，见「九」）→
@@ -82,7 +82,7 @@ mkdir -p /mnt/user/appdata/iwrt-web-builder && chmod 777 /mnt/user/appdata/iwrt-
 
 compose 里默认打开 `user: "99:100"`，因为 Unraid 上 appdata 这类共享目录本来就是
 `99:100`（`nobody:users`）+ `2775`（组可写、setgid）：以 99:100 跑就不必为了写进去把目录开成 777，
-新建的文件属主也跟共享一致。镜像自带的默认是 `1000:100`（Dockerfile 里 `USER iwrt`），
+新建的文件属主也跟共享一致。镜像自带的默认是 `1000:100`（Dockerfile 里 `USER wrt`），
 注释掉那一行就回到它。
 
 **关键是两边要对上**，只改一边的现象是构建在体检阶段就红：
@@ -105,7 +105,7 @@ chown -R 1000:100 /mnt/user/appdata/iwrt-web-builder  # 注释掉 user: 那一�
 
 | | |
 |---|---|
-| 最终镜像 | `debian:bookworm-slim` + 一个 22 MB 的 `iwrt-builder` + **跑 ImageBuilder 所需的那套命令**（`make`/`wget`/`zstd`/`gawk`/`python3`/`qemu-img`/`mkisofs` 等，清单与来源见「二」） |
+| 最终镜像 | `debian:bookworm-slim` + 一个 22 MB 的 `wrt-web-builder` + **跑 ImageBuilder 所需的那套命令**（`make`/`wget`/`zstd`/`gawk`/`python3`/`qemu-img`/`mkisofs` 等，清单与来源见「二」） |
 | 没有 | node、npm、cargo、rustc，也**没有** `build-essential` —— 前端与后端的编译发生在构建**阶段**；固件编译用的是 ImageBuilder 自带的工具链（包里的 `staging_dir/host/bin`），不需要宿主机 gcc。实测 x86/64 全程不碰系统编译器，装 `build-essential` 只是白加几百 MB |
 | 二进制依赖 | 实测 `ldd` 只要 `libc` / `libm` / `libgcc_s`（glibc）。SQLite 是 `rusqlite bundled` 编进二进制的，TLS 走 rustls，所以不需要 `libsqlite3`、不需要 `libssl` |
 | 前端 | 编译期内嵌在二进制里（`rust-embed`），不 mount、不复制 dist |
@@ -139,6 +139,16 @@ git pull && docker compose up -d --build    # data/ 不动
 4. 数据目录会明显变大：工具链缓存与每次构建的工作区都在里面（见「五」）。
 5. compose 里默认打开了 `user: "99:100"`。原来以 1000:100 跑过的话，数据目录要 `chown -R 99:100`，
    否则构建会在体检阶段报 `workdir_not_writable`（见「一」末尾）。
+6. **项目改名 `wrt-web-builder`：compose 的身份全换了**。compose 的 `name:`、服务名、`image:` tag、
+   `container_name` 都从 `iwrt-web-builder` 改成 `wrt-web-builder`，二进制也从 `iwrt-builder` 改名，
+   镜像内运行用户从 `iwrt` 改名 `wrt`（**UID/GID 仍是 1000:100**，所以数据目录属主不用动）。
+   升级次序必须是：**先 `docker compose -p iwrt-web-builder down`（只停容器、不动卷），再 up 新的**。
+   次序反过来的现象：compose project 换了，旧容器不会被新 project 接管，两个容器抢同一个端口 →
+   `Bind for 0.0.0.0:8118 failed: port is already allocated`。
+   刻意**没改**的三样（改了就是换数据、不是换名字）：数据目录默认值仍是
+   `/mnt/user/appdata/iwrt-web-builder`（换路径等于进空目录，配方与历史会"突然消失"）；
+   `IWRT_*` 环境变量前缀照旧（`.env` 不用动）；磁盘标记 `.iwrt-ib*` 照旧
+   （改名会让每个工具链组合判定"缺官方原件与包清单"→ 重下 ~120 MB）。
 
 ## 二、构建环境（默认就是本容器）
 
@@ -244,11 +254,11 @@ IWRT_DOWNLOAD_BASE=https://mirror.example.internal/immortalwrt
 
    ```dockerfile
    # 做一层派生镜像，别在运行中的容器里改（重启就没了）
-   FROM iwrt-web-builder:0.2.0
+   FROM wrt-web-builder:0.2.0
    USER root
    COPY my-company-ca.crt /usr/local/share/ca-certificates/
    RUN update-ca-certificates
-   USER iwrt
+   USER wrt
    ```
 
    ssh 模式下，构建机那侧同样要把 CA 放进**它自己的** `/usr/local/share/ca-certificates/` 并
@@ -263,7 +273,7 @@ IWRT_DOWNLOAD_BASE=https://mirror.example.internal/immortalwrt
 ```bash
 cd frontend && npm ci && npm run build && cd ..   # 必须先有 frontend/dist
 cargo build --release --locked
-./target/release/iwrt-builder        # 默认监听 0.0.0.0:8080，数据 ./data，构建就在本机跑
+./target/release/wrt-web-builder        # 默认监听 0.0.0.0:8080，数据 ./data，构建就在本机跑
 # 想让构建走另一台机器：起服务后打开「设置」页切构建位置，没有任何 SSH 环境变量可设
 ```
 
@@ -379,7 +389,7 @@ curl -sI https://downloads.immortalwrt.org/snapshots/packages/aarch64_cortex-a53
 页面上体检阶段的 `repo_index_skew` 告警会直接把这两个日期写出来，赶在下载工具链之前。
 
 想自己看一眼两个索引里到底有什么（在**跑构建的那台机器**上，ImageBuilder 目录里已经缓存了索引；
-本机模式就在容器里 `docker exec -it iwrt-web-builder sh`）：
+本机模式就在容器里 `docker exec -it wrt-web-builder sh`）：
 
 ```bash
 cd /data/builder/ib/snapshots-<target>-<subtarget>   # ssh 模式则是 /opt/wrtbuilder/ib/…
@@ -440,12 +450,12 @@ ERROR: unable to select packages:
 
 | 命令 | 覆盖 |
 |---|---|
-| `cargo test -p iwrt-builder` | 全部单测与本地集成测试；真机测试（`*_ssh`）在没设 `IWRT_SSH_PASSWORD` 时自动跳过 —— 这套 `IWRT_SSH_*` 只是**测试脚手架**的输入，服务端已经完全不读它们（连接信息只认设置页） |
+| `cargo test -p wrt-web-builder` | 全部单测与本地集成测试；真机测试（`*_ssh`）在没设 `IWRT_SSH_PASSWORD` 时自动跳过 —— 这套 `IWRT_SSH_*` 只是**测试脚手架**的输入，服务端已经完全不读它们（连接信息只认设置页） |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 静态检查（必须全绿） |
 | `scripts/smoke-static.sh [二进制路径]` | 静态托管、缓存策略、SPA fallback、`/api` 未被吞 |
 | `scripts/smoke-restart.sh` | 构建中途 `kill -9` 后重启：`running` → `interrupted`、历史/日志/配方仍在、两类秘密零命中（不碰真 `data/`，用的是副本）。默认 `MODE=ssh`（对端换成哑 TCP 服务，不需要联网也不需要构建机）；`MODE=local scripts/smoke-restart.sh` 是真在本机跑一次构建再杀，额外多查两处：**构建工作目录**与 **`/tmp`** 里没有明文口令（需要 x86_64 + 出网 + 依赖齐） |
 | `scripts/check-lan-netmask-offline.sh` | 把生成的 uci-defaults 脚本**用固件自带的真 `uci` 落盘跑一遍**：4 种出厂 LAN 形态（25.12 /24、/22、lan=dhcp、24.10 /16）都必须留住掩码 + 2 种 wan 形态的 PPPoE 残留清理 + 1 条反向对照（旧写法必须显示为丢掩码）。需要一个 rootfs tar（默认指 probe 产物，`IWRT_ROOTFS_TAR=…` 可换），不联网、不进 CI。为什么要它：单测能证明“uci 收到什么参数”，证不了“落盘后文件变成什么” —— 真机那次 ping 不通就在这一层 |
-| `NODE_PATH=$(npm root -g) node frontend/e2e/11-e2e.mjs` | 浏览器端到端：选机型 → 选包（拆成两张卡：「3. 出厂软件包」`factory-package-card` / 「4. 定制软件包」`custom-package-card`）→ 存/套配方 → 网络配置 → 构建 → 下载；网络卡底部不再有「配置摘要」，「口令只显示 `***`」的断言挂在提交卡片的 `build-summary`。playwright 不必全局装：`IWRT_PLAYWRIGHT_DIR` 指向任何装有 playwright 的 `node_modules` 即可；默认驱动 `./target/debug/iwrt-builder`，换 `IWRT_SERVER_CMD` 可指任何二进制（例如 release 那份）；`E2E_BASE=http://127.0.0.1:8080` 就是走"二进制内嵌的前端"，不设则走 vite dev |
+| `NODE_PATH=$(npm root -g) node frontend/e2e/11-e2e.mjs` | 浏览器端到端：选机型 → 选包（拆成两张卡：「3. 出厂软件包」`factory-package-card` / 「4. 定制软件包」`custom-package-card`）→ 存/套配方 → 网络配置 → 构建 → 下载；网络卡底部不再有「配置摘要」，「口令只显示 `***`」的断言挂在提交卡片的 `build-summary`。playwright 不必全局装：`IWRT_PLAYWRIGHT_DIR` 指向任何装有 playwright 的 `node_modules` 即可；默认驱动 `./target/debug/wrt-web-builder`，换 `IWRT_SERVER_CMD` 可指任何二进制（例如 release 那份）；`E2E_BASE=http://127.0.0.1:8080` 就是走"二进制内嵌的前端"，不设则走 vite dev |
 | `IWRT_PLAYWRIGHT_DIR=… node frontend/e2e/12-image-formats.mjs` | 第 7 步「镜像格式」的浏览器端到端（**不跑真构建**）：面板位置、两组各至少一个的前后端双向硬拦、默认值、路由器机型提示、提交前摘要、**根分区大小三态（默认开 + 300 / 关覆盖只置灰输入框 / 只勾 ISO 时滑块与输入框都置灰 / 填 100 前后端同一 field+code 打回 / 送 `null` 不得 500）**、草稿 reload 往返（含「不覆盖」这一态）、**老配方没有该字段自动按默认补**、x86 二级门提示、**引导开关按机型置灰 + 强制（x86 两个 / loongarch64 只留 UEFI / armsr 全置灰；置灰的开关强行点不动、reload 后原值仍在；只勾 BIOS 送后端得 400）**、**根文件系统那一档按机型官方清单讲（`data-device-fs` 分别是 ath79=`squashfs`、rockchip=`ext4+squashfs`、loongarch64=`ext4+targz`；对应三种文案，根分区大小的提示跟着换）** |
 
 | `IWRT_PLAYWRIGHT_DIR=… node frontend/e2e/13-settings.mjs` | 「设置」页的浏览器端到端（**不跑真构建**，自带后端与 `data/` 副本）：视图切换、代码默认值与 `data_dir` 不上设置页、派生缓存路径展示、改并发即时生效、**PATCH 语义（只改一个字段不会动已存口令，sqlite 直查复核）**、口令不回显（placeholder 写明"留空 = 不修改"）、越界输入前端红字 + 保存置灰（范围来自后端 `limits`）、**测试连接对着哑 TCP 分类失败（`ssh_timeout` + 可执行修法，顺带证明超时参数生效）**、**构建在跑时设置锁定：表单置灰 + 绕过 UI 直接 PUT 吃 409 `build_running`**、重启后设置仍在（持久化于 `app.db`） |

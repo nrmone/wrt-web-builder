@@ -19,7 +19,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { BASE, focusShot, openPage, pageApiError, pageImport, report, selectCombo, shot } from './helpers.mjs'
+import { BASE, focusShot, openPage, pageApiError, pageImport, report, selectCombo, shot, srcQ } from './helpers.mjs'
 
 const API = process.env.E2E_API ?? 'http://127.0.0.1:8080'
 const VERSION = '25.12.2'
@@ -75,7 +75,7 @@ try {
   log(`前提：后端 ${API} 与前端 ${BASE}（/api 代理）都活着`)
 
   // 留着做"已被保留策略清理"用例的历史构建
-  const list = await apiGet('/api/builds?limit=50')
+  const list = await apiGet(`/api/builds?${srcQ('limit=50')}`)
   const pruned = list.body?.builds?.find((b) => !b.artifacts_kept && b.status === 'succeeded')
   if (!pruned) throw new Error('历史里找不到 artifacts_kept=false 的构建，409（已清理）这一档没法验')
   // 这一条只封“那条已清理旧构建的产物接口”：它的按钮在 UI 里全置灰，

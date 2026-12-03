@@ -9,6 +9,45 @@ export interface HealthResponse {
   part: string
   service: string
   time: number
+  /**
+   * 两个下载源当前生效的基址（只读）。放在 health 里是因为它是**启动时**就定下来的事：
+   * 页面一打开就该知道"这台服务连的是哪两个站"，不用等设置页。
+   */
+  sources?: SourceInfo[]
+  hint?: string
+}
+
+// ---------- 下载源（只读，改要动 .env） ----------
+
+/** GET /api/health 与 GET/PUT /api/settings 里的 `sources[]`。 */
+export interface SourceInfo {
+  source: string
+  label: string
+  /** 该源基址来自哪个环境变量（指路用，不是让它在这里可改） */
+  env_key: string
+  base_url: string
+  default_base_url: string
+  /**
+   * 当前基址就是内置默认值。区分"来自 .env"和"没配、用内置默认"很关键：
+   * .env 里填了非法地址会被回落成官方地址，不显示这个标记就会以为改动生效了。
+   */
+  using_default: boolean
+  read_only: boolean
+}
+
+/** POST /api/settings/source-test —— 永不 500：连不上是数据不是故障。 */
+export interface SourceTestResult {
+  source: string
+  label: string
+  base_url: string
+  /** 实际请求的完整地址（出错时要能看出打的是哪一路径） */
+  url: string
+  ok: boolean
+  elapsed_ms: number
+  /** 解析出的版本目录数；连不上时后端不带这个字段 */
+  version_entries?: number
+  code?: string
+  message?: string
 }
 
 // ---------- 版本 ----------
@@ -309,6 +348,8 @@ export interface SpecProblem {
 
 export interface Recipe {
   id: string
+  /** 这条配方属于哪个下载源（配方按源隔离，另一页看不到它） */
+  source: string
   name: string
   note: string
   /** 列表页直接用来显示坐标，不用解 spec */
@@ -325,6 +366,8 @@ export interface Recipe {
 }
 
 export interface RecipesResponse {
+  /** 回显这次列的是哪个源，防止前端传错参数却看到一份"像是对的"列表 */
+  source: string
   count: number
   recipes: Recipe[]
 }
@@ -338,6 +381,8 @@ export interface ApplyMissing {
 
 export interface ApplyResponse {
   recipe_id: string
+  /** 套用时按哪个源复核的（= 配方自己的源，不是当前页选的那个） */
+  source: string
   name: string
   resolved_version: string
   spec: BuildSpec
@@ -405,6 +450,9 @@ export interface Artifact {
 
 export interface BuildSummary {
   duration_secs: number | null
+  /** 事后从产物反查"这是哪一源构建的"（两条页的历史混在一个库里） */
+  source?: string
+  download_base?: string
   ib?: { key: string; reused: boolean }
   overlay_sections?: string[]
   root_password_set?: boolean
@@ -446,6 +494,8 @@ export type BuildStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'inter
 
 export interface BuildDetail {
   id: string
+  /** 这条构建是从哪个下载源取工具链的 */
+  source: string
   status: BuildStatus
   stage: string
   version: string
@@ -471,6 +521,7 @@ export interface BuildDetail {
 
 export interface BuildListItem {
   id: string
+  source: string
   status: BuildStatus
   stage: string
   version: string
@@ -492,11 +543,25 @@ export interface BuildListItem {
 }
 
 export interface BuildsResponse {
+  source: string
   count: number
   builds: BuildListItem[]
+  /**
+   * 队列是**全局串行**的（同一时刻只跑一条构建，不分源），
+   * 所以这里的 running / queued 都带 source：另一页要靠它说清"现在卡住的是另一源的构建"。
+   */
   queue: {
-    running: { id: string; stage: string; started_at: number } | null
-    queued: { id: string; queue_pos: number }[]
+    running: {
+      id: string
+      stage: string
+      started_at: number | null
+      source: string
+      version: string
+      target: string
+      subtarget: string
+      profile_key: string
+    } | null
+    queued: { id: string; queue_pos: number; source: string }[]
   }
 }
 
@@ -538,6 +603,8 @@ export interface SettingsResponse {
   /** 有构建在跑：表单置灰（后端还会 409 兜底） */
   locked: boolean
   limits: Record<string, SettingsLimit>
+  /** 两个下载源（只读回显 + 逐源测试连接的入口）；PUT 里带 download_base 会被拒绝 */
+  sources?: SourceInfo[]
 }
 
 /** POST /api/settings/ssh-test —— 永不 500，连不上是数据不是故障。 */

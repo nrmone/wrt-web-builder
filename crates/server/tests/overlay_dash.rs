@@ -15,8 +15,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use iwrt_builder::build::overlay::{self, SCRIPT_REL_PATH};
-use iwrt_builder::spec::{BuildSpec, Pppoe};
+use wrt_web_builder::build::overlay::{self, SCRIPT_REL_PATH};
+use wrt_web_builder::spec::{BuildSpec, Pppoe};
 
 const HASH: &str = "$6$rounds=656000$SALT$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.";
 

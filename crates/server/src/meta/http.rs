@@ -42,9 +42,14 @@ impl From<FetchError> for ApiError {
     }
 }
 
-const USER_AGENT: &str = "immortalwrt-web-builder/0.1 (+self-hosted imagebuilder UI)";
+const USER_AGENT: &str = "wrt-web-builder/0.1 (+self-hosted imagebuilder UI; 同时访问 ImmortalWrt 与 OpenWrt 官方站)";
 
 /// 官方下载站访问器：固定 UA、超时、重试，错误统一成 [`FetchError`]。
+///
+/// `base` 是**每个源一个**，`client` 是全局共享的：
+/// 以前 [`Http::new`] 每次调用都重新 build 一个 Client（连接池、TLS 配置、UA、超时全部重来），
+/// 而一次刷新要抓几百 KB～3.5 MB 的包索引 —— 不共享就等于每次抓取都重新握手一遍。
+/// 现在按源现造一个 `Http` 只是复制一个字符串，成本可以忽略。
 #[derive(Debug, Clone)]
 pub struct Http {
     client: reqwest::Client,
@@ -52,15 +57,31 @@ pub struct Http {
 }
 
 impl Http {
+    /// 共享的底层 Client（只建一次）。
+    fn shared_client() -> &'static reqwest::Client {
+        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(USER_AGENT)
+                .connect_timeout(Duration::from_secs(15))
+                // 包索引最大约 3.5 MB，给足但别无限等
+                .timeout(Duration::from_secs(120))
+                .build()
+                .expect("reqwest client 构造失败")
+        })
+    }
+
+    /// 给某个基址造一个访问器（底层 Client 共享）。这是现在的入口。
+    pub fn for_base(base: impl AsRef<str>) -> Self {
+        Self {
+            client: Self::shared_client().clone(),
+            base: base.as_ref().trim_end_matches('/').to_string(),
+        }
+    }
+
+    /// 兼容写法：等价于 [`Http::for_base`]。
     pub fn new(base: &str) -> Self {
-        let client = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .connect_timeout(Duration::from_secs(15))
-            // 包索引最大约 3.5 MB，给足但别无限等
-            .timeout(Duration::from_secs(120))
-            .build()
-            .expect("reqwest client 构造失败");
-        Self { client, base: base.trim_end_matches('/').to_string() }
+        Self::for_base(base)
     }
 
     /// path 不带前导斜杠，例如 `releases/24.10.7/targets/`

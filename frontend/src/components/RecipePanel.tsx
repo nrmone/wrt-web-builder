@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { CheckCircle2, FileDown, Loader2, Pencil, RefreshCw, Save, Trash2, TriangleAlert, X } from 'lucide-react'
+import { CheckCircle2, Copy, FileDown, Loader2, Pencil, RefreshCw, Save, Trash2, TriangleAlert, X } from 'lucide-react'
 
 import { api, ApiError } from '@/api/client'
 import type { ApplyResponse, Recipe, RecipesResponse, SpecProblem } from '@/api/types'
@@ -18,6 +18,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { fromNow } from '@/lib/format'
 import { formatSummaryList, partsizeSummary } from '@/lib/imageformats'
+import { SOURCE_LABEL, otherSource, type Source } from '@/lib/source'
 import { validateThirdParty } from '@/lib/thirdparty'
 import { useApi } from '@/lib/useApi'
 import { useApplyResult } from '@/state/applyResult'
@@ -32,12 +33,21 @@ import { useSpec } from '@/state/spec'
  *    否则会拿到一份能联网但 root 进不去的固件。
  * 2. 套用时后端逐项复核，但**不会**替用户删掉已经不存在的东西 —— 它把 missing 交回来，
  *    由页面上对应控件标红，删不删是用户的决定。
+ * 3. **配方按下载源隔离**（库里是 UNIQUE(source, name)）：这一页只列本源的配方，
+ *    同名配方在另一页可以同时存在。不隔离的话，在 OpenWrt 页套用一条 ImmortalWrt 配方，
+ *    坐标在另一源未必成立，报回来的是一堆"包不存在"，用户不知道配方本来不是这一源的。
  */
-export function RecipePanel({ onBackendIssues }: { onBackendIssues?: (issues: SpecProblem[]) => void } = {}) {
+export function RecipePanel({
+  source,
+  onBackendIssues,
+}: {
+  source: Source
+  onBackendIssues?: (issues: SpecProblem[]) => void
+}) {
   const { spec, replace } = useSpec()
   const { apply, setApply } = useApplyResult()
 
-  const recipes = useApi<RecipesResponse>('/recipes')
+  const recipes = useApi<RecipesResponse>('/recipes', { source })
   const [name, setName] = useState('')
   const [note, setNote] = useState('')
   const [saving, setSaving] = useState(false)
@@ -46,6 +56,8 @@ export function RecipePanel({ onBackendIssues }: { onBackendIssues?: (issues: Sp
   const [specErrors, setSpecErrors] = useState<SpecProblem[]>([])
   const [busyId, setBusyId] = useState<string | null>(null)
   const [renaming, setRenaming] = useState<{ id: string; value: string } | null>(null)
+  // 复制到另一页时那边已有同名配方 → 需要用户确认覆盖（不是静默覆盖）
+  const [copyConflict, setCopyConflict] = useState<Recipe | null>(null)
 
   const deviceReady = Boolean(spec.version && spec.target && spec.subtarget && spec.profile_key)
   const tpErrors = validateThirdParty(spec.thirdparty, spec.version).errors
@@ -57,7 +69,7 @@ export function RecipePanel({ onBackendIssues }: { onBackendIssues?: (issues: Sp
     setSpecErrors([])
     try {
             // overwrite 走 body：后端 create() 读的是 body.get("overwrite")，不是 query
-      const created = await api.post<Recipe>('/recipes', { name: name.trim(), note, spec, overwrite })
+      const created = await api.post<Recipe>('/recipes', { source, name: name.trim(), note, spec, overwrite })
       setMsg({ kind: 'ok', text: `已${overwrite ? '覆盖' : '保存'}配方《${created.name}》（不含任何密码）` })
       setConflict(null)
       onBackendIssues?.([])
@@ -110,6 +122,42 @@ export function RecipePanel({ onBackendIssues }: { onBackendIssues?: (issues: Sp
     }
   }
 
+  /**
+   * 把这条配方复制到**另一页**（另一源）。没有专门的跨源接口：
+   * 就是拿同一份 spec 往另一源再存一次，冲突判定由那边的 UNIQUE(source,name) 给出。
+   *
+   * 为什么不在后端做成"一条配方挂两个源"：坐标与包索引都属于某个源，
+   * 一份 spec 在两个源里的成立性不同（ath79 的机型集合、包名集合都不一样），
+   * 挂一起就会让"套用"在某一边变成一堆 missing，而界面上看不出差别。
+   */
+  async function copyToOther(r: Recipe, overwrite = false) {
+    setBusyId(r.id)
+    setMsg(null)
+    try {
+      const created = await api.post<Recipe>('/recipes', {
+        source: otherSource(source),
+        name: r.name,
+        note: r.note,
+        spec: r.spec,
+        overwrite,
+      })
+      setCopyConflict(null)
+      setMsg({
+        kind: 'ok',
+        text: `已把《${created.name}》复制到 ${SOURCE_LABEL[otherSource(source)]} 页（两边各自独立，改一边不影响另一边）`,
+      })
+    } catch (err) {
+      const e = err as ApiError
+      if (e.code === 'recipe_name_conflict') {
+        setCopyConflict(r)
+        return
+      }
+      setMsg({ kind: 'err', text: `复制失败【${e.code}】：${e.message}` })
+    } finally {
+      setBusyId(null)
+    }
+  }
+
   async function rename(id: string, value: string) {
     const trimmed = value.trim()
     if (!trimmed) {
@@ -152,7 +200,8 @@ export function RecipePanel({ onBackendIssues }: { onBackendIssues?: (issues: Sp
       <CardHeader>
         <CardTitle>8. 配方</CardTitle>
         <CardDescription>
-          把当前这份配置存起来下次直接用。配方里不保存任何密码，套用后 PPPoE 口令 / root 口令都要重填。
+          把当前这份配置存起来下次直接用。这些配方只属于 {SOURCE_LABEL[source]}；另一页的配方各自独立，
+          同名可以并存。配方里不保存任何密码，套用后 PPPoE 口令 / root 口令都要重填。
         </CardDescription>
         <CardAction>
           <Button variant="ghost" size="sm" onClick={() => recipes.refresh()} data-testid="recipe-refresh">
@@ -212,13 +261,13 @@ export function RecipePanel({ onBackendIssues }: { onBackendIssues?: (issues: Sp
         {/* ---- 列表 ---- */}
         <div className="space-y-2">
           <p className="text-sm font-medium">
-            已存配方 <span className="font-mono text-muted-foreground">{recipes.data?.count ?? '…'}</span>
+            已存配方（{SOURCE_LABEL[source]}） <span className="font-mono text-muted-foreground">{recipes.data?.count ?? '…'}</span>
           </p>
           {recipes.loading ? <p className="text-sm text-muted-foreground">读取配方列表…</p> : null}
           {recipes.error ? <p className="text-sm text-destructive">读不到配方列表【{recipes.error.code}】：{recipes.error.message}</p> : null}
           {!recipes.loading && !recipes.error && list.length === 0 ? (
             <p className="text-sm text-muted-foreground" data-testid="recipe-empty">
-              还没有配方。
+              {SOURCE_LABEL[source]} 这边还没有配方。另一页存的配方不会出现在这里，需要用就点那边的「复制到本」。
             </p>
           ) : null}
 
@@ -284,6 +333,16 @@ export function RecipePanel({ onBackendIssues }: { onBackendIssues?: (issues: Sp
                         <FileDown />
                         套用
                       </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busyId === r.id}
+                        onClick={() => copyToOther(r)}
+                        data-testid={`recipe-copy-${r.id}`}
+                      >
+                        <Copy />
+                        复制到{SOURCE_LABEL[otherSource(source)]}
+                      </Button>
                       <Button size="sm" variant="ghost" disabled={busyId === r.id} onClick={() => setRenaming({ id: r.id, value: r.name })} data-testid={`recipe-rename-${r.id}`}>
                         <Pencil />
                         改名
@@ -299,6 +358,27 @@ export function RecipePanel({ onBackendIssues }: { onBackendIssues?: (issues: Sp
           </ul>
         </div>
       </CardContent>
+
+      {/* ---- 复制到另一页时重名 → 覆盖确认 ---- */}
+      <Dialog open={copyConflict !== null} onOpenChange={(open) => !open && setCopyConflict(null)}>
+        <DialogContent data-testid="recipe-copy-conflict-dialog">
+          <DialogHeader>
+            <DialogTitle>{SOURCE_LABEL[otherSource(source)]} 页已有同名配方</DialogTitle>
+            <DialogDescription>
+              《{copyConflict?.name}》在 {copyConflict ? SOURCE_LABEL[otherSource(source)] : ''} 那边已经存在。
+              覆盖会改掉那边的内容（不影响这一页的这条）；不想覆盖就先在那边改名或删掉。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setCopyConflict(null)} data-testid="recipe-copy-cancel">
+              不覆盖
+            </Button>
+            <Button onClick={() => copyConflict && copyToOther(copyConflict, true)} data-testid="recipe-confirm-copy-overwrite">
+              覆盖那边
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* ---- 重名 → 覆盖确认 ---- */}
       <Dialog open={conflict !== null} onOpenChange={(open) => !open && setConflict(null)}>

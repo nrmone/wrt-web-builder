@@ -17,6 +17,7 @@ import { KMOD_HINT, isKernelModule, packageRuleErrors } from '@/lib/packages'
 import { useDebounced } from '@/lib/useDebounced'
 import { useApplyResult } from '@/state/applyResult'
 import { useDeviceDetail } from '@/state/device'
+import { SOURCE_LABEL, type Source } from '@/lib/source'
 import { useSpec } from '@/state/spec'
 
 /**
@@ -37,11 +38,18 @@ import { useSpec } from '@/state/spec'
  * 用户在搜索框看到的现象由这次预热的结果决定，而不是让他干等一次不知所谓的转圈。
  * 预热只由「定制软件包」这张卡发起（出厂卡不需要索引，也不该跟着转）。
  */
-export function PackagePicker() {
+/**
+ * 选包。`source` 只传到"定制包"那张卡（出厂包来自 `useDeviceDetail()`，那边已按源取）。
+ *
+ * 为什么必须分源：候选包名列表就是该源的包索引。实测 ImmortalWrt 有
+ * `default-settings-chn`、`luci-app-attendedsysupgrade`，OpenWrt 上没有 ——
+ * 混在一起会出现"搜索得到、加得进、构建时找不到包"。
+ */
+export function PackagePicker({ source }: { source: Source }) {
   return (
     <>
       <FactoryPackageCard />
-      <CustomPackageCard />
+      <CustomPackageCard source={source} />
     </>
   )
 }
@@ -85,7 +93,7 @@ function FactoryPackageCard() {
 
 // ------------------------------------------------------------------ 4. 定制软件包
 
-function CustomPackageCard() {
+function CustomPackageCard({ source }: { source: Source }) {
   const { spec, patch } = useSpec()
   const { ready, device } = useDeviceDetail()
   // 套用配方时被告知“这个包现在官方没了”——不自动剔，但必须标出来（后端 apply 不替用户做决定）
@@ -105,7 +113,7 @@ function CustomPackageCard() {
     setVersions({})
   }, [spec.version, arch])
 
-  const index = usePkgIndex(spec.version, arch)
+  const index = usePkgIndex(source, spec.version, arch)
 
   function add(pkg: PackageItem) {
     if (selected.includes(pkg.name)) return
@@ -133,8 +141,8 @@ function CustomPackageCard() {
       <CardHeader>
         <CardTitle>4. 定制软件包</CardTitle>
         <CardDescription>
-          这里加的包会写进构建命令的 <span className="font-mono">PACKAGES=</span>；候选范围限定 arch{' '}
-          <span className="font-mono">{arch || '—'}</span>，已自动排除出厂包。
+          这里加的包会写进构建命令的 <span className="font-mono">PACKAGES=</span>；候选范围限定 {SOURCE_LABEL[source]} 的
+          arch <span className="font-mono">{arch || '—'}</span> 索引，已自动排除出厂包（换个源，包名集合就不同）。
         </CardDescription>
         <CardAction>
           {index.note ? (
@@ -149,6 +157,7 @@ function CustomPackageCard() {
         <div className="space-y-1.5">
           <p className="text-sm font-medium">添加到固件的包</p>
           <PackageCombobox
+            source={source}
             version={spec.version}
             target={spec.target}
             subtarget={spec.subtarget}
@@ -306,6 +315,7 @@ function FactoryChip({ name, title }: { name: string; title: string }) {
 // ------------------------------------------------------------------ 可选包搜索
 
 function PackageCombobox({
+  source,
   version,
   target,
   subtarget,
@@ -315,6 +325,7 @@ function PackageCombobox({
   firstTime,
   onPick,
 }: {
+  source: Source
   version: string
   target: string
   subtarget: string
@@ -343,7 +354,7 @@ function PackageCombobox({
     setLoading(true)
     setError(null)
     api
-      .get<PackageSearchResponse>('/packages/search', { version, target, subtarget, q: debounced, limit: 30 }, ctrl.signal)
+      .get<PackageSearchResponse>('/packages/search', { source, version, target, subtarget, q: debounced, limit: 30 }, ctrl.signal)
       .then((res) => {
         setItems(res.packages)
         setTotal(res.matched_total)
@@ -358,7 +369,7 @@ function PackageCombobox({
         if (!ctrl.signal.aborted) setLoading(false)
       })
     return () => ctrl.abort()
-  }, [ready, version, target, subtarget, debounced])
+  }, [ready, source, version, target, subtarget, debounced])
 
   // 换 arch / 换机型：清掉上一次的候选，否则会看到别的 arch 的包版本
   useEffect(() => {
@@ -492,7 +503,7 @@ interface IndexState {
  * 因为“首次”和“命中缓存”差的是 40 秒和 40 毫秒：提前知道才能一开始就写“首次建立索引”，
  * 而不是先说一句含糊的“准备中”、完事又改口。预热本身照旧发，前端不自己判断“该不该预热”。
  */
-function usePkgIndex(version: string, arch: string): IndexState {
+function usePkgIndex(source: Source, version: string, arch: string): IndexState {
   const [running, setRunning] = useState(false)
   const [firstTime, setFirstTime] = useState(false)
   const [note, setNote] = useState<string | null>(null)
@@ -508,7 +519,7 @@ function usePkgIndex(version: string, arch: string): IndexState {
     const ctrl = new AbortController()
 
     api
-      .get<MetaStatusResponse>('/meta-status', { version }, ctrl.signal)
+      .get<MetaStatusResponse>('/meta-status', { source, version }, ctrl.signal)
       .then((res) => {
         if (cancelled) return
         const built = res.entries.some((e) => e.kind === `pkgindex:${arch}`)
@@ -521,7 +532,7 @@ function usePkgIndex(version: string, arch: string): IndexState {
 
     setRunning(true)
     api
-      .post<PackageIndexResponse>('/packages/index', undefined, { version, arch }, ctrl.signal)
+      .post<PackageIndexResponse>('/packages/index', undefined, { source, version, arch }, ctrl.signal)
       .then((res) => {
         if (cancelled) return
         // 分两条路读：后端 cached 命中时只回 {count, cached}，
@@ -549,7 +560,7 @@ function usePkgIndex(version: string, arch: string): IndexState {
       cancelled = true
       ctrl.abort()
     }
-  }, [version, arch])
+  }, [source, version, arch])
 
   return { running, firstTime, note }
 }

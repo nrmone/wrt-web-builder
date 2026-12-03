@@ -10,6 +10,7 @@ import { fmtTime } from '@/lib/format'
 import { formatSummaryList, imageFormatErrors, partsizeSummary } from '@/lib/imageformats'
 import { networkErrors, SECRET_MASK } from '@/lib/network'
 import { packageRuleErrors } from '@/lib/packages'
+import { SOURCE_LABEL, type Source } from '@/lib/source'
 import { validateThirdParty } from '@/lib/thirdparty'
 import { useSpec } from '@/state/spec'
 
@@ -18,8 +19,20 @@ import { useSpec } from '@/state/spec'
  *
  * 这里只管“能不能提交”与“提交得对不对”：提交前摘要、前端校验、后端打回的 field/code、
  * 连点保护。进度、阶段、SSE 日志、错误块、日志导出都在 `BuildWatch`（第 11 步的历史详情要用同一份）。
+ *
+ * `source` 进 body 而不是 query：后端把 body 里的 source 直接写进 builds 行。
+ * 用 query 就会出现「URL 写 openwrt、body 里的坐标是 ImmortalWrt 的」这种自相矛盾的请求，
+ * 现象是构建成功了、产物却是另一个源的固件。
  */
-export function BuildPanel({ onBackendIssues, onCreated }: { onBackendIssues: (p: SpecProblem[]) => void; onCreated?: (id: string) => void }) {
+export function BuildPanel({
+  source,
+  onBackendIssues,
+  onCreated,
+}: {
+  source: Source
+  onBackendIssues: (p: SpecProblem[]) => void
+  onCreated?: (id: string) => void
+}) {
   const { spec } = useSpec()
 
   const deviceReady = Boolean(spec.version && spec.target && spec.subtarget && spec.profile_key)
@@ -48,7 +61,7 @@ export function BuildPanel({ onBackendIssues, onCreated }: { onBackendIssues: (p
     setSubmitError(null)
     setCreated(null)
     try {
-      const res = await api.post<BuildCreated>('/builds', spec)
+      const res = await api.post<BuildCreated>('/builds', { ...spec, source })
       setCreated(res)
       onCreated?.(res.id) // 第 10 步的产物列表跟着这条构建走
       onBackendIssues([])
@@ -71,7 +84,8 @@ export function BuildPanel({ onBackendIssues, onCreated }: { onBackendIssues: (p
           <div>
             <CardTitle className="text-base">9. 提交构建</CardTitle>
             <CardDescription>
-              队列是串行的（两个 make image 共用一份 ImageBuilder 会互相污染），所以可能要排队。提交后可以关掉页面，回来在"构建历史"里接着看。
+              这条构建从 {SOURCE_LABEL[source]} 取工具链与包。队列是全局串行的（两个 make image 共用一份 ImageBuilder
+              会互相污染），所以另一页提交的构建也会让这里排队；提交后可以关掉页面，回来在"构建历史"里接着看。
             </CardDescription>
           </div>
           <Button onClick={submit} disabled={!gateOk || submitting} data-testid="build-submit">
@@ -82,7 +96,7 @@ export function BuildPanel({ onBackendIssues, onCreated }: { onBackendIssues: (p
       </CardHeader>
 
       <CardContent className="space-y-4">
-        <PreSubmitSummary />
+        <PreSubmitSummary source={source} />
         <DraftLine />
 
         {!gateOk ? (
@@ -147,9 +161,11 @@ function DraftLine() {
 
 // ------------------------------------------------------------------ 提交前摘要
 
-function PreSubmitSummary() {
+function PreSubmitSummary({ source }: { source: Source }) {
   const { spec } = useSpec()
   const rows: [string, string][] = [
+    // 下载源放第一行：两页表单几乎一样，出问题时第一个要确认的就是"这次是谁的固件"
+    ['下载源', SOURCE_LABEL[source]],
     ['机型', `${spec.version}/${spec.target}/${spec.subtarget}/${spec.profile_key}`],
     ['可选包', spec.packages.length > 0 ? `${spec.packages.length} 个：${spec.packages.join(' ')}` : '无'],
     ['第三方包', spec.thirdparty.filter((t) => t.url.trim()).length > 0 ? `${spec.thirdparty.filter((t) => t.url.trim()).length} 条` : '无'],

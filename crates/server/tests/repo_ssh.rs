@@ -8,14 +8,14 @@
 //!
 //! ```bash
 //! IWRT_SSH_HOST=builder.example IWRT_SSH_PORT=2223 IWRT_SSH_USER=builder \
-//! IWRT_SSH_PASSWORD='***' cargo test -p iwrt-builder --test repo_ssh -- --test-threads=1 --nocapture
+//! IWRT_SSH_PASSWORD='***' cargo test -p wrt-web-builder --test repo_ssh -- --test-threads=1 --nocapture
 //! ```
 
-use iwrt_builder::build::repo::{self, ArtifactKind, RepoError};
-use iwrt_builder::build::{toolchain, CollectProgress, NullProgress};
-use iwrt_builder::config::{Config, SshConfig};
-use iwrt_builder::runner::ssh::SshRunner;
-use iwrt_builder::runner::Runner;
+use wrt_web_builder::build::repo::{self, ArtifactKind, RepoError};
+use wrt_web_builder::build::{toolchain, CollectProgress, NullProgress};
+use wrt_web_builder::config::{Config, Source, SshConfig};
+use wrt_web_builder::runner::ssh::SshRunner;
+use wrt_web_builder::runner::Runner;
 use std::path::PathBuf;
 
 /// 官方索引里 uci 这个包的真实值（抓自 releases/24.10.7/packages/x86_64/base/Packages）
@@ -35,13 +35,14 @@ fn env() -> Option<(Config, SshRunner)> {
         listen: "127.0.0.1:0".into(),
         data_dir: PathBuf::from("/tmp/iwrt-repo-test"),
         download_base: "https://downloads.immortalwrt.org".into(),
+        openwrt_download_base: "https://downloads.openwrt.org".into(),
         auto_refresh: false,
         refresh_interval_hours: 6,
         snapshots_ttl_hours: 24,
         keep_build_artifacts: 10,
         ib_max_gb: 20,
         repo_cache_max_gb: 2,
-        builder_mode: iwrt_builder::config::BuilderMode::Ssh,
+        builder_mode: wrt_web_builder::config::BuilderMode::Ssh,
         workdir: "/opt/wrtbuilder".into(),
         ib_cache_dir: "/opt/wrtbuilder/ib".into(),
         build_jobs: None,
@@ -302,8 +303,9 @@ async fn cached_ib_root_is_where_packages_go() {
     };
     // 用已经缓存好的 24.10.7 IB 确认 packages/ 这个位置是对的（IB 自己就在这里重建索引）
     let ib = toolchain::prepare(
+        Source::Immortalwrt,
         &cfg,
-        &iwrt_builder::meta::http::Http::new(&cfg.download_base),
+        &wrt_web_builder::meta::http::Http::new(&cfg.download_base),
         &runner,
         "24.10.7",
         "ath79",

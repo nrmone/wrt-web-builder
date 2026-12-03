@@ -92,9 +92,17 @@ try {
   clearSettingsRows()
   execSync(`rm -f ${LOG}`)
   const out = openSync(LOG, 'a')
-  const env = { ...process.env, IWRT_LISTEN: `127.0.0.1:${PORT}`, IWRT_DATA_DIR: DATA, RUST_LOG: 'info' }
+  // OWRT_DOWNLOAD_BASE 指到 discard 端口（9）：这条走查要**确定地**看到 OpenWrt 那侧
+  // 「测试连接 → 不通」，而不是取决于当时能不能出网。ImmortalWrt 那侧留默认，不在这条断言里。
+  const env = {
+    ...process.env,
+    IWRT_LISTEN: `127.0.0.1:${PORT}`,
+    IWRT_DATA_DIR: DATA,
+    OWRT_DOWNLOAD_BASE: 'http://127.0.0.1:9',
+    RUST_LOG: 'info',
+  }
   delete env.TMPDIR
-  server = spawn(process.env.IWRT_SERVER_CMD ?? './target/debug/iwrt-builder', { cwd: REPO, detached: true, stdio: ['ignore', out, out], env })
+  server = spawn(process.env.IWRT_SERVER_CMD ?? './target/debug/wrt-web-builder', { cwd: REPO, detached: true, stdio: ['ignore', out, out], env })
   server.unref()
   await waitHealth(60_000)
 
@@ -210,6 +218,44 @@ try {
     ? log(`测试连接给出分类与下一步（${code.trim()}：${fix.slice(0, 40)}…）`)
     : fail(`测试结果区不对：${code} / ${fix}`)
 
+  // ══ 6b. 下载源：只读回显 + 逐源测试连接 + 这里改不动 ══════════════
+  const gsrc = await apiFetch('/api/settings')
+  const srcs = gsrc.body?.sources ?? []
+  ok &= srcs.length === 2
+    && srcs.every((x) => x.read_only === true)
+    && srcs.map((x) => x.env_key).join(',') === 'IWRT_DOWNLOAD_BASE,OWRT_DOWNLOAD_BASE'
+    ? log(`sources[] 两个源、都标 read_only（${srcs.map((x) => `${x.label}=${x.base_url}`).join('、')}）`)
+    : fail(`sources[] 不对：${JSON.stringify(srcs)}`)
+
+  await page.getByTestId('settings-source-immortalwrt').waitFor({ timeout: 5_000 })
+  const owrtBase = await page.getByTestId('settings-source-openwrt-base').innerText()
+  ok &= owrtBase.includes('127.0.0.1:9')
+    ? log(`页面上按 .env 显示 OpenWrt 地址：${owrtBase}`)
+    : fail(`OpenWrt 地址没按 .env 显示：${owrtBase}`)
+  const iwrtOrigin = await page.getByTestId('settings-source-immortalwrt-origin').innerText()
+  ok &= iwrtOrigin.includes('内置默认')
+    ? log('ImmortalWrt 没配 .env → 标成「内置默认地址」（填错被回落时也走这条，不会看着像生效了）')
+    : fail(`来源标记不对：${iwrtOrigin}`)
+
+  // 逐源测试连接：连不上必须分类失败（永不 500），并把打的路径写出来
+  await page.getByTestId('settings-source-openwrt-test').click()
+  await page.getByTestId('settings-source-openwrt-result').waitFor({ timeout: 30_000 })
+  const srcResult = await page.getByTestId('settings-source-openwrt-result').innerText()
+  ok &= srcResult.includes('不通') && srcResult.includes('upstream_unreachable')
+    ? log(`OpenWrt 侧测试连接分类失败：${srcResult.replace(/\s+/g, ' ').slice(0, 90)}`)
+    : fail(`逐源测试连接结果不对：${srcResult}`)
+
+  // 想在设置页改源：后端明确拒绝（不是静默忽略），且生效地址不变
+  const badPut = await putSettings({ download_base: 'https://evil.example.invalid' })
+  const afterPut = await apiFetch('/api/settings')
+  const before = srcs.find((x) => x.source === 'immortalwrt')?.base_url
+  const now = (afterPut.body?.sources ?? []).find((x) => x.source === 'immortalwrt')?.base_url
+  ok &= badPut.status === 400
+    && String(badPut.body?.error?.message ?? '').includes('.env')
+    && now === before
+    ? log(`PUT 带 download_base → ${badPut.status}，文案指回 .env，生效地址仍是 ${now}`)
+    : fail(`这里改源没被拒：${badPut.status} ${JSON.stringify(badPut.body)}；地址 ${before} → ${now}`)
+
   // ══ 7. 构建在跑：锁定 + 后端 409 ═══════════════════════════════════
   // （SSH 指向哑 TCP：构建会卡在握手，制造可观察的 running 窗口，60 s 超时）
   const prep = await putSettings({ builder_mode: 'ssh', ssh_connect_timeout_secs: 60 })
@@ -217,7 +263,7 @@ try {
   const build = await apiFetch('/api/builds', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ version: '24.10.7', target: 'ath79', subtarget: 'generic', profile_key: '8dev_carambola2', packages: ['curl'] }),
+    body: JSON.stringify({ source: 'immortalwrt', version: '24.10.7', target: 'ath79', subtarget: 'generic', profile_key: '8dev_carambola2', packages: ['curl'] }),
   })
   const buildId = build.body?.id
   ok &= build.status === 201 && buildId ? log(`已受理一条会卡在 SSH 握手的构建 ${buildId}`) : fail(`POST /api/builds：${build.status} ${JSON.stringify(build.body)}`)
@@ -242,10 +288,10 @@ try {
   await shot(page, '13-settings-locked.png')
 
   // 收尾：解锁断言 + 把副本恢复成本机模式（副本是 /tmp 的，不必须，但保持可复查）
-  execSync(`pkill -x iwrt-builder || true`, { shell: '/bin/bash' })
+  execSync(`pkill -x wrt-web-builder || true`, { shell: '/bin/bash' })
   await sleep(1500)
   const out2 = openSync(LOG, 'a')
-  server = spawn(process.env.IWRT_SERVER_CMD ?? './target/debug/iwrt-builder', { cwd: REPO, detached: true, stdio: ['ignore', out2, out2], env: { ...env } })
+  server = spawn(process.env.IWRT_SERVER_CMD ?? './target/debug/wrt-web-builder', { cwd: REPO, detached: true, stdio: ['ignore', out2, out2], env: { ...env } })
   server.unref()
   await waitHealth(30_000)
   const rel = await apiFetch('/api/settings')
@@ -260,7 +306,7 @@ try {
 } finally {
   dumb?.close()
   await browser?.close().catch(() => {})
-  execSync('pkill -x iwrt-builder || true', { shell: '/bin/bash' })
+  execSync('pkill -x wrt-web-builder || true', { shell: '/bin/bash' })
 }
 
 const clean = report('13 设置页', problems)

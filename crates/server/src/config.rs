@@ -37,10 +37,91 @@ impl BuilderMode {
     }
 }
 
+/// 下载源。两个源**同时存在**：`.env` 里各有一个 base，界面上各有一个页面。
+///
+/// 为什么用固定短串（`immortalwrt` / `openwrt`）当标识，而不是拿 URL 当键：
+/// 换内网镜像时 URL 会变，但缓存与配方属于「哪个发行版」这件事不变。
+/// 拿 URL 当键的后果是 —— 你只是把下载站换成内网镜像，
+/// 页面却像换了个新源：机型与包索引全部重抓、`ib_cache` 里 120 MB 的组合全部重下一遍、
+/// 按源存的配方「凭空消失」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Source {
+    Immortalwrt,
+    Openwrt,
+}
+
+impl Source {
+    /// 全部源，顺序即页面 tab 的顺序。
+    pub const ALL: [Source; 2] = [Source::Immortalwrt, Source::Openwrt];
+
+    /// 进数据库 `source` 列、进 `ib_key` 前缀的稳定短串。
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Immortalwrt => "immortalwrt",
+            Self::Openwrt => "openwrt",
+        }
+    }
+
+    /// 面向用户的名字（页面 tab、日志、告警文案）。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Immortalwrt => "ImmortalWrt",
+            Self::Openwrt => "OpenWrt",
+        }
+    }
+
+    /// 读该源下载基址用的环境变量名。前缀不统一（IWRT_ / OWRT_）是刻意的：
+    /// `IWRT_*` 这套前缀已经在 Unraid 的 `.env` 与 compose 模板里用着，
+    /// 换前缀等于换部署契约，漏改一个就是「改了没反应」。
+    pub fn env_key(self) -> &'static str {
+        match self {
+            Self::Immortalwrt => "IWRT_DOWNLOAD_BASE",
+            Self::Openwrt => "OWRT_DOWNLOAD_BASE",
+        }
+    }
+
+    /// 代码默认值（**唯一**一份；compose 与 `.env.example` 只写注释、不再抄一份，
+    /// 抄了就会漂移：以前 `IWRT_DOWNLOAD_BASE` 的默认值在 compose 和代码里各写了一遍）。
+    pub fn default_base(self) -> &'static str {
+        match self {
+            Self::Immortalwrt => "https://downloads.immortalwrt.org",
+            Self::Openwrt => "https://downloads.openwrt.org",
+        }
+    }
+
+    /// 本次运行里该源实际生效的基址。
+    pub fn base_in(self, cfg: &Config) -> &str {
+        match self {
+            Self::Immortalwrt => &cfg.download_base,
+            Self::Openwrt => &cfg.openwrt_download_base,
+        }
+    }
+
+    /// 认 `immortalwrt` / `openwrt`（大小写无关），认不出回 `None`。
+    /// 接口的 `source` 参数走这个：写错要回 400 并列出可选值，
+    /// 而不是悄悄按某个源查 —— 两源并存时「查错站」是最难查的隐性故障。
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "immortalwrt" => Some(Self::Immortalwrt),
+            "openwrt" => Some(Self::Openwrt),
+            _ => None,
+        }
+    }
+
+    /// 给用户的可选值清单（400 文案里直接用，别让用户猜拼写）。
+    pub fn slugs_joined() -> String {
+        Self::ALL
+            .iter()
+            .map(|s| s.slug())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+}
+
 /// 运行期配置。
 ///
 /// **只有这些还来自环境变量**（见 README / .env.example）：
-/// `IWRT_LISTEN`、`IWRT_DATA_DIR`、`IWRT_DOWNLOAD_BASE`。
+/// `IWRT_LISTEN`、`IWRT_DATA_DIR`、`IWRT_DOWNLOAD_BASE`、`OWRT_DOWNLOAD_BASE`。
 /// 其余可调项（并发、缓存上限、保留个数、自动刷新、SSH…）已搬到 Web「设置」页，
 /// 落在 app.db 的 `settings` 表里，由 [`crate::settings::Runtime`] 在启动时读出来覆盖这里的默认值。
 /// 为什么必须能运行期改：`Config` 是启动快照，改库不改内存的话，
@@ -54,6 +135,9 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// ImmortalWrt 下载站根地址，末尾不带斜杠。换内网镜像只改这一项
     pub download_base: String,
+    /// OpenWrt 下载站根地址，末尾不带斜杠（读 `OWRT_DOWNLOAD_BASE`）。
+    /// 与 `download_base` 完全对称：**未设或空串 = 用代码默认**，没有任何「禁用某个源」的开关。
+    pub openwrt_download_base: String,
     /// 启动时是否自动抓取版本列表与 target 列表（现由设置页改）
     pub auto_refresh: bool,
     /// 后台定时刷新间隔（小时）（现由设置页改）
@@ -160,9 +244,8 @@ pub fn warn_retired_env() {
 
 impl Config {
     pub fn from_env() -> Self {
-        let base = env_str("IWRT_DOWNLOAD_BASE", "https://downloads.immortalwrt.org")
-            .trim_end_matches('/')
-            .to_string();
+        let base = normalized_base(Source::Immortalwrt);
+        let owrt_base = normalized_base(Source::Openwrt);
         let data_dir = PathBuf::from(env_str("IWRT_DATA_DIR", "data"));
 
         // 下面这些是**代码默认值**，不再从环境读；启动后会被 app.db settings 表里的值覆盖
@@ -171,6 +254,7 @@ impl Config {
             listen: env_str("IWRT_LISTEN", "0.0.0.0:8080"),
             data_dir,
             download_base: base,
+            openwrt_download_base: owrt_base,
             auto_refresh: defaults::AUTO_REFRESH,
             refresh_interval_hours: defaults::REFRESH_INTERVAL_HOURS,
             snapshots_ttl_hours: defaults::SNAPSHOT_TTL_HOURS,
@@ -204,7 +288,18 @@ impl Config {
     /// `/data/builder`、`/data/ib_cache`（体检的 `workdir_not_writable` / `ib_cache_not_writable`
     /// 会给出可直接抄的 mkdir/chown 命令）。
     pub fn derive_paths(&mut self) {
-        let d = self.data_dir.display().to_string();
+        let mut d = self.data_dir.display().to_string();
+        // 派生路径必须是绝对路径：`runner/local.rs` 把本机模式的子进程 cwd 固定在 `/`
+        // （契约是"调用方一律传绝对路径"）。不设 IWRT_DATA_DIR 时默认 `./data` 是相对的，
+        // 不绝对化的话子进程会在 `/` 下 mkdir，报一句莫名其妙的
+        // `mkdir: cannot create directory 'data': Permission denied`（e2e 11 抓到过）。
+        // 基准取服务进程自己的启动目录 —— 也就是"不设 env 时 data/ 长在哪"的直觉语义。
+        if !d.starts_with('/') {
+            if let Ok(cwd) = std::env::current_dir() {
+                let rel = d.strip_prefix("./").unwrap_or(&d);
+                d = format!("{}/{}", cwd.display(), rel);
+            }
+        }
         let d = d.trim_end_matches('/');
         self.workdir = format!("{d}/builder");
         self.ib_cache_dir = format!("{d}/ib_cache");
@@ -236,6 +331,64 @@ impl Config {
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("app.db")
     }
+
+    /// 该源生效的基址（等价于 [`Source::base_in`]，留这个是为了调用点读起来清楚）。
+    pub fn base_for(&self, source: Source) -> &str {
+        source.base_in(self)
+    }
+}
+
+/// 读某个源的下载基址并规范化：去空白 → 削掉末尾斜杠 → 基本合法性检查。
+///
+/// 为什么要检查而不只是 `trim_end_matches('/')`：以前协议写错（`http:/downloads.x`）、
+/// 多带一层路径、带了 query 都能启动，错误推迟到运行期才以 404 / 抓取失败的样子冒出来，
+/// 现场看起来像「官方站结构变了」。
+///
+/// 检查不过怎么办：**打 error 并回落到该源的代码默认**。
+/// 不回落的话，一个填错的 `OWRT_DOWNLOAD_BASE` 会让整个服务起不来 ——
+/// 而另一个源本来是好的。现象与代价讲清楚：回落后你会在启动日志里看到
+/// 那条 error（写明是哪个键、哪里不对、改用默认值），页面「设置」里显示的也是回落后的地址，
+/// 所以不存在「偷偷用了官方站还不知道」；日志里两个源的生效地址都会打出来。
+fn normalized_base(source: Source) -> String {
+    let raw = env_str(source.env_key(), source.default_base());
+    match validate_base(&raw) {
+        Ok(base) => base,
+        Err(why) => {
+            tracing::error!(
+                key = source.env_key(),
+                value = %raw,
+                reason = %why,
+                fallback = source.default_base(),
+                "下载基址不合法，已改用默认值（另一个源不受影响）",
+            );
+            source.default_base().to_string()
+        }
+    }
+}
+
+/// 返回规范化后的基址（无末尾斜杠），或说明哪里不合法。
+fn validate_base(raw: &str) -> Result<String, &'static str> {
+    let s = raw.trim().trim_end_matches('/');
+    if s.is_empty() {
+        return Err("空值");
+    }
+    // 只认 http/https：ftp/file 之类 reqwest 直接报错，而报错点在抓取现场，离配置很远
+    let (scheme, rest) = match s.split_once("://") {
+        Some(pair) => pair,
+        None => return Err("缺协议，需以 http:// 或 https:// 开头"),
+    };
+    if scheme != "http" && scheme != "https" {
+        return Err("协议只能是 http 或 https");
+    }
+    if rest.is_empty() {
+        return Err("协议后面没有主机名");
+    }
+    // query / fragment 一律不收：基址会被拼在路径前面（`base/releases/…`），
+    // 带 ?x=1 的结果是一个没人能看出错在哪的 URL
+    if rest.contains('?') || rest.contains('#') {
+        return Err("不能带 query（?）或片段（#）");
+    }
+    Ok(s.to_string())
 }
 
 #[cfg(test)]
@@ -261,15 +414,101 @@ mod tests {
         let _guard = env_guard();
         clear_retired_env();
         std::env::remove_var("IWRT_DATA_DIR");
+        std::env::remove_var("IWRT_DOWNLOAD_BASE");
+        std::env::remove_var("OWRT_DOWNLOAD_BASE");
         let c = Config::from_env();
         assert_eq!(c.listen, "0.0.0.0:8080");
         assert_eq!(c.download_base, "https://downloads.immortalwrt.org");
+        assert_eq!(c.openwrt_download_base, "https://downloads.openwrt.org");
         // 末尾斜杠必须被削掉，否则拼出来的 URL 会出现 //
         assert!(!c.download_base.ends_with('/'));
+        assert!(!c.openwrt_download_base.ends_with('/'));
         assert_eq!(c.builder_mode, BuilderMode::Local);
         assert_eq!(c.ssh.port, 22);
         assert_eq!(c.ssh.host, "");
         assert!(c.build_jobs.is_none());
+    }
+
+    /// 两个源的 env 行为必须**完全对称**（已定决策 5）：没设、设成空串、只设一个，
+    /// 结果都必须是「两个页面都可用、各自落在自己的官方站上」。
+    /// 不钉这条的后果：哪天有人拿空串当「禁用 OpenWrt」的开关，
+    /// 现象是「我明明清空了它，页面上怎么还在抓 downloads.openwrt.org」。
+    #[test]
+    fn both_bases_fall_back_to_code_defaults_the_same_way() {
+        let _guard = env_guard();
+        clear_retired_env();
+        for v in ["IWRT_DOWNLOAD_BASE", "OWRT_DOWNLOAD_BASE"] {
+            std::env::set_var(v, "");
+            let c = Config::from_env();
+            assert_eq!(c.download_base, Source::Immortalwrt.default_base(), "{v} 设为空串时 ImmortalWrt");
+            assert_eq!(c.openwrt_download_base, Source::Openwrt.default_base(), "{v} 设为空串时 OpenWrt");
+            std::env::remove_var(v);
+        }
+        // 只改一个源：另一个必须原样回落，不能被带着走
+        std::env::set_var("OWRT_DOWNLOAD_BASE", "https://mirror.invalid/openwrt/");
+        let c = Config::from_env();
+        assert_eq!(c.openwrt_download_base, "https://mirror.invalid/openwrt");
+        assert_eq!(c.download_base, Source::Immortalwrt.default_base());
+        assert_eq!(Source::Openwrt.base_in(&c), "https://mirror.invalid/openwrt");
+        assert_eq!(Source::Immortalwrt.base_in(&c), Source::Immortalwrt.default_base());
+        std::env::remove_var("OWRT_DOWNLOAD_BASE");
+    }
+
+    /// 填错的基址在启动时点名并回落，不带病启动：
+    /// 协议写错、带 query、带片段都会被 `validate_base` 挡下来。
+    #[test]
+    fn invalid_base_is_rejected_at_startup_not_at_fetch_time() {
+        let _guard = env_guard();
+        clear_retired_env();
+        for bad in [
+            "ftp://mirror.invalid",       // 协议不对
+            "mirror.invalid/openwrt",     // 缺协议
+            "https://",                   // 协议后面空的
+            "https://mirror.invalid/?x=1", // 带 query
+        ] {
+            std::env::set_var("OWRT_DOWNLOAD_BASE", bad);
+            let c = Config::from_env();
+            assert_eq!(
+                c.openwrt_download_base,
+                Source::Openwrt.default_base(),
+                "非法基址 {bad} 必须回落到默认值（并已在日志里点名）"
+            );
+        }
+        std::env::remove_var("OWRT_DOWNLOAD_BASE");
+    }
+
+    #[test]
+    fn source_slug_is_stable_and_label_is_user_facing() {
+        // slug 进 DB 与 ib_key，改名等于把所有缓存与配方判成新源
+        assert_eq!(Source::Immortalwrt.slug(), "immortalwrt");
+        assert_eq!(Source::Openwrt.slug(), "openwrt");
+        assert_eq!(Source::Openwrt.label(), "OpenWrt");
+        assert_eq!(Source::parse_strict(" OpenWrt "), Some(Source::Openwrt));
+        assert_eq!(Source::parse_strict("open wrt"), None);
+        assert_eq!(Source::parse_strict(""), None);
+        assert_eq!(Source::slugs_joined(), "immortalwrt | openwrt");
+        // 两个源的 env 键与默认值都成对存在
+        assert_eq!(Source::Immortalwrt.env_key(), "IWRT_DOWNLOAD_BASE");
+        assert_eq!(Source::Openwrt.env_key(), "OWRT_DOWNLOAD_BASE");
+    }
+
+    #[test]
+    fn derived_paths_are_absolute_even_when_data_dir_is_relative() {
+        // 本机模式的子进程 cwd 固定在 `/`（runner/local.rs），所以 workdir/ib_cache_dir
+        // 绝不能以相对形态出门：不设 IWRT_DATA_DIR（默认 ./data）或设成 ./data 都要绝对化。
+        let _guard = env_guard();
+        clear_retired_env();
+        std::env::remove_var("IWRT_DATA_DIR");
+        let c = Config::from_env();
+        assert!(c.workdir.starts_with('/'), "workdir 必须绝对：{}", c.workdir);
+        assert!(c.ib_cache_dir.starts_with('/'), "ib_cache_dir 必须绝对：{}", c.ib_cache_dir);
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(c.workdir, format!("{}/data/builder", cwd.display()));
+        assert_eq!(c.ib_cache_dir, format!("{}/data/ib_cache", cwd.display()));
+        // 显式相对 + 尾斜杠也一樣
+        std::env::set_var("IWRT_DATA_DIR", "./stuff/");
+        let c = Config::from_env();
+        assert_eq!(c.workdir, format!("{}/stuff/builder", cwd.display()));
     }
 
     #[test]
@@ -307,11 +546,13 @@ mod tests {
         assert_eq!(c.workdir, "/srv/wrt/builder");
         assert_eq!(c.ib_cache_dir, "/srv/wrt/ib_cache");
 
-        // 不设 IWRT_DATA_DIR：默认仍是相对的 data（容器外直接跑二进制的行为不变）
+        // 不设 IWRT_DATA_DIR：默认 data 是相对的，但派生路径必须绝对（见
+        // derived_paths_are_absolute… 那条：本机模式子进程 cwd 固定在 /）。
         std::env::remove_var("IWRT_DATA_DIR");
         let c = Config::from_env();
-        assert_eq!(c.workdir, "data/builder");
-        assert_eq!(c.ib_cache_dir, "data/ib_cache");
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(c.workdir, format!("{}/data/builder", cwd.display()));
+        assert_eq!(c.ib_cache_dir, format!("{}/data/ib_cache", cwd.display()));
     }
 
     #[test]

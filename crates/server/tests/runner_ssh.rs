@@ -6,7 +6,7 @@
 //! ```bash
 //! IWRT_SSH_HOST=builder.example IWRT_SSH_PORT=2223 \
 //! IWRT_SSH_USER=builder IWRT_SSH_PASSWORD='***' \
-//!   cargo test -p iwrt-builder --test runner_ssh -- --nocapture
+//!   cargo test -p wrt-web-builder --test runner_ssh -- --nocapture
 //! ```
 //!
 //! 只在构建机上写 `/opt/wrtbuilder/test/`，用完删掉。
@@ -14,9 +14,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use iwrt_builder::config::SshConfig;
-use iwrt_builder::runner::ssh::SshRunner;
-use iwrt_builder::runner::{ExecChunk, RunErrorKind, Runner, TransferProgress};
+use wrt_web_builder::config::SshConfig;
+use wrt_web_builder::runner::ssh::SshRunner;
+use wrt_web_builder::runner::{ExecChunk, RunErrorKind, Runner, TransferProgress};
 use sha2::{Digest, Sha256};
 
 const REMOTE_TEST_DIR: &str = "/opt/wrtbuilder/test";

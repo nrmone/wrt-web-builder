@@ -36,10 +36,10 @@ fi
 
 # 0. golden 必须是 render() 当前的产物：否则这里测的是旧脚本，白测
 note "0. golden 是否与 overlay::render 一致"
-if (cd "$REPO" && cargo test -q -p iwrt-builder --lib golden_file_matches_generated_script >/dev/null 2>&1); then
+if (cd "$REPO" && cargo test -q -p wrt-web-builder --lib golden_file_matches_generated_script >/dev/null 2>&1); then
   ok "golden 是最新的"
 else
-  bad "golden 与代码不一致 —— 先跑 BLESS=1 cargo test -p iwrt-builder 再来"
+  bad "golden 与代码不一致 —— 先跑 BLESS=1 cargo test -p wrt-web-builder 再来"
   exit 1
 fi
 GOLDEN="$REPO/crates/server/tests/golden/zzz-webbuilder.sh"

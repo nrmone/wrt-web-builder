@@ -19,7 +19,7 @@
  * （提示出现 → 预热回来 → 提示撤走）。真跑的证据：
  *   POST /api/packages/index?version=25.12.2&arch=mips_24kc → 201 {"cached":false,"count":10045}
  */
-import { BASE, focusShot, openPage, report, shot } from './helpers.mjs'
+import { BASE, SRC, focusShot, openPage, report, shot } from './helpers.mjs'
 
 const V_A = '25.12.2'
 const V_B = '24.10.7'
@@ -78,7 +78,7 @@ await pickDevice(V_A)
 }
 
 const apiDevice = await (
-  await page.request.get(`${BASE}/api/device?version=${V_A}&target=ath79&subtarget=generic&profile=${DEVICE}`)
+  await page.request.get(`${BASE}/api/device?source=${SRC}&version=${V_A}&target=ath79&subtarget=generic&profile=${DEVICE}`)
 ).json()
 
 {
@@ -337,7 +337,7 @@ async function addPackage(name) {
 
 /** 直接调接口，用来核对 UI 显示对不对（不是抄答案） */
 async function apiSearch(q) {
-  const url = `${BASE}/api/packages/search?version=${version}&target=ath79&subtarget=generic&q=${q}&limit=30`
+  const url = `${BASE}/api/packages/search?source=${SRC}&version=${version}&target=ath79&subtarget=generic&q=${q}&limit=30`
   const res = await page.request.get(url)
   if (!res.ok()) throw new Error(`${url} → HTTP ${res.status()}: ${await res.text()}`)
   return res.json()

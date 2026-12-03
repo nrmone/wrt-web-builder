@@ -10,7 +10,7 @@
  * "包文件本身不能用"（404 / 解不开 / 不是合法 ipk·apk）前端无从知道，
  * 那是构建期以 repo_* 事件行回来，页面回显在 e2e/08-build.mjs 里验。
  */
-import { BASE, openPage, report, shot } from './helpers.mjs'
+import { BASE, SRC, openPage, report, shot } from './helpers.mjs'
 
 // 第 7 步故意打一次 400，这条要让 helpers 放行
 const { browser, page, problems } = await openPage({ expectedFailures: [/api\/builds/ ] })
@@ -107,6 +107,7 @@ ok &= (await page.getByTestId('thirdparty-gate').getAttribute('data-blocked')) =
 // 与真后端对一遍：同一个 code/field，后端打回时错误才能挂回这个输入框
 const resp2 = await page.request.post(`${BASE}/api/builds`, {
   data: {
+    source: SRC,
     version: '25.12.2',
     target: 'ath79',
     subtarget: 'generic',
@@ -130,6 +131,7 @@ const badUrl = 'ftp://repo.example.com/tool_1.0_mips_24kc.apk'
 await page.getByTestId('tp-url-0').fill(badUrl) // 让页面上正好是同一份输入
 const resp = await page.request.post(`${BASE}/api/builds`, {
   data: {
+    source: SRC,
     version: '25.12.2',
     target: 'ath79',
     subtarget: 'generic',
@@ -194,6 +196,7 @@ ok &= (await page.getByTestId('thirdparty-refresh').getAttribute('aria-checked')
 // 后端得认这个字段：拿同一份带 thirdparty_refresh 的坏地址打一发，400 必须是地址错而不是“不认这个字段”
 const respRefresh = await page.request.post(`${BASE}/api/builds`, {
   data: {
+    source: SRC,
     version: '25.12.2',
     target: 'ath79',
     subtarget: 'generic',

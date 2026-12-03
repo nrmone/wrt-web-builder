@@ -19,6 +19,7 @@ import {
 } from '@/lib/artifacts'
 import { fmtBytes, fmtTime } from '@/lib/format'
 import { isRunning } from '@/lib/builds'
+import { SOURCE_LABEL, otherSource, type Source } from '@/lib/source'
 import { useApi } from '@/lib/useApi'
 
 /**
@@ -36,7 +37,13 @@ import { useApi } from '@/lib/useApi'
  * 5. `present=0` 且 `kind=other` 是常态（sha256sums、profiles.json、bom.cdx.json 这些中间文件
  *    本来就不在官方发布清单里），不是失败信号，文案要分开写。
  */
-export function ArtifactPanel({ buildId }: { buildId: string | null }) {
+/**
+ * `source` 是**这一页**的源，不是这条构建的源。两者不一致只有一种来路：
+ * 从 `?build=<id>` 链接（收藏、发给别人）进来时落到了另一页。
+ * 这里不隐藏也不跳转，只写清楚它是哪一源的构建 ——
+ * 产物文件本身照常可下载，藏起来只会让人以为链接坏了。
+ */
+export function ArtifactPanel({ source, buildId }: { source: Source; buildId: string | null }) {
   const detail = useApi<BuildDetail>(buildId ? `/builds/${buildId}` : '/builds', undefined, Boolean(buildId))
   const d = detail.data
   const running = isRunning(d?.status)
@@ -49,6 +56,7 @@ export function ArtifactPanel({ buildId }: { buildId: string | null }) {
     return () => clearInterval(t)
   }, [running, refresh])
 
+  const crossSource = Boolean(d && d.source && d.source !== source)
   const artifacts = useMemo(() => (d ? sortArtifacts(d.artifacts) : []), [d])
   const downloadable = artifacts.filter((a) => a.present).length
 
@@ -58,6 +66,12 @@ export function ArtifactPanel({ buildId }: { buildId: string | null }) {
         <div className="flex items-start justify-between gap-4">
           <div>
             <CardTitle className="text-base">10. 产物下载</CardTitle>
+            {crossSource ? (
+              <p className="text-xs text-[var(--warn)]" data-testid="artifact-cross-source">
+                这条构建属于 {SOURCE_LABEL[otherSource(source)]}，不是本页的 {SOURCE_LABEL[source]} —— 多半是从收藏的
+                ?build= 链接进来的。文件与下载链接照常可用。
+              </p>
+            ) : null}
             <CardDescription>
               下载完请自己对一下：<span className="font-mono">sha256sum 文件名</span> 应与下面这列一致。
               日常升级用 sysupgrade，救砖才用 factory / initramfs。

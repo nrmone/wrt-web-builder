@@ -17,15 +17,15 @@ use std::sync::Arc;
 use salvo::prelude::*;
 use serde_json::{json, Value};
 
-use iwrt_builder::api;
-use iwrt_builder::app::{set_app, App};
-use iwrt_builder::build::events::BusRegistry;
-use iwrt_builder::build::pipeline::SecretVault;
-use iwrt_builder::build::queue::Wakeup;
-use iwrt_builder::config::{BuilderMode, Config, SshConfig};
-use iwrt_builder::db;
-use iwrt_builder::meta::MetaService;
-use iwrt_builder::settings::Runtime;
+use wrt_web_builder::api;
+use wrt_web_builder::app::{set_app, App};
+use wrt_web_builder::build::events::BusRegistry;
+use wrt_web_builder::build::pipeline::SecretVault;
+use wrt_web_builder::build::queue::Wakeup;
+use wrt_web_builder::config::{BuilderMode, Config, SshConfig};
+use wrt_web_builder::db;
+use wrt_web_builder::meta::MetaService;
+use wrt_web_builder::settings::Runtime;
 
 const PW: &str = "TopS3cr3t-ssh";
 
@@ -34,6 +34,12 @@ async fn put(base: &str, body: Value) -> (reqwest::StatusCode, Value) {
     let status = r.status();
     let v: Value = r.json().await.unwrap_or_else(|_| json!({"_raw": "不是 JSON"}));
     (status, v)
+}
+
+async fn post_json(base: &str, path: &str, body: Value) -> (reqwest::StatusCode, Value) {
+    let r = reqwest::Client::new().post(format!("{base}{path}")).json(&body).send().await.expect("POST 失败");
+    let status = r.status();
+    (status, r.json().await.unwrap_or_else(|_| json!({ "_raw": "不是 JSON" })))
 }
 
 async fn get(base: &str, path: &str) -> (reqwest::StatusCode, String) {
@@ -49,6 +55,9 @@ async fn settings_api_defaults_patching_and_locking() {
         listen: "127.0.0.1:0".into(),
         data_dir: data_dir.clone(),
         download_base: "https://downloads.immortalwrt.org".into(),
+        // OpenWrt 源指向黑洞端口：这一文件的 source-test 断言要离线跑，
+        // 且"连不上"正是现场最常见的那条分支
+        openwrt_download_base: "http://127.0.0.1:9".into(),
         auto_refresh: true,
         refresh_interval_hours: 6,
         snapshots_ttl_hours: 24,
@@ -99,6 +108,38 @@ async fn settings_api_defaults_patching_and_locking() {
     // 范围与后果文案由后端 limits 回显（前端不硬编码，避免两边漂移）
     assert_eq!(s["limits"]["build_jobs"]["max"], 64);
     assert!(s["limits"]["keep_build_artifacts"]["hint"].as_str().unwrap().contains('0'), "设 0 的后果要写清楚");
+
+    // ── 1b. 两个下载源：只读回显 + 逐源测试连接 ──────────────────────
+    let srcs = s["sources"].as_array().unwrap().clone();
+    assert_eq!(srcs.len(), 2, "设置页要同时列出两个源：{srcs:?}");
+    assert_eq!(srcs[0]["source"], "immortalwrt");
+    assert_eq!(srcs[0]["label"], "ImmortalWrt");
+    assert_eq!(srcs[0]["env_key"], "IWRT_DOWNLOAD_BASE", "要告诉用户去哪儿改");
+    assert_eq!(srcs[0]["base_url"], cfg.download_base);
+    assert_eq!(srcs[1]["env_key"], "OWRT_DOWNLOAD_BASE");
+    assert_eq!(srcs[1]["base_url"], cfg.openwrt_download_base);
+    assert!(srcs.iter().all(|x| x["read_only"] == true), "两行都必须标成只读：{srcs:?}");
+    assert_eq!(srcs[1]["using_default"], false, "黑洞地址不等于内置默认，界面要显示「来自 .env」：{:#?}", srcs[1]);
+
+    // 测连接：source 乱填 → 400（和别的接口同一口径），带可选值
+    let (status, body) = post_json(&base, "/api/settings/source-test", json!({ "source": "debian" })).await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["detail"]["allowed"], json!(["immortalwrt", "openwrt"]), "{body}");
+
+    // 连不上**不能 500**：现场最常见的原因是镜像站挂了 / 没出网，
+    // 前端要按 code 给方向（换 .env 里的地址、或先别改），而不是弹"服务器错误"
+    let (status, body) = post_json(&base, "/api/settings/source-test", json!({ "source": "openwrt" })).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "测连不上也应是 200 + ok:false：{body}");
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["code"], "upstream_unreachable", "{body}");
+    assert_eq!(body["base_url"], cfg.openwrt_download_base, "要回显它实际测的是哪个地址：{body}");
+
+    // 想从设置里改下载源 → 明确拒绝（静默忽略会让人以为改动生效了）
+    let (status, body) = put(&base, json!({ "download_base": "https://mirror.invalid" })).await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains(".env"), "要指出去哪儿改：{body}");
+    let (_, raw) = get(&base, "/api/settings").await;
+    assert!(raw.contains(&cfg.download_base), "拒绝之后原地址不能被改动：{raw}");
 
     // ── 2. PUT 改 build_jobs → GET 与内存快照都立刻可见 ──────────────────
     let (status, body) = put(&base, json!({"build_jobs": 3})).await;

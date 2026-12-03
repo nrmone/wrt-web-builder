@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useReducer,
 
 import { DEFAULT_SPEC, type BuildSpec } from '@/api/types'
 import { clearDraft, loadDraft, saveDraft, type Draft } from '@/lib/draft'
+import type { Source } from '@/lib/source'
 
 type Action =
   | { type: 'patch'; patch: Partial<BuildSpec> }
@@ -43,9 +44,10 @@ interface SpecContextValue {
 
 const SpecContext = createContext<SpecContextValue | null>(null)
 
-export function SpecProvider({ children }: { children: ReactNode }) {
-  // 草稿只在挂载时读一次（useState 的惰性初始化刚好够用，不需要在渲染里碰 ref）
-  const [boot] = useState<Draft | null>(() => loadDraft())
+export function SpecProvider({ source, children }: { source: Source; children: ReactNode }) {
+  // 草稿只在挂载时读一次（useState 的惰性初始化刚好够用，不需要在渲染里碰 ref）。
+  // `source` 决定读哪一份：两页各自有草稿，切页不会把另一源的表单搬过来。
+  const [boot] = useState<Draft | null>(() => loadDraft(source))
   const [spec, dispatch] = useReducer(reducer, boot?.spec ?? DEFAULT_SPEC)
   const [draftSavedAt, setDraftSavedAt] = useState<number | null>(boot?.savedAt ?? null)
   const firstRun = useRef(true)
@@ -56,17 +58,17 @@ export function SpecProvider({ children }: { children: ReactNode }) {
       firstRun.current = false
       return
     }
-    setDraftSavedAt(saveDraft(spec))
-  }, [spec])
+    setDraftSavedAt(saveDraft(source, spec))
+  }, [spec, source])
 
   const patch = useCallback((p: Partial<BuildSpec>) => dispatch({ type: 'patch', patch: p }), [])
   const selectVersion = useCallback((version: string) => dispatch({ type: 'selectVersion', version }), [])
   const replace = useCallback((s: BuildSpec) => dispatch({ type: 'replace', spec: s }), [])
   const clearDraftLocal = useCallback(() => {
-    clearDraft()
+    clearDraft(source)
     setDraftSavedAt(null)
     dispatch({ type: 'replace', spec: DEFAULT_SPEC })
-  }, [])
+  }, [source])
 
   const value = useMemo(
     () => ({ spec, patch, selectVersion, replace, draftSavedAt, clearDraftLocal }),

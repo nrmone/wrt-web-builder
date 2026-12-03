@@ -267,7 +267,7 @@ pub fn render(spec: &BuildSpec, root_pw_hash: Option<&str>) -> Overlay {
     let mut push = |block: &'static str, text: String| blocks.push((block, text));
 
     let header = "#!/bin/sh\n\
-         # 由 ImmortalWrt-web-builder 生成；首次开机执行一次，返回 0 后由 base-files 自动删除。\n\
+         # 由 wrt-web-builder 生成；首次开机执行一次，返回 0 后由 base-files 自动删除。\n\
          # 本文件被 /etc/init.d/boot 用 \". ./zzz-webbuilder\" 载入，不要依赖 $0，也不要在这里 set -e。\n";
 
     // ---- 主机名 ----

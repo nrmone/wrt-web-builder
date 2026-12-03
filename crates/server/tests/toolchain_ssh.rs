@@ -7,18 +7,18 @@
 //! ```bash
 //! IWRT_SSH_HOST=builder.example IWRT_SSH_PORT=2223 \
 //! IWRT_SSH_USER=builder IWRT_SSH_PASSWORD='***' \
-//!   cargo test -p iwrt-builder --test toolchain_ssh -- --nocapture --test-threads=1
+//!   cargo test -p wrt-web-builder --test toolchain_ssh -- --nocapture --test-threads=1
 //! ```
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use iwrt_builder::build::toolchain::{self, ToolError};
-use iwrt_builder::build::{CollectProgress, Level};
-use iwrt_builder::config::{Config, SshConfig};
-use iwrt_builder::meta::http::Http;
-use iwrt_builder::runner::ssh::SshRunner;
-use iwrt_builder::runner::{human_bytes, Runner};
+use wrt_web_builder::build::toolchain::{self, ToolError};
+use wrt_web_builder::build::{CollectProgress, Level};
+use wrt_web_builder::config::{Config, Source, SshConfig};
+use wrt_web_builder::meta::http::Http;
+use wrt_web_builder::runner::ssh::SshRunner;
+use wrt_web_builder::runner::{human_bytes, Runner};
 
 fn env_cfg() -> Option<(Config, SshRunner)> {
     let password = std::env::var("IWRT_SSH_PASSWORD")
@@ -32,13 +32,15 @@ fn env_cfg() -> Option<(Config, SshRunner)> {
         data_dir: PathBuf::from("/tmp/iwrt-toolchain-test"),
         download_base: std::env::var("IWRT_DOWNLOAD_BASE")
             .unwrap_or_else(|_| "https://downloads.immortalwrt.org".into()),
+        openwrt_download_base: std::env::var("OWRT_DOWNLOAD_BASE")
+            .unwrap_or_else(|_| "https://downloads.openwrt.org".into()),
         auto_refresh: false,
         refresh_interval_hours: 6,
         snapshots_ttl_hours: 24,
         keep_build_artifacts: 10,
         ib_max_gb: 20,
         repo_cache_max_gb: 2,
-        builder_mode: iwrt_builder::config::BuilderMode::Ssh,
+        builder_mode: wrt_web_builder::config::BuilderMode::Ssh,
         workdir: "/opt/wrtbuilder".into(),
         ib_cache_dir: "/opt/wrtbuilder/ib".into(),
         build_jobs: None,
@@ -77,7 +79,7 @@ async fn prepares_2410_then_reuses_cache() {
     // ---- 第一次：可能要真下载（实测最慢 ~440s） ----
     let first = CollectProgress::default();
     let t0 = Instant::now();
-    let ib = toolchain::prepare(&cfg, &http, &runner, "24.10.7", "ath79", "generic", &first)
+    let ib = toolchain::prepare(Source::Immortalwrt, &cfg, &http, &runner, "24.10.7", "ath79", "generic", &first)
         .await
         .expect("工具链准备应当成功");
     let cold = t0.elapsed();
@@ -119,7 +121,7 @@ async fn prepares_2410_then_reuses_cache() {
     // ---- 第二次：必须命中缓存，不下载不解压 ----
     let second = CollectProgress::default();
     let t1 = Instant::now();
-    let ib2 = toolchain::prepare(&cfg, &http, &runner, "24.10.7", "ath79", "generic", &second)
+    let ib2 = toolchain::prepare(Source::Immortalwrt, &cfg, &http, &runner, "24.10.7", "ath79", "generic", &second)
         .await
         .expect("第二次准备应当成功");
     let warm = t1.elapsed();
@@ -183,13 +185,13 @@ async fn cold_download_reports_mb_percent_then_second_call_reuses() {
     let dir = format!(
         "{}/{}",
         cfg.ib_cache_dir,
-        toolchain::ib_key("25.12.2", "ath79", "generic")
+        toolchain::ib_key(Source::Immortalwrt, "25.12.2", "ath79", "generic")
     );
     runner.rm_rf(&dir, &cfg.workdir).await.unwrap();
 
     let first = CollectProgress::default();
     let t0 = Instant::now();
-    let ib = toolchain::prepare(&cfg, &http, &runner, "25.12.2", "ath79", "generic", &first)
+    let ib = toolchain::prepare(Source::Immortalwrt, &cfg, &http, &runner, "25.12.2", "ath79", "generic", &first)
         .await
         .expect("25.12.2 工具链准备应当成功");
     assert!(!ib.reused, "刚删掉缓存，这次必须是真下载");
@@ -231,7 +233,7 @@ async fn cold_download_reports_mb_percent_then_second_call_reuses() {
     // 同组合第二次：命中缓存
     let second = CollectProgress::default();
     let t1 = Instant::now();
-    let ib2 = toolchain::prepare(&cfg, &http, &runner, "25.12.2", "ath79", "generic", &second)
+    let ib2 = toolchain::prepare(Source::Immortalwrt, &cfg, &http, &runner, "25.12.2", "ath79", "generic", &second)
         .await
         .unwrap();
     assert!(ib2.reused && ib2.root == ib.root);
@@ -309,6 +311,7 @@ async fn missing_version_reports_the_official_url() {
     let http = Http::new(&cfg.download_base);
     let progress = CollectProgress::default();
     let err = toolchain::prepare(
+        Source::Immortalwrt,
         &cfg, &http, &runner, "99.99.9", "ath79", "generic", &progress,
     )
     .await
@@ -350,6 +353,7 @@ async fn warn_level_used_when_cache_points_at_another_package() {
     let progress = CollectProgress::default();
     // 先正常准备一次，再把标记里的 sha256 改成别的值，模拟"官方换了包"
     let ib = toolchain::prepare(
+        Source::Immortalwrt,
         &cfg, &http, &runner, "24.10.7", "ath79", "generic", &progress,
     )
     .await
@@ -367,7 +371,8 @@ async fn warn_level_used_when_cache_points_at_another_package() {
 
     let again = CollectProgress::default();
     let t = Instant::now();
-    let ib2 = toolchain::prepare(&cfg, &http, &runner, "24.10.7", "ath79", "generic", &again)
+    let ib2 = toolchain::prepare(Source::Immortalwrt,
+&cfg, &http, &runner, "24.10.7", "ath79", "generic", &again)
         .await
         .unwrap();
     assert!(!ib2.reused, "标记里的 sha256 被改过，必须当作缓存失效重下");

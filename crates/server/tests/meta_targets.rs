@@ -7,8 +7,9 @@
 
 use rusqlite::params;
 
-use iwrt_builder::db::{self, now_ts};
-use iwrt_builder::meta::targets::store_subtargets;
+use wrt_web_builder::config::Source;
+use wrt_web_builder::db::{self, now_ts};
+use wrt_web_builder::meta::targets::store_subtargets;
 
 const VER: &str = "25.12.2";
 
@@ -58,7 +59,7 @@ async fn refresh_derives_arch_from_loaded_devices() {
         }
     }
 
-    store_subtargets(&*db.lock().await, VER, &ath79_pairs(), ts).expect("写入失败");
+    store_subtargets(&*db.lock().await, Source::Immortalwrt, VER, &ath79_pairs(), ts).expect("写入失败");
 
     let got = rows(&db).await;
     assert_eq!(
@@ -87,9 +88,9 @@ async fn second_refresh_does_not_wipe_arch() {
         .unwrap();
     }
 
-    store_subtargets(&*db.lock().await, VER, &ath79_pairs(), ts).expect("第一次写入失败");
+    store_subtargets(&*db.lock().await, Source::Immortalwrt, VER, &ath79_pairs(), ts).expect("第一次写入失败");
     // 真实触发路径：用户在前端点"刷新 target 列表"。原实现在这里把 arch 抹回 NULL。
-    store_subtargets(&*db.lock().await, VER, &ath79_pairs(), ts + 3600).expect("第二次写入失败");
+    store_subtargets(&*db.lock().await, Source::Immortalwrt, VER, &ath79_pairs(), ts + 3600).expect("第二次写入失败");
 
     let got = rows(&db).await;
     assert_eq!(
@@ -115,7 +116,7 @@ async fn refresh_only_touches_its_own_version() {
         .unwrap();
     }
 
-    store_subtargets(&*db.lock().await, VER, &ath79_pairs(), ts).expect("写入失败");
+    store_subtargets(&*db.lock().await, Source::Immortalwrt, VER, &ath79_pairs(), ts).expect("写入失败");
 
     let other = {
         let c = db.lock().await;
@@ -131,4 +132,47 @@ async fn refresh_only_touches_its_own_version() {
         (Some("mips_24kc".to_string()), Some(360)),
         "刷 25.12.2 不能顺手把 24.10.7 的行也清了"
     );
+}
+
+/// 同一版本号在两个源**各自有一份**（24.10.7 两边都有，实测 target 数还不同：
+/// OpenWrt ath79 有 372 个机型、ImmortalWrt 360 个）。
+/// 刷一个源的列表绝不能删掉另一源同版本的行 —— 删掉的直接后果是另一页的
+/// 包搜索找不到 arch（`arch_for` 读的就是这行），报"没有 arch 信息"。
+#[tokio::test]
+async fn refresh_only_touches_its_own_source() {
+    let db = db::open_memory().expect("内存库");
+    let ts = now_ts();
+    {
+        let c = db.lock().await;
+        c.execute(
+            "INSERT INTO meta_targets(source,version,target,subtarget,arch_packages,profile_count,fetched_at)
+             VALUES('openwrt',?1,'ath79','generic','mips_24kc',372,?2)",
+            params![VER, ts],
+        )
+        .unwrap();
+    }
+
+    store_subtargets(&*db.lock().await, Source::Immortalwrt, VER, &ath79_pairs(), ts).expect("写入失败");
+
+    let owrt = {
+        let c = db.lock().await;
+        c.query_row(
+            "SELECT arch_packages, profile_count FROM meta_targets WHERE source='openwrt' AND version=?1",
+            params![VER],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(owrt, (Some("mips_24kc".to_string()), Some(372)), "另一源同版本的行被删了/被改写了");
+
+    let mine: i64 = {
+        let c = db.lock().await;
+        c.query_row(
+            "SELECT COUNT(*) FROM meta_targets WHERE source='immortalwrt' AND version=?1",
+            params![VER],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(mine, 2, "本源的两行该写进去");
 }

@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { fromNow } from '@/lib/format'
 import { staleInfo } from '@/lib/meta'
+import { SOURCE_LABEL, type Source } from '@/lib/source'
 import { useApi } from '@/lib/useApi'
 import { useSpec } from '@/state/spec'
 
@@ -18,11 +19,14 @@ type Notice = { level: 'ok' | 'warn' | 'error'; text: string } | null
  *
  * 两条后端约定要在这里落地：
  * - `GET /api/versions` 最多 3 条（snapshots + 最新两个系列的最新补丁版）；
- * - 同一时刻只允许一个刷新在跑，重复触发返回 409（docs/api.md §2）。
+ * - 同一时刻只允许一个刷新在跑（**两个源共用一把锁**），重复触发返回 409（docs/api.md §2）。
+ *
+ * `source` 必须由这一页给出：两边版本号一模一样（都有 24.10.7 / 25.12.2），
+ * 不带源就分不清这条版本是哪一站的，切页时会出现"版本下拉没变、机型列表却空了"。
  */
-export function VersionPicker() {
+export function VersionPicker({ source }: { source: Source }) {
   const { spec, selectVersion } = useSpec()
-  const versions = useApi<VersionsResponse>('/versions')
+  const versions = useApi<VersionsResponse>('/versions', { source })
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState<Notice>(null)
 
@@ -30,7 +34,7 @@ export function VersionPicker() {
     setBusy(true)
     setNotice(null)
     try {
-      const res = await api.post<RefreshVersionsResponse>('/refresh', undefined, { scope: 'versions' })
+      const res = await api.post<RefreshVersionsResponse>('/refresh', undefined, { scope: 'versions', source })
       versions.refresh()
       setNotice({ level: 'ok', text: `元数据已刷新，共 ${res.count} 个版本` })
     } catch (err) {
@@ -49,7 +53,9 @@ export function VersionPicker() {
     <Card data-testid="version-card">
       <CardHeader>
         <CardTitle>1. 选择版本</CardTitle>
-        <CardDescription>snapshots 与最新两个系列的最新补丁版；数据全部来自官方目录，本工具不自建版本表。</CardDescription>
+        <CardDescription>
+          snapshots 与最新两个系列的最新补丁版；数据全部来自 {SOURCE_LABEL[source]} 官方目录，本工具不自建版本表。
+        </CardDescription>
         <CardAction className="flex items-center gap-2">
           <span className="text-xs text-muted-foreground" data-testid="meta-fetched-at">
             {versions.loading ? '读取元数据状态…' : `数据抓于 ${fromNow(latestFetchedAt(versions.data?.versions))}`}
@@ -88,7 +94,11 @@ export function VersionPicker() {
         </div>
 
         {!versions.loading && !versions.error && versions.data && versions.data.versions.length === 0 ? (
-          <p className="text-sm text-muted-foreground">版本列表为空，点上方"刷新元数据"重取。</p>
+          // testid：双源走查要能断言"另一页还没刷新时是空的"，
+          // 而不是把 ImmortalWrt 的版本条显示过来（两页版本号完全相同，看不出来）。
+          <p className="text-sm text-muted-foreground" data-testid="versions-empty">
+            这一页还没有该源的版本，点上方"刷新元数据"重取。
+          </p>
         ) : null}
 
         <p className="text-sm text-muted-foreground">

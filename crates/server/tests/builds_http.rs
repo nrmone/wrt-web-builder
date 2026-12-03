@@ -4,6 +4,7 @@
 //! 真跑一次构建属于 `pipeline_ssh.rs` 与端到端（task-2.9）。
 //!
 //! 刻意验了四件容易出事的事：
+//! 0. `source` 是必填的：不带或不认识都直接 400（不给默认源，否则会静默构建另一源的固件）；
 //! 1. 校验不过的请求要给出**按字段的问题清单**，而不是"参数错误"；
 //! 2. 提交成功的构建，库里那份 `spec_json` **不能有明文口令**（成功标准 7 的入口就在这里）；
 //! 3. 产物下载的 400/404/409/200 四种结果要分得清，且带 `../` 的产物名进不去路径；
@@ -16,21 +17,22 @@ use std::sync::Arc;
 use salvo::prelude::*;
 use serde_json::{json, Value};
 
-use iwrt_builder::api;
-use iwrt_builder::app::{set_app, App};
-use iwrt_builder::build::events::BusRegistry;
-use iwrt_builder::build::pipeline::SecretVault;
-use iwrt_builder::build::queue::Wakeup;
-use iwrt_builder::config::{Config, SshConfig};
-use iwrt_builder::db;
-use iwrt_builder::meta::MetaService;
-use iwrt_builder::settings::Runtime;
+use wrt_web_builder::api;
+use wrt_web_builder::app::{set_app, App};
+use wrt_web_builder::build::events::BusRegistry;
+use wrt_web_builder::build::pipeline::SecretVault;
+use wrt_web_builder::build::queue::Wakeup;
+use wrt_web_builder::config::{Config, SshConfig};
+use wrt_web_builder::db;
+use wrt_web_builder::meta::MetaService;
+use wrt_web_builder::settings::Runtime;
 
 const ID: &str = "24.10.7";
 const ROOT_PW: &str = "Adm$in'Pw`1";
 
 fn spec_body() -> Value {
     json!({
+        "source": "immortalwrt",
         "version": ID,
         "target": "ath79",
         "subtarget": "generic",
@@ -65,13 +67,14 @@ async fn builds_api_validates_enqueues_and_serves_artifacts() {
         listen: "127.0.0.1:0".into(),
         data_dir: data_dir.clone(),
         download_base: "https://downloads.immortalwrt.org".into(),
+        openwrt_download_base: "https://downloads.openwrt.org".into(),
         auto_refresh: false,
         refresh_interval_hours: 6,
         snapshots_ttl_hours: 24,
         keep_build_artifacts: 10,
         ib_max_gb: 20,
         repo_cache_max_gb: 2,
-        builder_mode: iwrt_builder::config::BuilderMode::Ssh,
+        builder_mode: wrt_web_builder::config::BuilderMode::Ssh,
         workdir: "/opt/wrtbuilder".into(),
         ib_cache_dir: "/opt/wrtbuilder/ib".into(),
         build_jobs: None,
@@ -105,7 +108,19 @@ async fn builds_api_validates_enqueues_and_serves_artifacts() {
     let base = format!("http://{addr}");
 
     // ── 1. 校验：一次给出全部问题，按字段 ──────────────────────────
+    // ── 0. source 必填 ────────────────────────────────────────────
+    // 不给默认源是刻意的：默认值会让"在 OpenWrt 页点了构建、实际下载了 ImmortalWrt"
+    // 变成一次**成功**的构建，事后只能从产物名前缀反推。
     let (status, body) = post(&base, json!({})).await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_request");
+    assert!(body["error"]["message"].as_str().unwrap().contains("source"), "缺 source 要明说：{body}");
+
+    let (status, body) = post(&base, json!({ "source": "debian" })).await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["detail"]["allowed"], json!(["immortalwrt", "openwrt"]), "错误要带可选值：{body}");
+
+    let (status, body) = post(&base, json!({ "source": "immortalwrt" })).await;
     assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"]["code"], "invalid_request");
     let codes: Vec<&str> = body["error"]["detail"]["errors"]
@@ -142,8 +157,8 @@ async fn builds_api_validates_enqueues_and_serves_artifacts() {
     {
         let g = d.lock().await;
         g.execute(
-            "INSERT INTO meta_devices (version,target,subtarget,profile_key,model,vendor,default_packages,images,fetched_at)
-             VALUES (?1,'ath79','generic','8dev_carambola2','Carambola2 8dev','8dev','[\"luci-light\",\"wpad-openssl\"]','[]',1)",
+            "INSERT INTO meta_devices (source,version,target,subtarget,profile_key,model,vendor,default_packages,images,fetched_at)
+             VALUES ('immortalwrt',?1,'ath79','generic','8dev_carambola2','Carambola2 8dev','8dev','[\"luci-light\",\"wpad-openssl\"]','[]',1)",
             rusqlite::params![ID],
         )
         .unwrap();
@@ -172,8 +187,12 @@ async fn builds_api_validates_enqueues_and_serves_artifacts() {
     }
 
     // ── 4. 列表与详情 ─────────────────────────────────────────────
-    let (status, ctype, text) = get(&base, "/api/builds").await;
-    assert_eq!(status, reqwest::StatusCode::OK);
+    // 列表也必须带 source：漏了就 400，而不是把两个源的构建混在一起返回
+    let (status, _, text) = get(&base, "/api/builds").await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "不带 source 的列表该 400：{text}");
+
+    let (status, ctype, text) = get(&base, "/api/builds?source=immortalwrt").await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{text}");
     assert!(ctype.starts_with("application/json"));
     let list: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(list["count"], 1);
@@ -181,10 +200,12 @@ async fn builds_api_validates_enqueues_and_serves_artifacts() {
     assert_eq!(list["builds"][0]["queue_position"], 1, "排队名次要在列表里就能显示");
     assert_eq!(list["queue"]["queued"][0]["id"], id.as_str());
     assert!(list["builds"][0].get("err_text").is_some(), "失败原因字段要一直在（现在是 null）");
+    assert_eq!(list["source"], "immortalwrt", "列表要说明这是哪一源的构建");
 
     let (status, _, text) = get(&base, &format!("/api/builds/{id}")).await;
     assert_eq!(status, reqwest::StatusCode::OK, "{text}");
     let detail: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(detail["source"], "immortalwrt", "详情也要带 source，另一页才知道这条不是自己的");
     assert_eq!(detail["status"], "queued");
     assert_eq!(detail["spec"]["pppoe"]["username"], "isp-user");
     assert_eq!(detail["spec"]["pppoe"]["password"], "", "详情接口也不能回吐明文口令：{detail}");
@@ -250,7 +271,7 @@ async fn builds_api_validates_enqueues_and_serves_artifacts() {
     assert_eq!(sha256_of(&bytes), sha);
 
     // ── 6. P1 接口没被顶掉 ────────────────────────────────────────
-    for p in ["/api/health", "/api/recipes", "/api/versions"] {
+    for p in ["/api/health", "/api/recipes?source=immortalwrt", "/api/versions?source=immortalwrt"] {
         let (status, ctype, text) = get(&base, p).await;
         assert_eq!(status, reqwest::StatusCode::OK, "{p} 被顶掉了：{text}");
         assert!(ctype.starts_with("application/json"), "{p} → {ctype}");

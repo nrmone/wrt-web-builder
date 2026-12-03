@@ -6,9 +6,12 @@ import type { DeviceListItem, DevicesResponse } from '@/api/types'
 import { Button } from '@/components/ui/button'
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '@/components/ui/command'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import type { Source } from '@/lib/source'
 import { useDebounced } from '@/lib/useDebounced'
 
 interface Props {
+  /** 哪一页在查：候选机型必须只来自这一页对应的源 */
+  source: Source
   version: string
   /** 三入口的差别只在于给后端的过滤条件不同，选中结果都写回同一份 spec */
   target?: string
@@ -34,6 +37,7 @@ interface Props {
  * - 首次查某个 subtarget 会现抓 profiles.json，可能要几秒。
  */
 export function DeviceCombobox({
+  source,
   version,
   target,
   subtarget,
@@ -69,7 +73,7 @@ export function DeviceCombobox({
     api
       .get<DevicesResponse>(
         '/devices',
-        { version, target: target || undefined, subtarget: subtarget || undefined, vendor: vendor || undefined, q: debounced || undefined, limit: debounced ? 50 : 200 },
+        { source, version, target: target || undefined, subtarget: subtarget || undefined, vendor: vendor || undefined, q: debounced || undefined, limit: debounced ? 50 : 200 },
         ctrl.signal,
       )
       .then((res) => {
@@ -88,14 +92,14 @@ export function DeviceCombobox({
         if (!ctrl.signal.aborted) setLoading(false)
       })
     return () => ctrl.abort()
-  }, [ready, version, target, subtarget, vendor, debounced])
+  }, [ready, source, version, target, subtarget, vendor, debounced])
 
   // 换了入口条件（target/子目标/厂商）就丢掉上一个条件下的结果，避免"看着像没刷新"
   useEffect(() => {
     setItems([])
     setTotal(null)
     setError(null)
-  }, [target, subtarget, vendor])
+  }, [source, target, subtarget, vendor])
 
   return (
     <div className="space-y-1.5">

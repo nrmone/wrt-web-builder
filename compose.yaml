@@ -1,4 +1,4 @@
-# ImmortalWrt 固件构建工具 —— 部署
+# WRT 固件构建工具 —— 部署
 #
 # 结论：默认就在本容器构建，**一个容器就够** —— 前端、后端、SQLite、构建引擎都在
 # 这个镜像里，`make image` 就在本容器跑，不需要第二台构建机。
@@ -12,15 +12,15 @@
 # 机器相关的两项也在 .env 里：IWRT_DATA_HOST（数据目录在宿主机上的位置）、
 # IWRT_WEB_PORT（发布端口，Unraid 上要避开它自己占的 8080）。
 
-name: iwrt-web-builder
+name: wrt-web-builder
 
 services:
-  iwrt-web-builder:
+  wrt-web-builder:
     build:
       context: .
       dockerfile: Dockerfile
-    image: iwrt-web-builder:0.2.0
-    container_name: iwrt-web-builder
+    image: wrt-web-builder:0.2.0
+    container_name: wrt-web-builder
     restart: unless-stopped
     ports:
       # 宿主机相关项：换端口只改 .env 的 IWRT_WEB_PORT，不要改这里（改了会在下次
@@ -70,8 +70,13 @@ services:
       # IWRT_AUTO_REFRESH / IWRT_REFRESH_HOURS / IWRT_SNAPSHOT_TTL_HOURS /
       # IWRT_KEEP_BUILD_ARTIFACTS 写了不生效，启动日志会逐条点名后忽略。
       #
-      # 换内网镜像源只改下面这一项；用自签证书还要把 CA 放进运行镜像的信任库，见 README
-      IWRT_DOWNLOAD_BASE: ${IWRT_DOWNLOAD_BASE:-https://downloads.immortalwrt.org}
+      # ── 两个下载源 ──
+      # 这里只做「透传」，不抄默认值：默认地址只写在代码里（config.rs 的 Source::default_base），
+      # 以前把 https://downloads.immortalwrt.org 在 compose 和代码里各写了一遍，两边会漂移。
+      # 空的 = 未设 = 用该源的官方默认；两个源没有「禁用开关」这回事。
+      # 用自签证书还要把 CA 放进运行镜像的信任库，见 README「换内网镜像源」。
+      IWRT_DOWNLOAD_BASE: ${IWRT_DOWNLOAD_BASE:-}
+      OWRT_DOWNLOAD_BASE: ${OWRT_DOWNLOAD_BASE:-}
 
       # 日志级别（tracing env-filter 语法）。排查构建问题时用 debug
       RUST_LOG: ${RUST_LOG:-info,reqwest=warn,hyper=warn}

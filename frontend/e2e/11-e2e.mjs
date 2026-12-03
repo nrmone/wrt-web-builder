@@ -23,7 +23,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { BASE, focusShot, openPage, report, shot } from './helpers.mjs'
 
 const REPO = process.env.IWRT_REPO ?? '/workspace/ImmortalWrt-web-builder'
-const SERVER_CMD = process.env.IWRT_SERVER_CMD ?? './target/debug/iwrt-builder'
+const SERVER_CMD = process.env.IWRT_SERVER_CMD ?? './target/debug/wrt-web-builder'
 const API = process.env.E2E_API ?? 'http://127.0.0.1:8080'
 const SERVER_LOG = '/tmp/iwrt-server-e2e11.log'
 const WORK_DIR = '/tmp/iwrt-e2e11'
@@ -61,7 +61,7 @@ async function waitHealth(timeout) {
 }
 
 function serverPid() {
-  const out = execSync('pgrep -x iwrt-builder || true', { encoding: 'utf8' }).trim().split('\n').filter(Boolean)
+  const out = execSync('pgrep -x wrt-web-builder || true', { encoding: 'utf8' }).trim().split('\n').filter(Boolean)
   const alive = out.filter((p) => {
     try {
       return !/\) Z /.test(readFileSync(`/proc/${p}/stat`, 'utf8'))

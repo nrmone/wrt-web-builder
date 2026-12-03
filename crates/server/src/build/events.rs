@@ -838,6 +838,7 @@ mod tests {
             &dbp,
             &crate::build::queue::NewBuild {
                 id: "b-1".into(),
+                source: "immortalwrt".into(),
                 spec_json: "{}".into(),
                 version: "24.10.7".into(),
                 target: "ath79".into(),

@@ -43,7 +43,7 @@
 `GET /api/health`
 
 ```json
-{ "ok": true, "part": "P1-元数据层 + P2-构建引擎", "service": "immortalwrt-web-builder", "time": 1795541478 }
+{ "ok": true, "part": "P1-元数据层 + P2-构建引擎", "service": "wrt-web-builder", "time": 1795541478 }
 ```
 
 ## 2. 版本
@@ -911,7 +911,8 @@ $ sha256sum immortalwrt-…-squashfs-sysupgrade.bin      # 应与下面这个头
 - **口令永不回显**：只有 `ssh.password_set`（bool）与 `ssh.password_mask`（`"••••••••"` 或空串）。
   口令明文存库是拍板的决策（README §七 / 内部决策记录 05），但接口层面也不给拿回明文的路径。
 - `workdir` / `ib_cache_dir` 是**只读展示**：由数据目录派生（`<IWRT_DATA_DIR>/builder`、`<IWRT_DATA_DIR>/ib_cache`），
-  改不了。响应里没有任何 `data_dir` 字段（有测试钉住这一点）。
+  改不了。派生结果**总是绝对路径**：`IWRT_DATA_DIR` 给了相对值（或不给、默认 `./data`）时按服务进程的启动目录展开 ——
+  本机模式的构建子进程 cwd 固定在 `/`，相对路径在子进程里会指错地方。响应里没有任何 `data_dir` 字段（有测试钉住这一点）。
 - `limits` 把每个数字字段的后端范围与提示原样带给前端，**前端校验与红字文案就吃这个**，别再手写一份区间。
 - `locked=true` 表示有构建正在跑：表单该置灰；这只是提示，真正的闸在 PUT。
 

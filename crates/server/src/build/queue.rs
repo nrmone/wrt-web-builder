@@ -29,6 +29,10 @@ const POLL: std::time::Duration = std::time::Duration::from_secs(2);
 #[derive(Debug, Clone)]
 pub struct NewBuild {
     pub id: String,
+    /// 这条构建属于哪个源（`immortalwrt` | `openwrt`）。
+    /// 由 handler 注入，**不在 spec 里**：spec 的字段是"构出来长什么样"，
+    /// 源是"从哪拿工具链与包"，两者混在一起会让老配方（没有这个字段）无法解析。
+    pub source: String,
     pub spec_json: String,
     pub version: String,
     pub target: String,
@@ -85,9 +89,9 @@ pub async fn insert_queued(db: &Db, b: &NewBuild) -> Result<(), ApiError> {
         .map_err(|e| ApiError::internal(format!("计算排队号失败：{e}")))?;
     guard
         .execute(
-            "INSERT INTO builds (id, created_at, status, version, target, subtarget, profile_key, spec_json, queue_pos, root_pw_hash, secret_flags)
-             VALUES (?1,?2,'queued',?3,?4,?5,?6,?7,?8,?9,?10)",
-            params![b.id, crate::db::now_ts(), b.version, b.target, b.subtarget, b.profile_key, b.spec_json, next, b.root_pw_hash, b.secret_flags],
+            "INSERT INTO builds (id, created_at, status, source, version, target, subtarget, profile_key, spec_json, queue_pos, root_pw_hash, secret_flags)
+             VALUES (?1,?2,'queued',?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![b.id, crate::db::now_ts(), b.source, b.version, b.target, b.subtarget, b.profile_key, b.spec_json, next, b.root_pw_hash, b.secret_flags],
         )
         .map_err(|e| ApiError::internal(format!("写入构建记录失败：{e}")))?;
     Ok(())
@@ -117,12 +121,22 @@ pub struct RunningInfo {
     pub id: String,
     pub stage: String,
     pub started_at: Option<i64>,
+    /// 正在跑的那条构建属于哪个源。前端三个页面都靠它显示
+    /// 「另一页正在构建（ImmortalWrt 24.10.7 ath79/generic）」——
+    /// 串行队列是全局的，不说清楚用户会以为这一页卡住了。
+    pub source: String,
+    pub version: String,
+    pub target: String,
+    pub subtarget: String,
+    pub profile_key: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct QueuedInfo {
     pub id: String,
     pub queue_pos: u64,
+    /// 排队那条属于哪个源（另一页上要能说"前面还有一条 OpenWrt 的构建在排队"）
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -137,18 +151,27 @@ pub async fn status(db: &Db) -> Result<QueueStatus, ApiError> {
     let guard = db.lock().await;
     let running = guard
         .query_row(
-            "SELECT id, stage, started_at FROM builds WHERE status='running' ORDER BY started_at LIMIT 1",
+            "SELECT id, stage, started_at, source, version, target, subtarget, profile_key FROM builds WHERE status='running' ORDER BY started_at LIMIT 1",
             [],
             |r| {
-                Ok(RunningInfo { id: r.get(0)?, stage: r.get(1)?, started_at: r.get(2)? })
+                Ok(RunningInfo {
+                    id: r.get(0)?,
+                    stage: r.get(1)?,
+                    started_at: r.get(2)?,
+                    source: r.get(3)?,
+                    version: r.get(4)?,
+                    target: r.get(5)?,
+                    subtarget: r.get(6)?,
+                    profile_key: r.get(7)?,
+                })
             },
         )
         .ok();
     let mut stmt = guard
-        .prepare("SELECT id, queue_pos FROM builds WHERE status='queued' ORDER BY queue_pos, created_at")
+        .prepare("SELECT id, queue_pos, source FROM builds WHERE status='queued' ORDER BY queue_pos, created_at")
         .map_err(|e| ApiError::internal(format!("读取排队列表失败：{e}")))?;
     let queued = stmt
-        .query_map([], |r| Ok(QueuedInfo { id: r.get(0)?, queue_pos: r.get::<_, i64>(1)? as u64 }))
+        .query_map([], |r| Ok(QueuedInfo { id: r.get(0)?, queue_pos: r.get::<_, i64>(1)? as u64, source: r.get(2)? }))
         .map_err(|e| ApiError::internal(format!("读取排队列表失败：{e}")))?
         .map(|x| x.map_err(|e| ApiError::internal(format!("读取排队列表失败：{e}"))))
         .collect::<Result<Vec<_>, _>>()?;
@@ -280,6 +303,7 @@ mod tests {
     fn new_build(id: &str) -> NewBuild {
         NewBuild {
             id: id.to_string(),
+            source: "immortalwrt".into(),
             spec_json: "{}".into(),
             version: "24.10.7".into(),
             target: "ath79".into(),

@@ -5,14 +5,14 @@
 //! 下一次构建只会得到一句与真因毫不相干的 opkg/apk 报错，而且要重下 100 MB 才能恢复。
 //!
 //! ```bash
-//! cargo test -p iwrt-builder --test toolchain_local -- --nocapture
+//! cargo test -p wrt-web-builder --test toolchain_local -- --nocapture
 //! ```
 
 use std::path::{Path, PathBuf};
 
-use iwrt_builder::build::toolchain;
-use iwrt_builder::runner::local::LocalRunner;
-use iwrt_builder::runner::Runner;
+use wrt_web_builder::build::toolchain;
+use wrt_web_builder::runner::local::LocalRunner;
+use wrt_web_builder::runner::Runner;
 
 /// 造一棵假 IB：官方包、残留包、生成的索引、半截 rootfs、linux-* 预置包各就各位。
 /// 名字全按实测官方包体与真实构建后的目录形状写（24.10 opkg + 25.12 apk 混合，

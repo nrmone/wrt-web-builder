@@ -20,6 +20,7 @@ import { Label } from '@/components/ui/label'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { SOURCE_LABEL, type Source } from '@/lib/source'
 import { useApi } from '@/lib/useApi'
 import { useApplyResult } from '@/state/applyResult'
 import { useDeviceDetail } from '@/state/device'
@@ -30,8 +31,12 @@ import { useSpec } from '@/state/spec'
  *
  * 已选机型不在入口里各存一份，而是拿坐标去 `GET /api/device` 反查详情 —— 这样
  * 三入口天然一致，配方回填、从历史"另存为配方"之后也能正确显示选中态。
+ *
+ * `source` 一路传到底（含机型搜索框）：两个源的机型集合不一样
+ * （实测 24.10.7 ath79：OpenWrt 372 个机型、ImmortalWrt 360 个），
+ * 少传一层就会出现"target 列表是 ImmortalWrt 的、搜索结果却是 OpenWrt 的机型"。
  */
-export function DevicePicker() {
+export function DevicePicker({ source }: { source: Source }) {
   const { spec } = useSpec()
   const pick = usePickDevice()
 
@@ -41,13 +46,13 @@ export function DevicePicker() {
   const [prefetchNote, setPrefetchNote] = useState<string | null>(null)
   const [liveCoverage, setLiveCoverage] = useState<MetaCoverage | null>(null)
 
-  const targets = useApi<TargetsResponse>('/targets', { version: spec.version }, Boolean(spec.version))
+  const targets = useApi<TargetsResponse>('/targets', { source, version: spec.version }, Boolean(spec.version))
   const subtargets = useApi<SubtargetsResponse>(
     '/subtargets',
-    { version: spec.version, target: spec.target },
+    { source, version: spec.version, target: spec.target },
     Boolean(spec.version && spec.target),
   )
-  const vendors = useApi<VendorsResponse>('/vendors', { version: spec.version }, Boolean(spec.version))
+  const vendors = useApi<VendorsResponse>('/vendors', { source, version: spec.version }, Boolean(spec.version))
 
   // 切版本：spec 坐标已被 reducer 清空，入口自己的草稿（厂商）也必须清，否则会拿上个版本的厂商查
   useEffect(() => {
@@ -62,7 +67,7 @@ export function DevicePicker() {
     if (!prefetching || !spec.version) return
     const timer = setInterval(() => {
       api
-        .get<MetaStatusResponse>('/meta-status', { version: spec.version })
+        .get<MetaStatusResponse>('/meta-status', { source, version: spec.version })
         .then((res) => {
           setLiveCoverage(res.coverage)
           if (res.coverage.subtargets_with_profiles >= res.coverage.subtargets_total) {
@@ -76,12 +81,12 @@ export function DevicePicker() {
         })
     }, 5000)
     return () => clearInterval(timer)
-  }, [prefetching, spec.version, vendors.refresh])
+  }, [prefetching, source, spec.version, vendors.refresh])
 
   async function startPrefetch() {
     setPrefetchNote(null)
     try {
-      const res = await api.post<PrefetchResponse>('/prefetch', undefined, { version: spec.version })
+      const res = await api.post<PrefetchResponse>('/prefetch', undefined, { source, version: spec.version })
       setLiveCoverage(vendors.data?.coverage ?? null)
       setPrefetching(true)
       setPrefetchNote(res.hint ?? '后台补齐中，进度看覆盖度数字')
@@ -105,7 +110,7 @@ export function DevicePicker() {
       <CardHeader>
         <CardTitle>2. 定位机型</CardTitle>
         <CardDescription>
-          三个入口只是查询路径不同，选中结果都写回同一份坐标；出厂包与可选包候选集按该机型的 arch 取。
+          三个入口只是查询路径不同，选中结果都写回同一份坐标；机型、出厂包与可选包候选集都只来自 {SOURCE_LABEL[source]}。
         </CardDescription>
         <CardAction>{!spec.version ? <Badge variant="secondary">请先选版本</Badge> : null}</CardAction>
       </CardHeader>
@@ -182,6 +187,7 @@ export function DevicePicker() {
             <div className="space-y-1.5">
               <Label>机型</Label>
               <DeviceCombobox
+                source={source}
                 version={spec.version}
                 target={spec.target}
                 subtarget={spec.subtarget}
@@ -210,6 +216,7 @@ export function DevicePicker() {
             <div className="space-y-1.5">
               <Label>机型</Label>
               <DeviceCombobox
+                source={source}
                 version={spec.version}
                 vendor={vendor || undefined}
                 selectedKey={spec.profile_key}
@@ -261,6 +268,7 @@ export function DevicePicker() {
             <div className="space-y-1.5">
               <Label>关键字</Label>
               <DeviceCombobox
+                source={source}
                 version={spec.version}
                 selectedKey={spec.profile_key}
                 testid="device-combo-search"

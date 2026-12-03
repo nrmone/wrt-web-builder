@@ -3,7 +3,7 @@
 #
 # 用法：
 #   scripts/smoke-static.sh                      # 只测已经在 8080 上的服务
-#   scripts/smoke-static.sh target/debug/iwrt-builder   # 自己起服务（debug 或 release 都行），测完关掉
+#   scripts/smoke-static.sh target/debug/wrt-web-builder   # 自己起服务（debug 或 release 都行），测完关掉
 #
 # 测的都是"部署上去才会暴露"的事：页面出不出得来、JS 的类型与缓存对不对、
 # 深链接（?build=…）刷新还在不在、/api 有没有被前端兜底吞掉。

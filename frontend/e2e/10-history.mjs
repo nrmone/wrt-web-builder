@@ -13,10 +13,12 @@
  */
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { BASE, focusShot, openPage, report, selectCombo, shot } from './helpers.mjs'
+import { BASE, focusShot, openPage, report, selectCombo, shot, srcQ } from './helpers.mjs'
 
 const API = process.env.E2E_API ?? 'http://127.0.0.1:8080'
-const DRAFT_KEY = 'iwrt.draft.v1'
+// 草稿按下载源分开存；改名前的老键（iwrt.draft.v1）只会被读一次，且只当它是 ImmortalWrt 的
+const DRAFT_KEY = 'wrt.draft.immortalwrt.v1'
+const OTHER_DRAFT_KEY = 'wrt.draft.openwrt.v1'
 const PW = 'draft-secret-$9-x' // 含 $：既验它被填进去了，也验草稿里搜不到它
 const ok = { v: true }
 
@@ -86,8 +88,11 @@ try {
     : fail(`草稿提示不清楚：${note1.slice(0, 160)}`)
 
   const stored = await page.evaluate((k) => localStorage.getItem(k), DRAFT_KEY)
-  ok.v &= stored && !stored.includes(PW) && /"root_password":""/.test(stored) && /"key":""/.test(stored) && /"password":""/.test(stored)
-    ? log('localStorage 里确实有草稿，且三类口令字段都是空串（明文搜不到）')
+  // 只查现在真有的那两类口令：无线口令字段（"key"）随无线配置一起下线了，
+  // 留着它这条会永远假失败 —— 而且因为跑的人常接 `| tail`，退出码被管道吃掉，
+  // 假失败会一路静默到下一次有人认真看输出。
+  ok.v &= stored && !stored.includes(PW) && /"root_password":""/.test(stored) && /"password":""/.test(stored)
+    ? log('localStorage 里确实有草稿，且两类口令字段都是空串（明文搜不到）')
     : fail(`草稿里搜到了口令或没存上：${String(stored).slice(0, 160)}`)
 
   await page.reload({ waitUntil: 'networkidle' })
@@ -107,6 +112,26 @@ try {
     : fail(`刷新后 root 口令被存回来了：${back.rootpw}`)
   await focusShot(page, 'draft-line', '10-draft-restored.png')
 
+  // ---------- 1b. 草稿按源分开：切到另一页不能把这份表单带过去 ----------
+  // 两个源的版本号一模一样（都有 25.12.2），共用一份草稿就会在另一页显示出
+  // "我从没填过的 LAN / 主机名 / 包"，提交后包索引对不上才发现那是另一源的表单。
+  await page.getByTestId('tab-openwrt').click()
+  await page.waitForTimeout(800)
+  const other = await page.evaluate((k) => ({
+    raw: localStorage.getItem(k),
+    lan: document.querySelector('[data-testid="net-lan-ip"]')?.value ?? null,
+    host: document.querySelector('[data-testid="net-hostname"]')?.value ?? null,
+  }), OTHER_DRAFT_KEY)
+  ok.v &= other.raw === null && other.lan === '192.168.1.1' && !other.host
+    ? log('切到 OpenWrt 页：没有那份草稿（键不存在），表单是默认空值，没被另一页带过去')
+    : fail(`另一页被串了：${JSON.stringify(other).slice(0, 200)}`)
+  await page.getByTestId('tab-immortalwrt').click()
+  await page.waitForTimeout(800)
+  const backAgain = await page.evaluate(() => document.querySelector('[data-testid="net-hostname"]')?.value ?? null)
+  ok.v &= backAgain === 'draft-host'
+    ? log('切回 ImmortalWrt 页：这份草稿又读回来了（两页各存一份，互不覆盖）')
+    : fail(`切回来表单丢了：${backAgain}`)
+
   // ---------- 2. 连投两条真构建：位次必须是真排队 ----------
   await page.getByTestId('build-submit').click()
   await page.getByTestId('build-id').first().waitFor({ timeout: 20_000 })
@@ -122,7 +147,7 @@ try {
   // 排队那条的位次：页面写的数字必须等于后端 queue_position（现算，不是前端自己数的）
   let apiPos = null
   for (let i = 0; i < 20; i++) {
-    const { body } = await apiGet('/api/builds?limit=10')
+    const { body } = await apiGet(`/api/builds?${srcQ('limit=10')}`)
     const row = body?.builds?.find((b) => b.id === id2)
     if (row?.status === 'queued' && row.queue_position != null) {
       apiPos = row.queue_position
@@ -141,7 +166,7 @@ try {
   let snapQueue = null
   for (let i = 0; i < 10; i++) {
     queueBadge = await page.getByTestId('history-queue').innerText()
-    snapQueue = (await apiGet('/api/builds?limit=10')).body?.queue ?? null
+    snapQueue = (await apiGet(`/api/builds?${srcQ('limit=10')}`)).body?.queue ?? null
     const wantRunning = snapQueue?.running?.id ?? ''
     const wantQueued = snapQueue?.queued?.length ?? 0
     const textMatches = wantRunning
@@ -202,7 +227,7 @@ try {
   await focusShot(page, 'artifact-panel', '10-history-pruned.png')
 
   // ---------- 5. 点开一条已结束的成功构建：回放完整日志 ----------
-  const list = await apiGet('/api/builds?limit=20')
+  const list = await apiGet(`/api/builds?${srcQ('limit=20')}`)
   // 挑一条"当初确实填过口令"的已结束构建：口令能不能显示成 ***，只能问后端的 secret_flags
   // （库里那三份恒为空串，这是后端的决定，前端没有别的地方可查）
   let older = null
@@ -314,5 +339,9 @@ try {
 } finally {
   await browser.close()
 }
+
+// 明确打一行总结：跑的人经常接 `| tail`，退出码会被管道吃掉，
+// 没有这一行时"有问题"和"全通过"在输出里长得一模一样（这次改双源就撞上过一次）。
+console.log(ok.v ? '\n全部通过' : '\n有问题，见上面的 ✗')
 
 process.exit(ok.v ? 0 : 1)

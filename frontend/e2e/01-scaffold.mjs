@@ -10,7 +10,7 @@ let ok = true
 await page.goto(BASE, { waitUntil: 'networkidle' })
 
 const title = await page.locator('h1').first().innerText()
-ok &= title.includes('ImmortalWrt 固件构建工具') ? log('标题渲染正常') : fail(`标题不对：${title}`)
+ok &= title.includes('WRT 固件构建工具') ? log('标题渲染正常') : fail(`标题不对：${title}`)
 
 // 后端健康信息是通过 vite 的 /api 代理拿到的；拿不到说明代理没通
 const badge = await page.locator('header').getByText(/P1-元数据层/).first().innerText()

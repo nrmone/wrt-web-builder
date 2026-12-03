@@ -1,5 +1,10 @@
 //! 元数据服务：抓取官方目录/文件 → 入库 → 查询时优先走库。
 //!
+//! **两个源并存**（ImmortalWrt + OpenWrt）：每个方法都带 [`Source`]，
+//! 五张 meta 表的主键第一位就是它。**为什么不能只留一个 download_base 字段**：
+//! 两个站都有 24.10.7 / 25.12.2 这种同号版本，不带源就会互相覆盖 ——
+//! 现象是两个页面看起来都正常，但抓来的是同一个站的机型与包，构建也照错的源走。
+//!
 //! 抓取策略（为什么不是"启动时全抓完"）：
 //! - 版本列表：每次刷新抓 1 个请求
 //! - targets/subtargets：每个版本 1 + target数（实测 24.10.7 是 39）个请求，刷新时抓
@@ -22,6 +27,7 @@ use std::sync::Arc;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
+use crate::config::Source;
 use crate::db::{now_ts, Db};
 use crate::error::{ApiError, Code};
 use crate::settings::Runtime;
@@ -33,6 +39,10 @@ use self::versions::{base_url_for, select_versions, VersionEntry};
 
 /// 发现 feed / 抓 subtarget 列表时的并发上限：再高就开始像攻击官方站了
 const FETCH_CONCURRENCY: usize = 4;
+/// 版本列表的目录路径（相对各源 base）。`api::settings::source_test` 也用它：
+/// 测试连接与刷新版本列表必须打同一个路径，否则会出现「测试说通、刷新还是失败」。
+pub const RELEASES_INDEX: &str = "releases/";
+
 
 /// `device_detail` 的一行原始记录（字段多，起个名免得签名里刷一长套元组）：
 /// model, vendor, supported_devices, images, device_packages, default_packages,
@@ -40,26 +50,32 @@ const FETCH_CONCURRENCY: usize = 4;
 type DeviceDetailRaw = (String, String, String, String, String, String, String, String, String, String, i64);
 
 pub struct MetaService {
-    pub http: Http,
     pub db: Db,
-    download_base: String,
     /// TTL 在 `is_stale` 现读：以前是启动时算死的字段，「改了 TTL，『数据可能过期』判定不变」。
     runtime: Arc<Runtime>,
 }
 
 impl MetaService {
     pub fn new(runtime: Arc<Runtime>, db: Db) -> Self {
-        let cfg = runtime.cfg();
-        Self {
-            http: Http::new(&cfg.download_base),
-            db,
-            download_base: cfg.download_base,
-            runtime,
-        }
+        Self { db, runtime }
     }
 
-    pub fn base_for(&self, version: &str) -> String {
-        base_url_for(&self.download_base, version)
+    /// 该源本次生效的下载基址。**现读**而不是烘成字段：
+    /// 字段只有一个，两页共用它 = 两个页面抓同一个站（最难查的隐性故障）。
+    pub fn base(&self, source: Source) -> String {
+        source.base_in(&self.runtime.cfg()).to_string()
+    }
+
+    /// 按源造一个访问器。`Http` 只是「共享 Client + 一个 base」的薄壳
+    /// （见 [`Http::for_base`]）：连接池、UA、超时都只建一次，
+    /// 每次抓取变的只是 base。所以这里可以放心按调用现造。
+    pub fn http_for(&self, source: Source) -> Http {
+        Http::for_base(self.base(source))
+    }
+
+    /// 该源某版本的元数据根地址（前端与日志都会看到它，用来确认「这份数据来自哪个站」）
+    pub fn base_for(&self, source: Source, version: &str) -> String {
+        base_url_for(&self.base(source), version)
     }
 
     // ---------------- 参数校验 ----------------
@@ -90,37 +106,41 @@ impl MetaService {
 
     // ---------------- 版本列表 ----------------
 
-    /// 抓 `/releases/` 并重写 `meta_versions`
-    pub async fn refresh_versions(&self) -> Result<Vec<VersionEntry>, ApiError> {
-        let html = self.http.text("releases/").await?;
-        let entries = select_versions(&html, &self.download_base, 2);
+    /// 抓该源的 `/releases/` 并重写该源在 `meta_versions` 里的那几行。
+    /// **只删自己源的行**：删全表会让另一个源的版本列表在刷新瞬间变空。
+    pub async fn refresh_versions(&self, source: Source) -> Result<Vec<VersionEntry>, ApiError> {
+        let html = self.http_for(source).text(RELEASES_INDEX).await?;
+        let base = self.base(source);
+        let entries = select_versions(&html, &base, 2);
         if entries.len() < 2 {
-            tracing::warn!(count = entries.len(), "版本列表异常地短，官方目录结构可能变了");
+            tracing::warn!(source = source.slug(), count = entries.len(), "版本列表异常地短，该源的目录结构可能变了");
         }
 
         let ts = now_ts();
         let db = self.db.lock().await;
-        db.execute("DELETE FROM meta_versions", [])?;
+        db.execute("DELETE FROM meta_versions WHERE source=?1", params![source.slug()])?;
         for e in &entries {
             db.execute(
-                "INSERT INTO meta_versions(channel,display,version_number,series,base_url,fetched_at)
-                 VALUES(?1,?2,?3,?4,?5,?6)",
-                params![e.channel, e.display, e.version_number, e.series, e.base_url, ts],
+                "INSERT INTO meta_versions(source,channel,display,version_number,series,base_url,fetched_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![source.slug(), e.channel, e.display, e.version_number, e.series, e.base_url, ts],
             )?;
         }
         drop(db);
-        tracing::info!(versions = ?entries.iter().map(|e| &e.version_number).collect::<Vec<_>>(), "版本列表已刷新");
+        tracing::info!(source = source.slug(), versions = ?entries.iter().map(|e| &e.version_number).collect::<Vec<_>>(), "版本列表已刷新");
         Ok(entries)
     }
 
-    /// 读库里的版本列表（顺序：snapshots 在前，其余按版本号降序）
-    pub async fn stored_versions(&self) -> Result<Value, ApiError> {
+    /// 读库里该源的版本列表（顺序：snapshots 在前，其余按版本号降序）。
+    /// 版本号在两个源之间**可以相同**（24.10.7 两边都有），所以响应里带 source 与 base_url，
+    /// 前端不能只按 version_number 认数据。
+    pub async fn stored_versions(&self, source: Source) -> Result<Value, ApiError> {
         let db = self.db.lock().await;
         let mut stmt = db.prepare(
-            "SELECT channel,display,version_number,series,base_url,fetched_at FROM meta_versions",
+            "SELECT channel,display,version_number,series,base_url,fetched_at FROM meta_versions WHERE source=?1",
         )?;
         let mut rows: Vec<Value> = stmt
-            .query_map([], |r| {
+            .query_map(params![source.slug()], |r| {
                 Ok(json!({
                     "channel": r.get::<_, String>(0)?,
                     "display": r.get::<_, String>(1)?,
@@ -145,21 +165,22 @@ impl MetaService {
             };
             key(a).cmp(&key(b))
         });
-        Ok(json!({ "versions": rows, "count": rows.len() }))
+        Ok(json!({ "source": source.slug(), "versions": rows, "count": rows.len() }))
     }
 
     // ---------------- targets / subtargets ----------------
 
-    pub async fn refresh_targets(&self, version: &str) -> Result<usize, ApiError> {
+    pub async fn refresh_targets(&self, source: Source, version: &str) -> Result<usize, ApiError> {
         self.check_version(version)?;
-        // Http 的 path 是相对 download_base 的，所以这里要带 releases/<v>/ 或 snapshots/ 前缀
+        // Http 的 path 是相对该源 base 的，所以这里要带 releases/<v>/ 或 snapshots/ 前缀
+        let http = self.http_for(source);
         let path = targets_path(version);
-        let html = self.http.text(&path).await?;
+        let html = http.text(&path).await?;
 
         let target_names = targets::parse_targets(&html);
         let mut pairs: Vec<(String, String)> = Vec::new();
         for t in &target_names {
-            let sub_html = self.http.text(&format!("{path}{t}/")).await?;
+            let sub_html = http.text(&format!("{path}{t}/")).await?;
             for s in targets::parse_subtargets(&sub_html) {
                 pairs.push((t.clone(), s));
             }
@@ -168,55 +189,55 @@ impl MetaService {
         let ts = now_ts();
         let db = self.db.lock().await;
         // arch / 机型数由 store_subtargets 从 meta_devices 派生，在这里写 NULL 会把包搜索弄坏（见该函数注释）
-        let stored = targets::store_subtargets(&db, version, &pairs, ts)?;
+        let stored = targets::store_subtargets(&db, source, version, &pairs, ts)?;
         drop(db);
-        self.set_status(version, "targets", json!({ "fetched_at": ts, "count": stored }))
+        self.set_status(source, version, "targets", json!({ "fetched_at": ts, "count": stored }))
             .await?;
-        tracing::info!(version, subtargets = stored, "target 列表已刷新");
+        tracing::info!(source = source.slug(), version, subtargets = stored, "target 列表已刷新");
         Ok(stored)
     }
 
     /// 库里有就用库里的，没有才抓
-    pub async fn ensure_targets(&self, version: &str) -> Result<usize, ApiError> {
+    pub async fn ensure_targets(&self, source: Source, version: &str) -> Result<usize, ApiError> {
         self.check_version(version)?;
         let db = self.db.lock().await;
         let n: i64 = db.query_row(
-            "SELECT COUNT(*) FROM meta_targets WHERE version = ?1",
-            params![version],
+            "SELECT COUNT(*) FROM meta_targets WHERE source = ?1 AND version = ?2",
+            params![source.slug(), version],
             |r| r.get(0),
         )?;
         drop(db);
         if n > 0 {
             return Ok(n as usize);
         }
-        self.refresh_targets(version).await
+        self.refresh_targets(source, version).await
     }
 
-    pub async fn list_targets(&self, version: &str) -> Result<Value, ApiError> {
-        self.ensure_targets(version).await?;
+    pub async fn list_targets(&self, source: Source, version: &str) -> Result<Value, ApiError> {
+        self.ensure_targets(source, version).await?;
         let db = self.db.lock().await;
         let mut stmt = db.prepare(
-            "SELECT target, COUNT(subtarget) FROM meta_targets WHERE version = ?1 GROUP BY target ORDER BY target",
+            "SELECT target, COUNT(subtarget) FROM meta_targets WHERE source = ?1 AND version = ?2 GROUP BY target ORDER BY target",
         )?;
         let out: Vec<Value> = stmt
-            .query_map(params![version], |r| {
+            .query_map(params![source.slug(), version], |r| {
                 Ok(json!({ "target": r.get::<_, String>(0)?, "subtarget_count": r.get::<_, i64>(1)? }))
             })?
             .filter_map(Result::ok)
             .collect();
-        Ok(json!({ "version": version, "targets": out }))
+        Ok(json!({ "source": source.slug(), "version": version, "targets": out }))
     }
 
-    pub async fn list_subtargets(&self, version: &str, target: &str) -> Result<Value, ApiError> {
+    pub async fn list_subtargets(&self, source: Source, version: &str, target: &str) -> Result<Value, ApiError> {
         self.check_component("target", target)?;
-        self.ensure_targets(version).await?;
+        self.ensure_targets(source, version).await?;
         let db = self.db.lock().await;
         let mut stmt = db.prepare(
             "SELECT subtarget, arch_packages, profile_count, fetched_at FROM meta_targets
-             WHERE version = ?1 AND target = ?2 ORDER BY subtarget",
+             WHERE source = ?1 AND version = ?2 AND target = ?3 ORDER BY subtarget",
         )?;
         let out: Vec<Value> = stmt
-            .query_map(params![version, target], |r| {
+            .query_map(params![source.slug(), version, target], |r| {
                 Ok(json!({
                     "subtarget": r.get::<_, String>(0)?,
                     "arch_packages": r.get::<_, Option<String>>(1)?,
@@ -226,7 +247,7 @@ impl MetaService {
             })?
             .filter_map(Result::ok)
             .collect();
-        Ok(json!({ "version": version, "target": target, "subtargets": out }))
+        Ok(json!({ "source": source.slug(), "version": version, "target": target, "subtargets": out }))
     }
 
     // ---------------- 机型（profiles.json） ----------------
@@ -234,6 +255,7 @@ impl MetaService {
     /// 确保某 subtarget 的机型数据在库里；返回条数。
     pub async fn ensure_profiles(
         &self,
+        source: Source,
         version: &str,
         target: &str,
         subtarget: &str,
@@ -243,8 +265,8 @@ impl MetaService {
         self.check_component("subtarget", subtarget)?;
         // 先确认这个 scope 真的在这个版本下（targets 有缓存，不费网络）。
         // 不拦的话，一个乱填的 subtarget 也会进状态表，把 coverage 的分子算得比分母还大。
-        self.ensure_targets(version).await?;
-        if !self.scope_known(&self.db, version, target, subtarget).await {
+        self.ensure_targets(source, version).await?;
+        if !self.scope_known(source, &self.db, version, target, subtarget).await {
             return Err(ApiError::not_found(
                 Code::UnknownCoordinate,
                 format!("{version} 下没有 {target}/{subtarget}，请重新选择 target / subtarget"),
@@ -255,11 +277,11 @@ impl MetaService {
         let (have, stale, marked_empty) = {
             let db = self.db.lock().await;
             let n: i64 = db.query_row(
-                "SELECT COUNT(*) FROM meta_devices WHERE version=?1 AND target=?2 AND subtarget=?3",
-                params![version, target, subtarget],
+                "SELECT COUNT(*) FROM meta_devices WHERE source=?1 AND version=?2 AND target=?3 AND subtarget=?4",
+                params![source.slug(), version, target, subtarget],
                 |r| r.get(0),
             )?;
-            let status = self.raw_status(&db, version, &key)?;
+            let status = self.raw_status(source, &db, version, &key)?;
             let fetched_at = status
                 .as_ref()
                 .and_then(|v| v.get("fetched_at"))
@@ -280,13 +302,13 @@ impl MetaService {
             return Ok(json!({ "count": 0, "cached": true, "empty": true, "note": EMPTY_SUBTARGET_NOTE }));
         }
 
-        let src = match self.fetch_profiles(version, target, subtarget).await {
+        let src = match self.fetch_profiles(source, version, target, subtarget).await {
             Ok(s) => s,
             // 官方对这些 subtarget 根本不发布 profiles.json（目录在、里面没机型，
             // 比如 malta/*、lantiq/ase）。不当成“已处理”的话：厂商列表的 complete 永远为 false，
             // 而且每次查这类子目标都会重新去碰一次官方 404。
             Err(e) if e.code() == Code::UpstreamNotFound.as_str() => {
-                self.set_status(version, &key, json!({ "fetched_at": now_ts(), "count": 0, "empty": true }))
+                self.set_status(source, version, &key, json!({ "fetched_at": now_ts(), "count": 0, "empty": true }))
                     .await?;
                 return Ok(json!({
                     "count": 0, "cached": false, "empty": true, "note": EMPTY_SUBTARGET_NOTE
@@ -294,18 +316,25 @@ impl MetaService {
             }
             Err(e) => return Err(e),
         };
-        let count = self.store_profiles(version, target, subtarget, &src).await?;
+        let count = self.store_profiles(source, version, target, subtarget, &src).await?;
         Ok(json!({ "count": count, "cached": false, "arch_packages": src.arch_packages }))
     }
 
-    async fn fetch_profiles(&self, version: &str, target: &str, subtarget: &str) -> Result<ProfilesFile, ApiError> {
+    async fn fetch_profiles(
+        &self,
+        source: Source,
+        version: &str,
+        target: &str,
+        subtarget: &str,
+    ) -> Result<ProfilesFile, ApiError> {
         let path = format!("{}/targets/{target}/{subtarget}/profiles.json", targets_root(version));
-        let src: ProfilesFile = self.http.json(&path).await?;
+        let src: ProfilesFile = self.http_for(source).json(&path).await?;
         Ok(src)
     }
 
     async fn store_profiles(
         &self,
+        source: Source,
         version: &str,
         target: &str,
         subtarget: &str,
@@ -317,18 +346,19 @@ impl MetaService {
 
         let db = self.db.lock().await;
         db.execute(
-            "DELETE FROM meta_devices WHERE version=?1 AND target=?2 AND subtarget=?3",
-            params![version, target, subtarget],
+            "DELETE FROM meta_devices WHERE source=?1 AND version=?2 AND target=?3 AND subtarget=?4",
+            params![source.slug(), version, target, subtarget],
         )?;
         {
             let mut ins = db.prepare(
-                "INSERT INTO meta_devices(version,target,subtarget,profile_key,model,vendor,
+                "INSERT INTO meta_devices(source,version,target,subtarget,profile_key,model,vendor,
                     supported_devices,images,device_packages,default_packages,image_prefix,arch_packages,
                     file_size_limits,source_version_number,source_version_code,search_blob,fetched_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
             )?;
             for r in &rows {
                 ins.execute(params![
+                    source.slug(),
                     version,
                     target,
                     subtarget,
@@ -351,26 +381,26 @@ impl MetaService {
         }
         db.execute(
             "UPDATE meta_targets SET arch_packages=?1, profile_count=?2, fetched_at=?3
-             WHERE version=?4 AND target=?5 AND subtarget=?6",
-            params![arch, rows.len() as i64, ts, version, target, subtarget],
+             WHERE source=?4 AND version=?5 AND target=?6 AND subtarget=?7",
+            params![arch, rows.len() as i64, ts, source.slug(), version, target, subtarget],
         )?;
         drop(db);
 
-        self.set_status(version, &format!("profiles:{target}/{subtarget}"), json!({ "fetched_at": ts, "count": rows.len() }))
+        self.set_status(source, version, &format!("profiles:{target}/{subtarget}"), json!({ "fetched_at": ts, "count": rows.len() }))
             .await?;
-        tracing::info!(version, target, subtarget, devices = rows.len(), "机型数据已入库");
+        tracing::info!(source = source.slug(), version, target, subtarget, devices = rows.len(), "机型数据已入库");
         Ok(rows.len())
     }
 
     /// 后台补齐某版本全部 subtarget 的机型数据（"按厂商选机型"入口需要跨 target 的厂商列表）。
     /// 单个 subtarget 失败不中断整体，失败清单一起返回。
-    pub async fn prefetch_profiles(&self, version: &str) -> Result<Value, ApiError> {
-        self.ensure_targets(version).await?;
+    pub async fn prefetch_profiles(&self, source: Source, version: &str) -> Result<Value, ApiError> {
+        self.ensure_targets(source, version).await?;
         let scopes: Vec<(String, String)> = {
             let db = self.db.lock().await;
-            let mut stmt = db.prepare("SELECT target, subtarget FROM meta_targets WHERE version=?1 ORDER BY target, subtarget")?;
+            let mut stmt = db.prepare("SELECT target, subtarget FROM meta_targets WHERE source=?1 AND version=?2 ORDER BY target, subtarget")?;
             let out: Vec<(String, String)> = stmt
-                .query_map(params![version], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .query_map(params![source.slug(), version], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
                 .filter_map(Result::ok)
                 .collect();
             drop(stmt);
@@ -386,7 +416,7 @@ impl MetaService {
             let futs = chunk.iter().map(|(t, s)| {
                 let (t, s) = (t.clone(), s.clone());
                 async move {
-                    let r = self.ensure_profiles(version, &t, &s).await;
+                    let r = self.ensure_profiles(source, version, &t, &s).await;
                     (t, s, r)
                 }
             });
@@ -399,32 +429,34 @@ impl MetaService {
             }
         }
         self.set_status(
+            source,
             version,
             "prefetch",
             json!({ "fetched_at": now_ts(), "done": done, "empty": empty.len(), "failed": failed.len() }),
         )
         .await?;
-        Ok(json!({ "version": version, "done": done, "empty": empty, "failed": failed }))
+        Ok(json!({ "source": source.slug(), "version": version, "done": done, "empty": empty, "failed": failed }))
     }
 
     // ---------------- 机型查询 ----------------
 
-    pub async fn list_vendors(&self, version: &str) -> Result<Value, ApiError> {
+    pub async fn list_vendors(&self, source: Source, version: &str) -> Result<Value, ApiError> {
         self.check_version(version)?;
         let db = self.db.lock().await;
         let mut stmt = db.prepare(
-            "SELECT vendor, COUNT(*) FROM meta_devices WHERE version=?1 AND vendor <> '' GROUP BY vendor ORDER BY vendor",
+            "SELECT vendor, COUNT(*) FROM meta_devices WHERE source=?1 AND version=?2 AND vendor <> '' GROUP BY vendor ORDER BY vendor",
         )?;
         let vendors: Vec<Value> = stmt
-            .query_map(params![version], |r| {
+            .query_map(params![source.slug(), version], |r| {
                 Ok(json!({ "vendor": r.get::<_, String>(0)?, "device_count": r.get::<_, i64>(1)? }))
             })?
             .filter_map(Result::ok)
             .collect();
         drop(stmt);
 
-        let (cached, total) = coverage(&db, version)?;
+        let (cached, total) = coverage(source, &db, version)?;
         Ok(json!({
+            "source": source.slug(),
             "version": version,
             "vendors": vendors,
             "count": vendors.len(),
@@ -437,6 +469,7 @@ impl MetaService {
     #[allow(clippy::too_many_arguments)]
     pub async fn search_devices(
         &self,
+        source: Source,
         version: &str,
         target: Option<&str>,
         subtarget: Option<&str>,
@@ -454,7 +487,7 @@ impl MetaService {
 
         // 指定了 target+subtarget 才能确保数据在库里；跨 target 搜索只能查已缓存的部分
         let ensured = match (target, subtarget) {
-            (Some(t), Some(s)) => Some(self.ensure_profiles(version, t, s).await?),
+            (Some(t), Some(s)) => Some(self.ensure_profiles(source, version, t, s).await?),
             _ => None,
         };
 
@@ -465,8 +498,9 @@ impl MetaService {
         let vnd = vendor.map(|s| s.to_lowercase());
 
         let db = self.db.lock().await;
-        let mut where_sql = String::from(" WHERE version=?1");
-        let mut args: Vec<String> = vec![version.to_string()];
+        // source 永远是第一个条件：漏掉它就是跨源搜索（两个源的同名机型混在一份列表里）
+        let mut where_sql = String::from(" WHERE source=?1 AND version=?2");
+        let mut args: Vec<String> = vec![source.slug().to_string(), version.to_string()];
         // 绑定顺序必须与拼出来的 ? 顺序一致，所以筛选条件与参数一起加
         if let Some(t) = target {
             where_sql.push_str(" AND target=?");
@@ -519,8 +553,9 @@ impl MetaService {
         let items_len = items.len();
         drop(stmt);
 
-        let (cached, scopes_total) = coverage(&db, version)?;
+        let (cached, scopes_total) = coverage(source, &db, version)?;
         Ok(json!({
+            "source": source.slug(),
             "version": version,
             "devices": items,
             "returned": items_len,
@@ -535,21 +570,22 @@ impl MetaService {
     /// 单机型完整信息（出厂包分组、images、arch、file_size_limits）
     pub async fn device_detail(
         &self,
+        source: Source,
         version: &str,
         target: &str,
         subtarget: &str,
         profile: &str,
     ) -> Result<Value, ApiError> {
         self.check_component("profile", profile)?;
-        self.ensure_profiles(version, target, subtarget).await?;
+        self.ensure_profiles(source, version, target, subtarget).await?;
 
         let db = self.db.lock().await;
         let row: Option<DeviceDetailRaw> = db
             .query_row(
                 "SELECT model,vendor,supported_devices,images,device_packages,default_packages,
                         image_prefix,arch_packages,file_size_limits,source_version_number,fetched_at
-                 FROM meta_devices WHERE version=?1 AND target=?2 AND subtarget=?3 AND profile_key=?4",
-                params![version, target, subtarget, profile],
+                 FROM meta_devices WHERE source=?1 AND version=?2 AND target=?3 AND subtarget=?4 AND profile_key=?5",
+                params![source.slug(), version, target, subtarget, profile],
                 |r| {
                     Ok((
                         r.get(0)?,
@@ -592,6 +628,7 @@ impl MetaService {
         let fsl_val: Value = serde_json::from_str(&fsl).unwrap_or(json!({}));
 
         Ok(json!({
+            "source": source.slug(),
             "version": version,
             "target": target,
             "subtarget": subtarget,
@@ -609,40 +646,55 @@ impl MetaService {
             "device_packages": device_list,
             "source_version_number": src_ver,
             "profiles_fetched_at": fetched,
+            // 出问题时先看这两个字段：机型列表混了两个源，
+            // image_prefix 会出现 immortalwrt-… 与 openwrt-… 并存
+            "distro_source": source.slug(),
+            "download_base": self.base(source),
         }))
     }
 
     // ---------------- 包索引 ----------------
 
-    /// 发现某 arch 下有哪些 feed（不写死 base/packages/luci/…，官方加了新 feed 也能看见）
-    pub async fn discover_feeds(&self, version: &str, arch: &str) -> Result<Vec<String>, ApiError> {
+    /// 发现该源某 arch 下有哪些 feed（不写死 base/packages/luci/…，官方加了新 feed 也能看见）。
+    /// 实测两边列表同名（base/packages/luci/routing/telephony，OpenWrt 25.12 多一个 video），
+    /// 所以这段逻辑对两个源都一样用，但**必须按各自的站发现**：第三方镜像站常裁 feed。
+    pub async fn discover_feeds(&self, source: Source, version: &str, arch: &str) -> Result<Vec<String>, ApiError> {
         self.check_component("arch", arch)?;
+        let http = self.http_for(source);
         let path = format!("{}/packages/{arch}/", targets_root(version));
-        let html = self.http.text(&path).await?;
+        let html = http.text(&path).await?;
         let mut feeds = dirindex::dir_names(&html);
         feeds.sort();
         feeds.dedup();
         if feeds.is_empty() {
             return Err(ApiError::upstream(
                 Code::UpstreamParse,
-                format!("{arch} 下没发现任何 feed，官方仓库结构可能变了"),
-                Some(json!({ "url": self.http.url(&path) })),
+                format!("{} 的 {arch} 下没发现任何 feed，该源仓库结构可能变了", source.label()),
+                Some(json!({ "url": http.url(&path), "source": source.slug() })),
             ));
         }
         Ok(feeds)
     }
 
-    /// 确保 (version, arch) 的包索引已入库；已建且不过期就直接返回。
-    pub async fn ensure_pkg_index(&self, version: &str, arch: &str, force: bool) -> Result<Value, ApiError> {
+    /// 确保 (source, version, arch) 的包索引已入库；已建且不过期就直接返回。
+    /// 索引必须按源分开：同名包在两边版本不同（实测 wpad-openssl 在 ImmortalWrt 是
+    /// 2.10-r1、在 OpenWrt 24.10.8 是 2.11-r1），混在一起搜索与告警都会指错地方。
+    pub async fn ensure_pkg_index(
+        &self,
+        source: Source,
+        version: &str,
+        arch: &str,
+        force: bool,
+    ) -> Result<Value, ApiError> {
         self.check_version(version)?;
         let key = format!("pkgindex:{arch}");
         let existing = {
             let db = self.db.lock().await;
-            let st = self.raw_status(&db, version, &key)?;
+            let st = self.raw_status(source, &db, version, &key)?;
             let fetched_at = st.as_ref().and_then(|v| v.get("fetched_at")).and_then(Value::as_i64).unwrap_or(0);
             let count: i64 = db.query_row(
-                "SELECT COUNT(*) FROM meta_packages WHERE version=?1 AND arch=?2",
-                params![version, arch],
+                "SELECT COUNT(*) FROM meta_packages WHERE source=?1 AND version=?2 AND arch=?3",
+                params![source.slug(), version, arch],
                 |r| r.get(0),
             )?;
             (!force && count > 0 && !self.is_stale(version, fetched_at)).then(|| json!({ "count": count, "cached": true }))
@@ -651,11 +703,11 @@ impl MetaService {
             return Ok(v);
         }
 
-        let feeds = self.discover_feeds(version, arch).await?;
+        let feeds = self.discover_feeds(source, version, arch).await?;
         let mut results = Vec::new();
         for chunk in feeds.chunks(FETCH_CONCURRENCY) {
             let futs = chunk.iter().map(|f| {
-                let http = self.http.clone();
+                let http = self.http_for(source);
                 let version = version.to_string();
                 let arch = arch.to_string();
                 let f = f.clone();
@@ -710,30 +762,35 @@ impl MetaService {
         let total = all.len();
         {
             let db = self.db.lock().await;
-            db.execute("DELETE FROM meta_packages WHERE version=?1 AND arch=?2", params![version, arch])?;
-            let mut ins = db.prepare("INSERT OR REPLACE INTO meta_packages(version,arch,feed,name,version_str) VALUES(?1,?2,?3,?4,?5)")?;
+            db.execute(
+                "DELETE FROM meta_packages WHERE source=?1 AND version=?2 AND arch=?3",
+                params![source.slug(), version, arch],
+            )?;
+            let mut ins = db.prepare(
+                "INSERT OR REPLACE INTO meta_packages(source,version,arch,feed,name,version_str) VALUES(?1,?2,?3,?4,?5,?6)",
+            )?;
             for (feed, n, v, _fmt) in &all {
-                ins.execute(params![version, arch, feed, n, v])?;
+                ins.execute(params![source.slug(), version, arch, feed, n, v])?;
             }
         }
         per_feed.push(json!({ "packages": total, "feeds": feeds.len() }));
-        self.set_status(version, &key, json!({ "fetched_at": ts, "count": total, "feeds": feeds, "failed": failed.len() }))
+        self.set_status(source, version, &key, json!({ "fetched_at": ts, "count": total, "feeds": feeds, "failed": failed.len() }))
             .await?;
-        tracing::info!(version, arch, packages = total, feeds = feeds.len(), "包索引已入库");
+        tracing::info!(source = source.slug(), version, arch, packages = total, feeds = feeds.len(), "包索引已入库");
 
         Ok(json!({
-            "version": version, "arch": arch, "count": total, "feeds": feeds, "indexed_at": ts,
+            "source": source.slug(), "version": version, "arch": arch, "count": total, "feeds": feeds, "indexed_at": ts,
             "failed_feeds": failed, "summary": per_feed, "cached": false
         }))
     }
 
-    pub async fn arch_for(&self, version: &str, target: &str, subtarget: &str) -> Result<String, ApiError> {
-        self.ensure_profiles(version, target, subtarget).await?;
+    pub async fn arch_for(&self, source: Source, version: &str, target: &str, subtarget: &str) -> Result<String, ApiError> {
+        self.ensure_profiles(source, version, target, subtarget).await?;
         let db = self.db.lock().await;
         let arch: Option<String> = db
             .query_row(
-                "SELECT arch_packages FROM meta_targets WHERE version=?1 AND target=?2 AND subtarget=?3",
-                params![version, target, subtarget],
+                "SELECT arch_packages FROM meta_targets WHERE source=?1 AND version=?2 AND target=?3 AND subtarget=?4",
+                params![source.slug(), version, target, subtarget],
                 |r| r.get(0),
             )
             .optional()?
@@ -742,7 +799,7 @@ impl MetaService {
         arch.filter(|a| !a.is_empty()).ok_or_else(|| {
             ApiError::not_found(
                 Code::UnknownCoordinate,
-                format!("{version} 的 {target}/{subtarget} 没有 arch 信息，请刷新 target 列表"),
+                format!("{} 的 {version} {target}/{subtarget} 没有 arch 信息，请刷新 target 列表", source.label()),
             )
         })
     }
@@ -750,6 +807,7 @@ impl MetaService {
     /// 可选包搜索。`exclude` 传出厂包，避免同一个包既能"加"又已经在固件里。
     pub async fn search_packages(
         &self,
+        source: Source,
         version: &str,
         arch: &str,
         q: &str,
@@ -767,20 +825,20 @@ impl MetaService {
         let db = self.db.lock().await;
         let mut stmt = db.prepare(
             "SELECT name, version_str, feed FROM meta_packages
-             WHERE version=?1 AND arch=?2 AND lower(name) LIKE ?3
-             ORDER BY (lower(name) LIKE ?4) DESC, length(name), name
-             LIMIT ?5",
+             WHERE source=?1 AND version=?2 AND arch=?3 AND lower(name) LIKE ?4
+             ORDER BY (lower(name) LIKE ?5) DESC, length(name), name
+             LIMIT ?6",
         )?;
         let rows: Vec<(String, String, String)> = stmt
-            .query_map(params![version, arch, like, prefix, limit], |r| {
+            .query_map(params![source.slug(), version, arch, like, prefix, limit], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?
             .filter_map(Result::ok)
             .collect();
         drop(stmt);
         let total: i64 = db.query_row(
-            "SELECT COUNT(*) FROM meta_packages WHERE version=?1 AND arch=?2 AND lower(name) LIKE ?3",
-            params![version, arch, like],
+            "SELECT COUNT(*) FROM meta_packages WHERE source=?1 AND version=?2 AND arch=?3 AND lower(name) LIKE ?4",
+            params![source.slug(), version, arch, like],
             |r| r.get(0),
         )?;
 
@@ -789,15 +847,15 @@ impl MetaService {
             .filter(|(n, _, _)| !exclude.iter().any(|e| e == n))
             .map(|(n, v, feed)| json!({ "name": n, "version": v, "feed": feed }))
             .collect();
-        Ok(json!({ "version": version, "arch": arch, "query": q, "packages": items, "matched_total": total }))
+        Ok(json!({ "source": source.slug(), "version": version, "arch": arch, "query": q, "packages": items, "matched_total": total }))
     }
 
     /// 该 (target, subtarget) 是否在这个版本的 targets 列表里
-    async fn scope_known(&self, db: &Db, version: &str, target: &str, subtarget: &str) -> bool {
+    async fn scope_known(&self, source: Source, db: &Db, version: &str, target: &str, subtarget: &str) -> bool {
         let db = db.lock().await;
         db.query_row(
-            "SELECT COUNT(*) FROM meta_targets WHERE version=?1 AND target=?2 AND subtarget=?3",
-            params![version, target, subtarget],
+            "SELECT COUNT(*) FROM meta_targets WHERE source=?1 AND version=?2 AND target=?3 AND subtarget=?4",
+            params![source.slug(), version, target, subtarget],
             |r| r.get::<_, i64>(0),
         )
         .unwrap_or(0)
@@ -805,11 +863,11 @@ impl MetaService {
     }
 
     /// 该机型是否已在库里（**不**触发抓取，给 apply 复查用）
-    pub async fn device_exists(&self, version: &str, target: &str, subtarget: &str, profile: &str) -> bool {
+    pub async fn device_exists(&self, source: Source, version: &str, target: &str, subtarget: &str, profile: &str) -> bool {
         let db = self.db.lock().await;
         db.query_row(
-            "SELECT COUNT(*) FROM meta_devices WHERE version=?1 AND target=?2 AND subtarget=?3 AND profile_key=?4",
-            params![version, target, subtarget, profile],
+            "SELECT COUNT(*) FROM meta_devices WHERE source=?1 AND version=?2 AND target=?3 AND subtarget=?4 AND profile_key=?5",
+            params![source.slug(), version, target, subtarget, profile],
             |r| r.get::<_, i64>(0),
         )
         .unwrap_or(0)
@@ -820,25 +878,35 @@ impl MetaService {
     /// 出厂包按 subtarget 一致，所以取该子目标任意一行的 default_packages 即可，不必全表扫。
     /// 某机型的官方 `images[]` 原始 JSON（产物对齐与下载列表的数据源）。
     /// 返回 `"[]"` 表示库里没有这个机型；调用方应先 `device_exists` 拦住。
-    pub async fn device_images_json(&self, version: &str, target: &str, subtarget: &str, profile: &str) -> Result<String, ApiError> {
-        self.ensure_profiles(version, target, subtarget).await?;
+    pub async fn device_images_json(
+        &self,
+        source: Source,
+        version: &str,
+        target: &str,
+        subtarget: &str,
+        profile: &str,
+    ) -> Result<String, ApiError> {
+        self.ensure_profiles(source, version, target, subtarget).await?;
         let db = self.db.lock().await;
         let raw: Option<String> = db
             .query_row(
-                "SELECT images FROM meta_devices WHERE version=?1 AND target=?2 AND subtarget=?3 AND profile_key=?4",
-                params![version, target, subtarget, profile],
+                "SELECT images FROM meta_devices WHERE source=?1 AND version=?2 AND target=?3 AND subtarget=?4 AND profile_key=?5",
+                params![source.slug(), version, target, subtarget, profile],
                 |r| r.get(0),
             )
             .optional()?;
         Ok(raw.unwrap_or_else(|| "[]".into()))
     }
 
-    pub async fn factory_packages(&self, version: &str, target: &str, subtarget: &str) -> Vec<String> {
+    /// 该源该子目标的出厂包。**两边差别很大**（实测 24.10 ath79/generic：
+    /// ImmortalWrt 38 个含 luci，OpenWrt 29 个不含 luci）—— 所以必须按源取，
+    /// 拿错源的出厂包会让告警把「固件里其实没有 LuCI」判成正常。
+    pub async fn factory_packages(&self, source: Source, version: &str, target: &str, subtarget: &str) -> Vec<String> {
         let db = self.db.lock().await;
         let raw: Option<String> = db
             .query_row(
-                "SELECT default_packages FROM meta_devices WHERE version=?1 AND target=?2 AND subtarget=?3 LIMIT 1",
-                params![version, target, subtarget],
+                "SELECT default_packages FROM meta_devices WHERE source=?1 AND version=?2 AND target=?3 AND subtarget=?4 LIMIT 1",
+                params![source.slug(), version, target, subtarget],
                 |r| r.get(0),
             )
             .ok();
@@ -846,9 +914,11 @@ impl MetaService {
             .unwrap_or_default()
     }
 
-    /// 某包在该 (version, arch) 是否存在（配方 apply / 构建提交都要用）
+    /// 某包在该 (source, version, arch) 是否存在（配方 apply / 构建提交都要用）。
+    /// `None` = 该源该 arch 还没建索引（调用方给「未校验」而不是「包不存在」）。
     pub async fn packages_exist(
         &self,
+        source: Source,
         version: &str,
         arch: &str,
         names: &[String],
@@ -858,7 +928,11 @@ impl MetaService {
         }
         let db = self.db.lock().await;
         let indexed: i64 = db
-            .query_row("SELECT COUNT(*) FROM meta_packages WHERE version=?1 AND arch=?2", params![version, arch], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM meta_packages WHERE source=?1 AND version=?2 AND arch=?3",
+                params![source.slug(), version, arch],
+                |r| r.get(0),
+            )
             .unwrap_or(0);
         if indexed == 0 {
             return Ok(None); // 没索引 → 无法判断，让调用方给"未校验"警告
@@ -867,8 +941,8 @@ impl MetaService {
         for n in names {
             let hit: Option<String> = db
                 .query_row(
-                    "SELECT name FROM meta_packages WHERE version=?1 AND arch=?2 AND name=?3",
-                    params![version, arch, n],
+                    "SELECT name FROM meta_packages WHERE source=?1 AND version=?2 AND arch=?3 AND name=?4",
+                    params![source.slug(), version, arch, n],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -889,59 +963,74 @@ impl MetaService {
         fetched_at == 0 || now_ts() - fetched_at > ttl_secs
     }
 
-    fn raw_status(&self, db: &rusqlite::Connection, version: &str, kind: &str) -> Result<Option<Value>, ApiError> {
+    fn raw_status(&self, source: Source, db: &rusqlite::Connection, version: &str, kind: &str) -> Result<Option<Value>, ApiError> {
         let raw: Option<String> = db
-            .query_row("SELECT data FROM meta_status WHERE version=?1 AND kind=?2", params![version, kind], |r| r.get(0))
+            .query_row(
+                "SELECT data FROM meta_status WHERE source=?1 AND version=?2 AND kind=?3",
+                params![source.slug(), version, kind],
+                |r| r.get(0),
+            )
             .optional()?;
         Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
     }
 
-    async fn set_status(&self, version: &str, kind: &str, data: Value) -> Result<(), ApiError> {
+    async fn set_status(&self, source: Source, version: &str, kind: &str, data: Value) -> Result<(), ApiError> {
         let db = self.db.lock().await;
         db.execute(
-            "INSERT INTO meta_status(version,kind,data,updated_at) VALUES(?1,?2,?3,?4)
-             ON CONFLICT(version,kind) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
-            params![version, kind, data.to_string(), now_ts()],
+            "INSERT INTO meta_status(source,version,kind,data,updated_at) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(source,version,kind) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
+            params![source.slug(), version, kind, data.to_string(), now_ts()],
         )?;
         Ok(())
     }
 
-    pub async fn meta_status(&self, version: &str) -> Result<Value, ApiError> {
+    pub async fn meta_status(&self, source: Source, version: &str) -> Result<Value, ApiError> {
         self.check_version(version)?;
         let db = self.db.lock().await;
-        let mut stmt = db.prepare("SELECT kind,data,updated_at FROM meta_status WHERE version=?1 ORDER BY kind")?;
+        let mut stmt = db.prepare("SELECT kind,data,updated_at FROM meta_status WHERE source=?1 AND version=?2 ORDER BY kind")?;
         let rows: Vec<Value> = stmt
-            .query_map(params![version], |r| {
+            .query_map(params![source.slug(), version], |r| {
                 let raw: String = r.get(1)?;
                 Ok(json!({ "kind": r.get::<_, String>(0)?, "data": serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null), "updated_at": r.get::<_, i64>(2)? }))
             })?
             .filter_map(Result::ok)
             .collect();
         drop(stmt);
-        let (cached, total) = coverage(&db, version)?;
-        Ok(json!({ "version": version, "entries": rows, "coverage": { "subtargets_with_profiles": cached, "subtargets_total": total } }))
+        let (cached, total) = coverage(source, &db, version)?;
+        Ok(json!({
+            "source": source.slug(),
+            "version": version,
+            "download_base": self.base(source),
+            "entries": rows,
+            "coverage": { "subtargets_with_profiles": cached, "subtargets_total": total }
+        }))
     }
 }
 
-/// 已缓存机型数据的子目标数 / 该版本子目标总数
-fn coverage(db: &rusqlite::Connection, version: &str) -> Result<(i64, i64), ApiError> {
+/// 该源已缓存机型数据的子目标数 / 该源该版本子目标总数。
+/// 两边都必须限定同一个源，否则 OpenWrt 页会拿 ImmortalWrt 的 94 个子目标当分母。
+fn coverage(source: Source, db: &rusqlite::Connection, version: &str) -> Result<(i64, i64), ApiError> {
     let total: i64 = db
-        .query_row("SELECT COUNT(*) FROM meta_targets WHERE version=?1", params![version], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM meta_targets WHERE source=?1 AND version=?2",
+            params![source.slug(), version],
+            |r| r.get(0),
+        )
         .unwrap_or(0);
     // 只数“targets 列表里真存在的”子目标：不然状态表里多出一条乱填的 scope，
     // 就会出现 coverage 91/90 这种颜面扫地的数字。
     let cached: i64 = db
         .query_row(
             "SELECT COUNT(*) FROM meta_targets mt
-             WHERE mt.version=?1 AND (
+             WHERE mt.source=?1 AND mt.version=?2 AND (
                  EXISTS (SELECT 1 FROM meta_devices d
-                          WHERE d.version=mt.version AND d.target=mt.target AND d.subtarget=mt.subtarget)
+                          WHERE d.source=mt.source AND d.version=mt.version AND d.target=mt.target AND d.subtarget=mt.subtarget)
                  OR EXISTS (SELECT 1 FROM meta_status s
-                             WHERE s.version=mt.version
+                             WHERE s.source=mt.source AND s.version=mt.version
                                AND s.kind='profiles:' || mt.target || '/' || mt.subtarget
                                AND json_extract(s.data,'$.empty') = 1)
              )",
-            params![version],
+            params![source.slug(), version],
             |r| r.get(0),
         )
         .unwrap_or(0);

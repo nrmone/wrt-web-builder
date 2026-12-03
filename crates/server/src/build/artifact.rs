@@ -921,6 +921,7 @@ mod tests {
             listen: "127.0.0.1:0".into(),
             data_dir: dir.to_path_buf(),
             download_base: "https://downloads.immortalwrt.org".into(),
+            openwrt_download_base: "https://downloads.openwrt.org".into(),
             auto_refresh: false,
             refresh_interval_hours: 24,
             snapshots_ttl_hours: 6,

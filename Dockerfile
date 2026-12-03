@@ -1,4 +1,4 @@
-# ImmortalWrt 固件构建工具 —— 多阶段构建（P4）
+# WRT 固件构建工具 —— 多阶段构建（P4）
 #
 # 结论：最终镜像里只有一个 Rust 二进制 + ca 证书，**没有 node、没有 cargo**。
 # 分四段：① node 出前端 dist → ② cargo 出后端二进制 → ③ 干净的运行层。
@@ -61,7 +61,7 @@ RUN find crates -name '*.rs' -exec touch {} + \
 
 # 自检：这一步失败就说明"二进制里没有前端"，宁可构建失败也别交付一个打开是白屏的镜像。
 # 判据是从二进制里 grep dist 的挂载点字符串 —— 内嵌失败时 rust-embed 是静默的（见 build.rs）。
-RUN grep -a -q '<div id="root"' target/release/iwrt-builder \
+RUN grep -a -q '<div id="root"' target/release/wrt-web-builder \
  || (echo "构建产物里找不到前端 index.html 的痕迹：内嵌没生效，检查 #[folder] 与 COPY 的路径" && false)
 
 # ───────────────────────── 3. 运行层 ─────────────────────────
@@ -137,7 +137,12 @@ RUN set -eux; \
 # 这样 bind mount 出来的数据目录落在同一台机器上时不容易出现"容器写不进去"。
 # 如果你的 data 目录属主不是这个，用 compose 里的 user: 覆盖，别改镜像。
 #
-# 不要另造一个叫 iwrt 的**组**：GID 100 已被基础镜像里的 users 占着，groupadd 会直接失败，
+# 用户名从 iwrt 改成 wrt（随项目改名）：**只改名字，UID/GID 保持 1000:100**。
+# 宿主机上 bind 出来的数据目录是按 UID 认主的，改名字不影响可写；
+# 一旦改 UID，宿主机上属主为 1000 的 /data 就不再属于运行用户，
+# 现象是体检报 workdir_not_writable / ib_cache_not_writable。
+#
+# 不要另造一个叫 wrt 的**组**：GID 100 已被基础镜像里的 users 占着，groupadd 会直接失败，
 # 旧写法用 `2>/dev/null || true` 把那句失败吞了，于是镜像里根本没有名叫 iwrt 的组，
 # 下一句 `chown -R iwrt:iwrt` 按组名解析就报 `chown: invalid group: 'iwrt:iwrt'`，
 # 整个构建挂在运行层（Unraid 宿主机上实测，exit code 1）。
@@ -145,11 +150,11 @@ RUN set -eux; \
 # 末尾把 id 与目录属主打进构建日志 —— 以后再改这段，出错时能直接看到 uid/gid，
 # 而不是又只剩一条没头没尾的 exit code 1。
 RUN groupadd -g 100 users 2>/dev/null || true \
- && useradd -u 1000 -g 100 -M -d /data -s /usr/sbin/nologin iwrt \
+ && useradd -u 1000 -g 100 -M -d /data -s /usr/sbin/nologin wrt \
  && install -d -o 1000 -g 100 /data \
- && id iwrt && ls -ld /data
+ && id wrt && ls -ld /data
 
-COPY --from=backend /app/target/release/iwrt-builder /usr/local/bin/iwrt-builder
+COPY --from=backend /app/target/release/wrt-web-builder /usr/local/bin/wrt-web-builder
 
 # 运行期默认值：数据落在 /data（compose 把它 bind 出来），监听 0.0.0.0:8080 供宿主机访问。
 # 这里只留「启动前才能定」的两项。可调项（含 SSH 连接信息）都存在数据目录的 app.db（设置页），
@@ -157,11 +162,11 @@ COPY --from=backend /app/target/release/iwrt-builder /usr/local/bin/iwrt-builder
 ENV IWRT_LISTEN=0.0.0.0:8080 \
     IWRT_DATA_DIR=/data
 
-USER iwrt
+USER wrt
 WORKDIR /data
 
 EXPOSE 8080
 
 # 没写 HEALTHCHECK：本机模式虽然装了 curl，但把健康检查绑到一个可能被镜像源坑到的
 # 工具上不值当。要健康检查就用 compose 侧的办法，或在宿主机上 curl http://127.0.0.1:8080/api/health。
-ENTRYPOINT ["/usr/local/bin/iwrt-builder"]
+ENTRYPOINT ["/usr/local/bin/wrt-web-builder"]

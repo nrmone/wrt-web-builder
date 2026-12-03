@@ -10,10 +10,10 @@
 //!   cargo test --test retention_ssh -- --nocapture --test-threads=1
 //! ```
 
-use iwrt_builder::build::retention;
-use iwrt_builder::config::{Config, SshConfig};
-use iwrt_builder::runner::ssh::SshRunner;
-use iwrt_builder::runner::Runner;
+use wrt_web_builder::build::retention;
+use wrt_web_builder::config::{Config, SshConfig};
+use wrt_web_builder::runner::ssh::SshRunner;
+use wrt_web_builder::runner::Runner;
 
 const MB: u64 = 1024 * 1024;
 
@@ -24,13 +24,14 @@ fn env() -> Option<(Config, SshRunner)> {
         listen: "127.0.0.1:0".into(),
         data_dir: std::env::temp_dir().join("iwrt-retention-ssh"),
         download_base: "https://downloads.immortalwrt.org".into(),
+        openwrt_download_base: "https://downloads.openwrt.org".into(),
         auto_refresh: false,
         refresh_interval_hours: 6,
         snapshots_ttl_hours: 24,
         keep_build_artifacts: 10,
         ib_max_gb: 20,
         repo_cache_max_gb: 2,
-        builder_mode: iwrt_builder::config::BuilderMode::Ssh,
+        builder_mode: wrt_web_builder::config::BuilderMode::Ssh,
         workdir: "/opt/wrtbuilder".into(),
         ib_cache_dir: "/opt/wrtbuilder/ib".into(),
         build_jobs: None,
@@ -51,7 +52,7 @@ async fn fake_combo(runner: &SshRunner, sandbox: &str, name: &str, mega: u64, da
     let dir = format!("{sandbox}/{name}");
     let cmd = format!(
         "mkdir -p {d} && dd if=/dev/zero of={d}/blob bs=1M count={m} status=none && touch {d}/.iwrt-ib && touch -d '{g} days ago' {d}/.iwrt-ib",
-        d = iwrt_builder::spec::sh_quote(&dir),
+        d = wrt_web_builder::spec::sh_quote(&dir),
         m = mega,
         g = days_ago
     );
@@ -72,7 +73,7 @@ async fn ib_cache_evicts_whole_combo_least_recently_used_first() {
     fake_combo(&runner, &sandbox, "snapshots-armvirt-64", 2, 0).await;
 
     let (total, entries) = retention::ib_usage(&runner, &sandbox).await.unwrap();
-    println!("沙箱用量 {}，条目 {} 个", iwrt_builder::runner::human_bytes(total), entries.len());
+    println!("沙箱用量 {}，条目 {} 个", wrt_web_builder::runner::human_bytes(total), entries.len());
     assert_eq!(entries.len(), 3, "{entries:?}");
     assert!(total >= 6 * MB, "三个 2 MB 组合至少 6 MB，实际 {total}");
     // 排序键必须是"标记文件的 mtime"，不是"目录创建时间"（三个目录是同一秒建的）
@@ -90,7 +91,7 @@ async fn ib_cache_evicts_whole_combo_least_recently_used_first() {
     // 上限 = 两个较新组合之和 → 只该删最老的那个
     let limit = total - oldest.bytes;
     let (deleted, freed) = retention::evict_ib(&runner, &sandbox, limit).await.unwrap();
-    println!("淘汰：{:?}（释放 {}）", deleted, iwrt_builder::runner::human_bytes(freed));
+    println!("淘汰：{:?}（释放 {}）", deleted, wrt_web_builder::runner::human_bytes(freed));
     assert_eq!(deleted.len(), 1, "只删一个就该回到限内：{deleted:?}");
     assert!(deleted[0].ends_with("24.10.7-ath79-generic"), "该删最没用的：{deleted:?}");
     assert!(freed >= 2 * MB, "{freed}");
@@ -145,8 +146,8 @@ async fn sweeps_remote_build_dirs_left_by_dead_processes() {
     let sb = format!("{}/test-builds-sweep", cfg.workdir);
     runner.exec_checked(&format!("rm -rf {sb} && mkdir -p {sb}/builds")).await.unwrap();
 
-    let db = iwrt_builder::db::open_memory().unwrap();
-    let now = iwrt_builder::db::now_ts();
+    let db = wrt_web_builder::db::open_memory().unwrap();
+    let now = wrt_web_builder::db::now_ts();
     {
         let g = db.lock().await;
         // id 是写死的测试串，直接拼进 SQL；这里不想为了 params! 把 rusqlite 变成 dev-dependency

@@ -15,7 +15,7 @@
  *      也就是"就算绕过前端也提交不出去"，而不是只有一句红字。
  * ⚠ 因此本脚本只 POST 故意带错的 spec，绝不 POST 合法 spec（那会真起一次构建）。
  */
-import { BASE, focusShot, openPage, report, selectCombo, shot } from './helpers.mjs'
+import { BASE, SRC, focusShot, openPage, report, selectCombo, shot } from './helpers.mjs'
 
 const PW = 'Adm$in\'Pw`1' // 含 $ 、单引号、反引号：shell 拼接最容易翻车的三种
 const TS = Date.now()
@@ -94,7 +94,7 @@ try {
     : fail(`输入框竟然收下了换行：${JSON.stringify(userAfter)}`)
   await expectBackendAgrees({ pppoe: { enabled: true, username: 'bad\nuser', password: '' } }, 'pppoe.username', 'newline_in_value')
   const nlRec = await page.request.post(`${BASE}/api/recipes`, {
-    data: { name: `e2e-换行-${TS}`, spec: { version: '25.12.2', target: 'ath79', subtarget: 'generic', profile_key: '8dev_carambola2', pppoe: { enabled: true, username: 'bad\nuser', password: 'whatever' } } },
+    data: { source: SRC, name: `e2e-换行-${TS}`, spec: { version: '25.12.2', target: 'ath79', subtarget: 'generic', profile_key: '8dev_carambola2', pppoe: { enabled: true, username: 'bad\nuser', password: 'whatever' } } },
     headers: { 'content-type': 'application/json' },
   })
   const nlBody = await nlRec.json()
@@ -125,7 +125,7 @@ try {
 
   // 配方这条路也要收得下这份口令（存进去会被脱敏，但 201 说明它没被判非法）
   const rec = await page.request.post(`${BASE}/api/recipes`, {
-    data: { name: `e2e-口令配方-${TS}`, spec: { version: '25.12.2', target: 'ath79', subtarget: 'generic', profile_key: '8dev_carambola2', root_password: PW, pppoe: { enabled: true, username: 'user@isp', password: PW } } },
+    data: { source: SRC, name: `e2e-口令配方-${TS}`, spec: { version: '25.12.2', target: 'ath79', subtarget: 'generic', profile_key: '8dev_carambola2', root_password: PW, pppoe: { enabled: true, username: 'user@isp', password: PW } } },
     headers: { 'content-type': 'application/json' },
   })
   const recBody = await rec.json()
@@ -150,6 +150,7 @@ try {
   // ---------- 8. 套用配方后：口令字段提示"需重填" ----------
   const driftId = await page.request.post(`${BASE}/api/recipes`, {
     data: {
+      source: SRC,
       name: `e2e-需重填-${TS}`,
       spec: { version: '25.12.2', target: 'ath79', subtarget: 'generic', profile_key: '8dev_carambola2', root_password: PW, pppoe: { enabled: true, username: 'user@isp', password: PW } },
     },
@@ -237,7 +238,7 @@ async function expectBackendAgrees(patch, field, code) {
 }
 
 async function postBuild(spec) {
-  const res = await page.request.post(`${BASE}/api/builds`, { data: spec, headers: { 'content-type': 'application/json' } })
+  const res = await page.request.post(`${BASE}/api/builds`, { data: { ...spec, source: SRC }, headers: { 'content-type': 'application/json' } })
   return { status: res.status(), ...(await res.json()) }
 }
 

@@ -13,14 +13,14 @@ use std::time::Duration;
 use salvo::prelude::*;
 use serde_json::Value;
 
-use iwrt_builder::api;
-use iwrt_builder::app::{set_app, App};
-use iwrt_builder::build::events::{self, BusRegistry, EventBus, Redactor};
-use iwrt_builder::build::Level;
-use iwrt_builder::config::Config;
-use iwrt_builder::db;
-use iwrt_builder::meta::MetaService;
-use iwrt_builder::settings::Runtime;
+use wrt_web_builder::api;
+use wrt_web_builder::app::{set_app, App};
+use wrt_web_builder::build::events::{self, BusRegistry, EventBus, Redactor};
+use wrt_web_builder::build::Level;
+use wrt_web_builder::config::Config;
+use wrt_web_builder::db;
+use wrt_web_builder::meta::MetaService;
+use wrt_web_builder::settings::Runtime;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -120,8 +120,8 @@ async fn sse_endpoint_replays_redacts_and_says_done() {
         prefetching: Arc::new(AtomicBool::new(false)),
         envchecking: Arc::new(AtomicBool::new(false)),
         buses: BusRegistry::new(),
-        secrets: Arc::new(iwrt_builder::build::pipeline::SecretVault::new()),
-        wake: iwrt_builder::build::queue::Wakeup::default(),
+        secrets: Arc::new(wrt_web_builder::build::pipeline::SecretVault::new()),
+        wake: wrt_web_builder::build::queue::Wakeup::default(),
     });
     set_app(app.clone());
 
@@ -209,7 +209,9 @@ async fn sse_endpoint_replays_redacts_and_says_done() {
 
     // ── 5. 没把 P1 的接口顶掉。salvo 是"先匹配先赢"的深度优先，
     //    所以 /api/{**rest} 兜底必须排在所有 /api/* 之后，否则 /api/recipes 会被它整个吞掉。
-    for (path, want) in [("/api/health", reqwest::StatusCode::OK), ("/api/recipes", reqwest::StatusCode::OK), ("/api/versions", reqwest::StatusCode::OK)] {
+    // recipes / versions 现在都必须带 source（不带是 400，不是被兜底路由吞掉），
+    // 这里带上的目的只是验证路由顺序：兜底 /api/{**rest} 不能排在它们前面
+    for (path, want) in [("/api/health", reqwest::StatusCode::OK), ("/api/recipes?source=immortalwrt", reqwest::StatusCode::OK), ("/api/versions?source=immortalwrt", reqwest::StatusCode::OK)] {
         let r = read_all(format!("{base}{path}"), &[]).await;
         assert_eq!(r.status, want, "{path} 被兜底路由顶掉了：{}", r.body);
         assert!(r.ctype.starts_with("application/json"), "{path} → {}", r.ctype);

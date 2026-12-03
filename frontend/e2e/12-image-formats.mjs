@@ -28,7 +28,7 @@
  *   请求仍必然 400（不会真构建），但能看清 boot 那一条在不在错误列表里。
  *   配方走 /api/recipes（存/读不发构建），测完删掉。
  */
-import { BASE, openPage, report, selectCombo, shot } from './helpers.mjs'
+import { BASE, SRC, openPage, report, selectCombo, shot } from './helpers.mjs'
 
 const TS = Date.now()
 const { browser, page, problems } = await openPage({ expectedFailures: [/api\/builds/, /api\/recipes/] })
@@ -86,7 +86,10 @@ async function ensurePartsizeOn() {
 }
 function baseSpec(over = {}) {
   // 与页面当前选择无关的一份合法 ath79 spec（只用来打后端，不起构建）
+  // source 写在这里：这些 spec 全部 POST 给 /api/builds，而它必须有 source。
+  // 有一处会把它当配方的 spec 送出去（老形状兼容那条），多出来的键后端会忽略 —— 无副作用。
   return {
+    source: SRC,
     version: '25.12.2', target: 'ath79', subtarget: 'generic', profile_key: '8dev_carambola2',
     packages: [], thirdparty: [], pppoe: { enabled: false, username: '', password: '' },
     lan_ip: '123.123.123.123', hostname: '', root_password: '', ipv6: true,
@@ -308,7 +311,7 @@ try {
   const oldSpec = baseSpec()
   delete oldSpec.image_formats
   const rec = await page.request.post(`${BASE}/api/recipes`, {
-    data: { name: `e2e-格式兼容-${TS}`, note: '不带 image_formats 的老形状', spec: oldSpec, overwrite: false },
+    data: { source: SRC, name: `e2e-格式兼容-${TS}`, note: '不带 image_formats 的老形状', spec: oldSpec, overwrite: false },
     headers: { 'content-type': 'application/json' },
   })
   const recBody = await rec.json().catch(() => ({}))

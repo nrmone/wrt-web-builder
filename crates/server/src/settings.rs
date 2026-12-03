@@ -613,7 +613,12 @@ mod tests {
         assert_eq!(c.build_jobs, None, "build_jobs 空 = nproc");
         assert!(c.auto_refresh);
         assert_eq!(c.ssh.port, 22);
-        assert_eq!(c.workdir, "data/builder", "派生路径与设置无关，来自数据目录");
+        // 派生路径与设置无关，来自数据目录；且必须绝对（本机模式子进程 cwd 固定在 /）
+        assert!(
+            c.workdir.ends_with("/data/builder") && c.workdir.starts_with('/'),
+            "派生路径与设置无关，来自数据目录：{}",
+            c.workdir
+        );
 
         // 只存了部分列：其余仍是默认
         {

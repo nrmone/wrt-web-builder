@@ -8,7 +8,7 @@
 #      一次都不出现 —— 用哨兵串去搜，命中必须为 0。
 #
 # 跑法（用仓库 data/ 的**副本**，绝不碰真数据）：
-#   cargo build --release                 # 或 REL=./target/debug/iwrt-builder
+#   cargo build --release                 # 或 REL=./target/debug/wrt-web-builder
 #   scripts/smoke-restart.sh                          # MODE=ssh（默认）
 #   MODE=local scripts/smoke-restart.sh               # 本机/本容器模式（见下）
 #
@@ -33,7 +33,7 @@
 set -uo pipefail
 
 REPO=${REPO:-$(cd "$(dirname "$0")/.." && pwd)}
-REL=${REL:-$REPO/target/release/iwrt-builder}
+REL=${REL:-$REPO/target/release/wrt-web-builder}
 REG=${REG:-/tmp/iwrt-restart-reg}
 PORT=${PORT:-8097}
 API=http://127.0.0.1:$PORT
@@ -42,6 +42,9 @@ SENT=SENTINEL-kq9Z-pw
 # 若与 SENT 同名，"app.db 命中 0"这条就永远红 —— 那会掩盖真正要盯的三类秘密。
 SSH_PW=SENTINEL-ssh-m4X
 MODE=${MODE:-ssh}
+# 冒烟只跑一个源就够了，但必须显式带：0.2.0 起所有 /api/* 都要 source（不带就 400）。
+# 想换 OpenWrt 页跑一遍：SRC=openwrt bash scripts/smoke-restart.sh
+SRC=${SRC:-immortalwrt}
 # 本机模式要一个能真构建的机型；默认官方 x86/64（ImageBuilder 只有 x86_64，所以本机模式只能选这类机型）
 LV=${LOCAL_VERSION:-25.12.2}; LT=${LOCAL_TARGET:-x86}; LS=${LOCAL_SUBTARGET:-64}; LP=${LOCAL_PROFILE:-generic}
 # 工作目录不再是 env 能指定的：它从 IWRT_DATA_DIR 派生（<数据目录>/builder，0.2.0 起）
@@ -119,9 +122,9 @@ ok "已播种设置（可调项在 app.db，不在 env）"
 case "$MODE" in
   ssh)   grep -q 'ssh 模式但没存 SSH 口令' /tmp/iwrt-restart-server1.log \
            && bad "播种后仍报缺口令" || ok "ssh 模式与口令已进设置（启动日志无缺口令告警）" ;;
-  local) grep -q 'builder_mode=local' /tmp/iwrt-restart-server1.log \
+  local) grep -q 'builder_mode="local"' /tmp/iwrt-restart-server1.log \
            && ok "启动日志确认本机模式：$(grep -o 'builder_mode=[a-z]*' /tmp/iwrt-restart-server1.log | head -1)" \
-           || bad "启动日志里没有 builder_mode=local"
+           || bad "启动日志里没有 builder_mode=\"local\"（tracing 给字段值带引号，别按无引号 grep）"
          # 本机模式不该去连构建机，也不该提缺 SSH 口令
          grep -q '没存 SSH 口令' /tmp/iwrt-restart-server1.log \
            && bad "本机模式却报了 SSH 口令相关日志（说明模式没生效）" || ok "本机模式没有 SSH 口令相关日志" ;;
@@ -129,22 +132,22 @@ esac
 
 if [ "$MODE" = local ]; then
   title "本机模式：先把这次要用到的元数据拉下来（device_exists 要查机型）"
-  curl -s -X POST "$API/api/refresh?scope=versions" -o /dev/null
-  curl -s -X POST "$API/api/refresh?scope=targets&version=$LV" -o /dev/null
-  curl -s "$API/api/devices?version=$LV&target=$LT&subtarget=$LS" -o /dev/null
+  curl -s -X POST "$API/api/refresh?source=$SRC&scope=versions" -o /dev/null
+  curl -s -X POST "$API/api/refresh?source=$SRC&scope=targets&version=$LV" -o /dev/null
+  curl -s "$API/api/devices?source=$SRC&version=$LV&target=$LT&subtarget=$LS" -o /dev/null
 fi
 
 title "发起一次构建（三类秘密都含哨兵串），趁 running 把进程 kill -9"
 if [ "$MODE" = local ]; then
-  BODY=$(jq -nc --arg s "$SENT" --arg v "$LV" --arg t "$LT" --arg u "$LS" --arg p "$LP" \
-    '{version:$v,target:$t,subtarget:$u,profile_key:$p,
+  BODY=$(jq -nc --arg o "$SRC" --arg s "$SENT" --arg v "$LV" --arg t "$LT" --arg u "$LS" --arg p "$LP" \
+    '{source:$o,version:$v,target:$t,subtarget:$u,profile_key:$p,
       hostname:"gw-home",lan_ip:"192.168.1.50",
       pppoe:{enabled:true,username:"isp-user",password:("ppp@"+$s)},
       wifi:{ssid:"HomeAP",key:("wifi@"+$s)},
       root_password:("Adm$"+$s+"Pw`1"),
       packages:["curl"]}')
 else
-  BODY=$(jq -nc --arg s "$SENT" '{version:"24.10.7",target:"ath79",subtarget:"generic",profile_key:"8dev_carambola2",
+  BODY=$(jq -nc --arg o "$SRC" --arg s "$SENT" '{source:$o,version:"24.10.7",target:"ath79",subtarget:"generic",profile_key:"8dev_carambola2",
     hostname:"gw-home",lan_ip:"192.168.1.50",
     pppoe:{enabled:true,username:"isp-user",password:("ppp@"+$s)},
     wifi:{ssid:"HomeAP",key:("wifi@"+$s)},
@@ -185,9 +188,9 @@ MODE_NOW=$(curl -s "$API/api/settings" | jq -r .builder_mode)
 curl -s $API/api/builds/$ID | jq -r '"  status=\(.status) err_code=\(.err_code // "-")"'
 [ "$(curl -s $API/api/builds/$ID | jq -r .status)" = "interrupted" ] && ok "running → interrupted" || bad "状态不是 interrupted"
 curl -s $API/api/builds/$ID | jq -r '.err_text' | sed 's/^/  说明：/'
-N_HIST=$(curl -s "$API/api/builds?limit=50" | jq -r '(.builds // .items // .) | length')
+N_HIST=$(curl -s "$API/api/builds?source=$SRC&limit=50" | jq -r '(.builds // .items // .) | length')
 [ "${N_HIST:-0}" -gt 0 ] && ok "历史可读：$N_HIST 条" || bad "历史为空"
-N_REC=$(curl -s "$API/api/recipes" | jq -r '(.recipes // .items // .) | length')
+N_REC=$(curl -s "$API/api/recipes?source=$SRC" | jq -r '(.recipes // .items // .) | length')
 [ "${N_REC:-0}" -gt 0 ] && ok "配方可读：$N_REC 条" || bad "配方为空"
 
 title "哨兵串在日志 / SQLite / SSE 里的命中数（应全为 0）"
@@ -200,11 +203,35 @@ for f in /tmp/iwrt-restart-server1.log /tmp/iwrt-restart-server2.log; do
   n=$(grep -c "$SSH_PW" "$f" 2>/dev/null || true)
   [ "${n:-0}" -eq 0 ] && ok "$(basename "$f") SSH 口令命中 0" || bad "$(basename "$f") 泄漏了 SSH 口令"
 done
-# 本机模式多两处：构建工作目录（明文口令的临时文件本该只在这里、且 0600、结束即删）与 /tmp
+# 本机模式多两处：构建工作目录与 /tmp。
+# 构建目录的语义按"被 kill 的那条构建停在哪个阶段"分两种：
+#   kill 落在注入之前 → 整个目录命中 0（最严）；
+#   kill 落在注入之后（热缓存时常见）→ PPPoE 口令按设计必须明文写进 uci-defaults（固件里要用），
+#   它只允许存在于 builds/<被 kill 的 id>/ 这个中间目录里，且**下一条构建收尾时必须把它清掉**
+#   （`sweep_stale_remote_builds`，在构建结束时跑，成败都跑）。
+#   所以下面不是简单 grep=0，而是：命中只许在 builds/$ID 下，并真发一条新构建验证清理发生。
 if [ "$MODE" = local ]; then
-  n=$(grep -rl "$SENT" "$LWORK" 2>/dev/null | tr '\n' ' ')
-  [ -z "$n" ] && ok "构建工作目录 $LWORK 命中 0" || bad "构建工作目录里留下明文：$n"
-  n2=$(grep -rl "$SENT" /tmp 2>/dev/null | grep -v 'iwrt-restart' | tr '\n' ' ')
+  n=$(grep -rl "$SENT" "$LWORK" 2>/dev/null | grep -v "builds/$ID/" | tr '\n' ' ')
+  if [ -n "$n" ]; then
+    bad "明文出现在构建目录里不该在的位置（排除 builds/$ID 后仍有）：$n"
+  elif grep -rl "$SENT" "$LWORK" >/dev/null 2>&1; then
+    ok "构建目录命中只在 builds/$ID/（注入中间文件，按设计存在）"
+    # 重发的是脚本手里那份原始 BODY（详情接口回的是脱敏 spec，空 pppoe 口令会被 400 打回）
+    curl -s -X POST "$API/api/builds" -H 'Content-Type: application/json' -d "$BODY" >/dev/null
+    GONE=""
+    # 上限 300 s：要盖住整条新构建（热缓存 make image 约 1 分钟 + 收尾）
+    for _ in $(seq 1 300); do
+      [ ! -d "$LWORK/builds/$ID" ] && GONE=1 && break
+      sleep 1
+    done
+    [ -n "$GONE" ] && ok "下一条构建开头把被 kill 的残留目录删了（明文随目录一起消失）" \
+      || bad "残留目录 $LWORK/builds/$ID 没被下一条构建清掉 —— 清理机制失效，明文会长期躺在磁盘上"
+  else
+    ok "构建工作目录 $LWORK 命中 0"
+  fi
+  # 排除两类目录：本测试自己的产物（iwrt-restart*）与 harness 的文件快照
+  # （dsh-workspace-changes-* 里存的是本仓库文件的捕获，脚本原文含哨兵，必然命中 —— 不是构建泄漏）
+  n2=$(grep -rl "$SENT" /tmp 2>/dev/null | grep -v 'iwrt-restart\|dsh-workspace-changes\|\.npm' | tr '\n' ' ')
   [ -z "$n2" ] && ok "/tmp 命中 0（write_text 不该往 /tmp 落明文）" || bad "/tmp 里有明文：$n2"
 fi
 # 库文件与 -wal 都要搜：WAL 模式下最近的写入还在 app.db-wal 里，
@@ -219,8 +246,13 @@ print(sqlite3.connect(sys.argv[1]).execute(
     "select ssh_password from settings where id=1").fetchone()[0])
 PY
 )
-[ "$STORED_PW" = "$SSH_PW" ] && ok "SSH 口令按决策明文在 app.db（界面上写明了）" \
-  || bad "settings 表里的口令不是播种的那条？（拿到 ${#STORED_PW} 字节）"
+# 这条只在 ssh 模式成立：local 模式的播种不含 SSH 口令，库里那列本该是 NULL
+if [ "$MODE" = ssh ]; then
+  [ "$STORED_PW" = "$SSH_PW" ] && ok "SSH 口令按决策明文在 app.db（界面上写明了）" \
+    || bad "settings 表里的口令不是播种的那条？（拿到 ${#STORED_PW} 字节）"
+else
+  echo "  （local 模式：未播种 SSH 口令，跳过「口令在库」断言；库里为 ${STORED_PW}）"
+fi
 EVENTS_HIT=$(uv run python - "$REG/app.db" "$SENT" <<'PY'
 import sqlite3, sys
 db, sent = sys.argv[1], sys.argv[2]

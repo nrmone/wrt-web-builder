@@ -5,6 +5,7 @@
 use rusqlite::{params, Connection};
 
 use super::dirindex::dir_names;
+use crate::config::Source;
 
 /// 解析 targets 目录 → target 名列表（去重、排序，保证前端顺序稳定）
 pub fn parse_targets(index_html: &str) -> Vec<String> {
@@ -30,21 +31,26 @@ pub fn parse_subtargets(index_html: &str) -> Vec<String> {
 /// 也能把已经坏掉的历史行在下一次刷新时自动救回来。
 pub fn store_subtargets(
     conn: &Connection,
+    source: Source,
     version: &str,
     pairs: &[(String, String)],
     ts: i64,
 ) -> Result<usize, rusqlite::Error> {
-    conn.execute("DELETE FROM meta_targets WHERE version = ?1", params![version])?;
+    // 只重建**该源**的这份列表：删全版会把另一个源的 targets 一起抹掉
+    conn.execute(
+        "DELETE FROM meta_targets WHERE source = ?1 AND version = ?2",
+        params![source.slug(), version],
+    )?;
     for (target, subtarget) in pairs {
         conn.execute(
-            "INSERT OR REPLACE INTO meta_targets(version,target,subtarget,arch_packages,profile_count,fetched_at)
-             SELECT ?1, ?2, ?3,
+            "INSERT OR REPLACE INTO meta_targets(source,version,target,subtarget,arch_packages,profile_count,fetched_at)
+             SELECT ?1, ?2, ?3, ?4,
                     (SELECT NULLIF(MAX(d.arch_packages), '') FROM meta_devices d
-                      WHERE d.version = ?1 AND d.target = ?2 AND d.subtarget = ?3),
+                      WHERE d.source = ?1 AND d.version = ?2 AND d.target = ?3 AND d.subtarget = ?4),
                     (SELECT NULLIF(COUNT(*), 0) FROM meta_devices d
-                      WHERE d.version = ?1 AND d.target = ?2 AND d.subtarget = ?3),
-                    ?4",
-            params![version, target, subtarget, ts],
+                      WHERE d.source = ?1 AND d.version = ?2 AND d.target = ?3 AND d.subtarget = ?4),
+                    ?5",
+            params![source.slug(), version, target, subtarget, ts],
         )?;
     }
     Ok(pairs.len())

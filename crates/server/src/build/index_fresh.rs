@@ -110,12 +110,21 @@ async fn index_mtime(http: &Http, dir: &str) -> Option<(DateTime<Utc>, String)> 
 
 /// 给体检与流水线用的入口：把坐标→`arch_packages`（元数据里已有）接上，再跑 [`check`]。
 /// 坐标不齐、或查不到 arch，就返回 None（调用方跳过这一项，不当成错误）。
-pub async fn probe(meta: &crate::meta::MetaService, cfg: &crate::config::Config, version: &str, target: &str, subtarget: &str) -> Option<Freshness> {
+pub async fn probe(
+    meta: &crate::meta::MetaService,
+    source: crate::config::Source,
+    cfg: &crate::config::Config,
+    version: &str,
+    target: &str,
+    subtarget: &str,
+) -> Option<Freshness> {
     if version.is_empty() || target.is_empty() || subtarget.is_empty() {
         return None;
     }
-    let arch = meta.arch_for(version, target, subtarget).await.ok()?;
-    let http = Http::new(&cfg.download_base);
+    // 两个源的 arch 名字可能一样（mips_24kc），但索引在各自的站上，
+    // 所以 arch 与后面的 mtime 都必须来自**这一条构建的源**
+    let arch = meta.arch_for(source, version, target, subtarget).await.ok()?;
+    let http = Http::for_base(source.base_in(cfg));
     Some(check(&http, version, target, subtarget, &arch).await)
 }
 

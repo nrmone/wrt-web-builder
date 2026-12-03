@@ -29,9 +29,8 @@ use crate::build::warn;
 use crate::build::{artifact, envcheck, events, index_fresh, queue, retention, Bridge, Tee, Level, Progress};
 use crate::build::events::EventBus;
 use crate::build::{imagefmt, overlay, repo, toolchain};
-use crate::config::{BuilderMode, Config};
+use crate::config::{BuilderMode, Config, Source};
 use crate::db::Db;
-use crate::meta::http::Http;
 use crate::meta::MetaService;
 use crate::runner::{human_bytes, is_known_noise, RunError, Runner};
 use crate::settings::{make_runner, Runtime};
@@ -782,7 +781,7 @@ impl BuildJob {
 
     async fn attempt(&self, build_id: &str, cleanup: &mut Cleanup) -> Result<Value, Fail> {
         let started = std::time::Instant::now();
-        let (plain, full) = match self.load_spec(build_id).await {
+        let (source, plain, full) = match self.load_spec(build_id).await {
             Ok(v) => v,
             Err(f) => {
                 // 这时日志总线还没建起来，只能写库 + tracing：别留下"一条日志都没有的失败"
@@ -801,7 +800,7 @@ impl BuildJob {
         self.buses.attach(build_id, &bus);
         let sink: Arc<dyn Progress> = Arc::new(bus.clone());
 
-        let result = self.stages(build_id, &plain, &full, &bus, &sink, cleanup, started).await;
+        let result = self.stages(build_id, source, &plain, &full, &bus, &sink, cleanup, started).await;
 
         // 日志必须先于状态落库，否则用户看到"已失败"却看不到最后几行。
         // 这里**不 detach**：run() 收尾还要往这条总线发"清理与保留策略做了什么"，
@@ -815,6 +814,7 @@ impl BuildJob {
     async fn stages(
         &self,
         build_id: &str,
+        source: Source,
         plain: &BuildSpec,
         full: &BuildSpec,
         bus: &events::EventBus,
@@ -826,17 +826,32 @@ impl BuildJob {
         cleanup.build_dir = Some(build_dir.clone());
 
         // ── 1. 体检 ────────────────────────────────────────────────
-        self.enter(build_id, bus, STAGE_ENV, &format!("开始构建（先体检{where_}）", where_ = BuilderMode::where_label(self.cfg.builder_mode))).await?;
+        // 第一行日志就把源写清楚：两个源的版本号完全相同，
+        // 只写「开始构建 24.10.7 ath79/generic」的话，事后根本分不清是哪一站做的
+        self.enter(
+            build_id,
+            bus,
+            STAGE_ENV,
+            &format!(
+                "开始构建（{label} {version} {target}/{subtarget}，先体检{where_}）",
+                label = source.label(),
+                version = plain.version,
+                target = plain.target,
+                subtarget = plain.subtarget,
+                where_ = BuilderMode::where_label(self.cfg.builder_mode),
+            ),
+        )
+        .await?;
         // 官方包索引预检：必须在下载工具链**之前**。那一步最贵（实测 47.9 MB，慢线 40 分钟起），
         // 而两侧索引不同期几乎必挂在最后的装包上 —— 先比两个表头就能避开整轮白跑。
-        let fresh = index_fresh::probe(&self.meta, &self.cfg, &plain.version, &plain.target, &plain.subtarget).await;
+        let fresh = index_fresh::probe(&self.meta, source, &self.cfg, &plain.version, &plain.target, &plain.subtarget).await;
         let idx = match &fresh {
             Some(f) => envcheck::IndexCheck::Done(f),
             None => envcheck::IndexCheck::Skipped(
                 "查不到这个机型的 arch_packages，没法比较 target / arch 两侧的包索引",
             ),
         };
-        let report = envcheck::run(&self.cfg, &*self.runner, idx).await;
+        let report = envcheck::run(source, &self.cfg, &*self.runner, idx).await;
         for it in &report.items {
             let fix = it.fix.as_deref().map(|f| format!("（修法：{f}）")).unwrap_or_default();
             let line = format!("[{}] {}：{}{fix}", it.key, it.title, it.detail);
@@ -870,8 +885,9 @@ impl BuildJob {
 
         // ── 2. 工具链 ──────────────────────────────────────────────
         self.enter(build_id, bus, STAGE_IB, "准备 ImageBuilder 工具链").await?;
-        let http = Http::new(&self.cfg.download_base);
-        let ib = toolchain::prepare(&self.cfg, &http, &*self.runner, &plain.version, &plain.target, &plain.subtarget, sink.as_ref())
+        // 工具链从这个源下载（sha256sums 里的包名两边不同：immortalwrt-imagebuilder-… / openwrt-imagebuilder-…）
+        let http = self.meta.http_for(source);
+        let ib = toolchain::prepare(source, &self.cfg, &http, &*self.runner, &plain.version, &plain.target, &plain.subtarget, sink.as_ref())
             .await
             .map_err(|e| Fail::new(STAGE_IB, "toolchain_failed", e.to_string()))?;
         {
@@ -1121,7 +1137,7 @@ impl BuildJob {
 
         // ── 6. 产物发现 + 与官方 images[] 对齐 ──────────────────────
         self.enter(build_id, bus, STAGE_ARTIFACT, "查找产物并与官方清单对齐").await?;
-        let official = artifact::parse_images(&self.official_images_json(plain).await?);
+        let official = artifact::parse_images(&self.official_images_json(source, plain).await?);
         artifact::seed(&self.db, build_id, &official, &out_dir).await.map_err(|e| Fail::internal(STAGE_ARTIFACT, e))?;
         if !artifact::out_dir_exists(&*self.runner, &out_dir).await.map_err(|e| Fail::new(STAGE_ARTIFACT, "artifact_failed", e.to_string()))? {
             return Err(Fail::new(
@@ -1203,7 +1219,7 @@ impl BuildJob {
                         ),
                     ));
                 }
-                let factory = self.meta.factory_packages(&plain.version, &plain.target, &plain.subtarget).await;
+                let factory = self.meta.factory_packages(source, &plain.version, &plain.target, &plain.subtarget).await;
                 if factory.is_empty() {
                     bus.info(STAGE_ARTIFACT, "库里没有该组合的出厂包清单，跳过出厂包完整性校验（先刷新机型元数据就能校验）");
                 } else {
@@ -1233,7 +1249,8 @@ impl BuildJob {
                     format!("官方清单里没有这些文件的 sha256，无法证明抓到的原件没坏，因此不附：{}", plan.missing.join("、")),
                 );
             } else {
-                let http = Http::new(&self.cfg.download_base);
+                // 官方原件（sysupgrade/tfactory 等）也在这一条构建的那个站上
+                let http = self.meta.http_for(source);
                 plan.rows.extend(artifact::fetch_official(&self.cfg, &http, build_id, &refs, sink.as_ref()).await);
             }
         }
@@ -1242,6 +1259,10 @@ impl BuildJob {
         // ── 8. 构建摘要 ────────────────────────────────────────────
         let summary = json!({
             "duration_secs": started.elapsed().as_secs_f64().round() as i64,
+            // 那次构建用的是哪个站、哪个基址：历史页与排错都要看这个，
+            // 否则「同样的坐标怎么做出来的镜像不一样」没法回答
+            "source": source.slug(),
+            "download_base": self.meta.base(source),
             "ib": { "key": ib.key, "reused": ib.reused },
             "overlay_sections": ov.sections,
             "root_password_set": !full.root_password.is_empty(),
@@ -1284,12 +1305,25 @@ impl BuildJob {
     // ────────────────────────── 辅助 ──────────────────────────
 
     /// 库里那份 spec 没有口令（设计如此），构建用的完整 spec 从内存里拿。
-    async fn load_spec(&self, build_id: &str) -> Result<(BuildSpec, BuildSpec), Fail> {
-        let raw: String = {
+    async fn load_spec(&self, build_id: &str) -> Result<(Source, BuildSpec, BuildSpec), Fail> {
+        let (raw, source_raw): (String, String) = {
             let g = self.db.lock().await;
-            g.query_row("SELECT spec_json FROM builds WHERE id=?1", params![build_id], |r| r.get(0))
-                .map_err(|e| Fail::internal(STAGE_ENV, format!("读构建记录失败：{e}")))?
+            g.query_row(
+                "SELECT spec_json, source FROM builds WHERE id=?1",
+                params![build_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| Fail::internal(STAGE_ENV, format!("读构建记录失败：{e}")))?
         };
+        // 认不出来的 source 必须当场失败，不能"默认 ImmortalWrt"：
+        // 那会让一条 OpenWrt 构建静悄悄用 ImmortalWrt 的工具链与包做出来，固件看起来还是那个机型
+        let source = Source::parse_strict(&source_raw).ok_or_else(|| {
+            Fail::new(
+                STAGE_ENV,
+                "unknown_source",
+                format!("构建记录里的 source「{source_raw}」不认识（只支持 {}）", Source::slugs_joined()),
+            )
+        })?;
         let plain: BuildSpec = serde_json::from_str(&raw).map_err(|e| Fail::internal(STAGE_ENV, format!("构建记录里的 spec 解析不了：{e}")))?;
         let full = self.secrets.take(build_id).ok_or_else(|| {
             Fail::new(
@@ -1298,7 +1332,7 @@ impl BuildJob {
                 "口令不在内存里了（服务在这条构建排队期间重启过）。口令按设计不存数据库，所以无法恢复，请重新提交一次构建".to_string(),
             )
         })?;
-        Ok((plain, full))
+        Ok((source, plain, full))
     }
 
     async fn enter(&self, build_id: &str, bus: &events::EventBus, stage: &'static str, msg: &str) -> Result<(), Fail> {
@@ -1605,9 +1639,9 @@ impl BuildJob {
         Ok(out.stdout)
     }
 
-    async fn official_images_json(&self, spec: &BuildSpec) -> Result<String, Fail> {
+    async fn official_images_json(&self, source: Source, spec: &BuildSpec) -> Result<String, Fail> {
         self.meta
-            .device_images_json(&spec.version, &spec.target, &spec.subtarget, &spec.profile_key)
+            .device_images_json(source, &spec.version, &spec.target, &spec.subtarget, &spec.profile_key)
             .await
             .map_err(|e| Fail::new(STAGE_ARTIFACT, "unknown_coordinate", e.message().to_string()))
     }
@@ -1714,7 +1748,7 @@ fn ssh_code(k: crate::runner::RunErrorKind) -> &'static str {
 /// 让 wget 自己在原地重试（几秒）比整条流水线重跑一次（几分钟）便宜太多，
 /// 所以这里给它 5 次机会、每次 25 s 超时、失败间隔 10 s。
 /// 配置文件放在构建目录而不是 `~/.wgetrc`：不碰构建机的用户环境，删构建目录就一起没了。
-pub const WGETRC_CONTENT: &str = "# 由 ImmortalWrt-web-builder 生成，见 内部设计记录 04\ntries = 5\ntimeout = 25\nwaitretry = 10\ndns_timeout = 20\nretry_connrefused = on\n";
+pub const WGETRC_CONTENT: &str = "# 由 wrt-web-builder 生成，见 内部设计记录 04\ntries = 5\ntimeout = 25\nwaitretry = 10\ndns_timeout = 20\nretry_connrefused = on\n";
 
 /// `make image` 实际要装的额外包 = 用户填的可选包 + 从第三方包文件里读出来的包名。
 ///

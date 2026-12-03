@@ -6,14 +6,14 @@
 //!
 //! ```bash
 //! IWRT_SSH_HOST=builder.example IWRT_SSH_PORT=2223 IWRT_SSH_USER=builder \
-//! IWRT_SSH_PASSWORD='***' cargo test -p iwrt-builder --test overlay_ssh -- --test-threads=1
+//! IWRT_SSH_PASSWORD='***' cargo test -p wrt-web-builder --test overlay_ssh -- --test-threads=1
 //! ```
 
-use iwrt_builder::build::overlay;
-use iwrt_builder::config::{Config, SshConfig};
-use iwrt_builder::runner::ssh::SshRunner;
-use iwrt_builder::runner::Runner;
-use iwrt_builder::spec::BuildSpec;
+use wrt_web_builder::build::overlay;
+use wrt_web_builder::config::{Config, SshConfig};
+use wrt_web_builder::runner::ssh::SshRunner;
+use wrt_web_builder::runner::Runner;
+use wrt_web_builder::spec::BuildSpec;
 use std::path::PathBuf;
 
 fn runner() -> Option<(Config, SshRunner)> {
@@ -27,13 +27,14 @@ fn runner() -> Option<(Config, SshRunner)> {
         listen: "127.0.0.1:0".into(),
         data_dir: PathBuf::from("/tmp/iwrt-overlay-test"),
         download_base: "https://downloads.immortalwrt.org".into(),
+        openwrt_download_base: "https://downloads.openwrt.org".into(),
         auto_refresh: false,
         refresh_interval_hours: 6,
         snapshots_ttl_hours: 24,
         keep_build_artifacts: 10,
         ib_max_gb: 20,
         repo_cache_max_gb: 2,
-        builder_mode: iwrt_builder::config::BuilderMode::Ssh,
+        builder_mode: wrt_web_builder::config::BuilderMode::Ssh,
         workdir: "/opt/wrtbuilder".into(),
         ib_cache_dir: "/opt/wrtbuilder/ib".into(),
         build_jobs: None,

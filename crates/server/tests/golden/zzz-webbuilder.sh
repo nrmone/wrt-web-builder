@@ -1,5 +1,5 @@
 #!/bin/sh
-# 由 ImmortalWrt-web-builder 生成；首次开机执行一次，返回 0 后由 base-files 自动删除。
+# 由 wrt-web-builder 生成；首次开机执行一次，返回 0 后由 base-files 自动删除。
 # 本文件被 /etc/init.d/boot 用 ". ./zzz-webbuilder" 载入，不要依赖 $0，也不要在这里 set -e。
 
 # 主机名

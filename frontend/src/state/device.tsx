@@ -1,6 +1,7 @@
 import { createContext, useContext, type ReactNode } from 'react'
 
 import type { DeviceDetail } from '@/api/types'
+import type { Source } from '@/lib/source'
 import { useApi, type UseApiResult } from '@/lib/useApi'
 import { useSpec } from '@/state/spec'
 
@@ -16,12 +17,12 @@ interface DeviceDetailValue {
 
 const Ctx = createContext<DeviceDetailValue | null>(null)
 
-export function DeviceDetailProvider({ children }: { children: ReactNode }) {
+export function DeviceDetailProvider({ source, children }: { source: Source; children: ReactNode }) {
   const { spec } = useSpec()
   const ready = Boolean(spec.version && spec.target && spec.subtarget && spec.profile_key)
   const device = useApi<DeviceDetail>(
     '/device',
-    { version: spec.version, target: spec.target, subtarget: spec.subtarget, profile: spec.profile_key },
+    { source, version: spec.version, target: spec.target, subtarget: spec.subtarget, profile: spec.profile_key },
     ready,
   )
   return <Ctx.Provider value={{ ready, device }}>{children}</Ctx.Provider>

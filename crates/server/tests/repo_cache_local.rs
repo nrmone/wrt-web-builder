@@ -7,14 +7,14 @@
 //! 3. 体积上限按 LRU 删，且只删缓存目录里的东西。
 //!
 //! ```bash
-//! cargo test -p iwrt-builder --test repo_cache_local -- --nocapture
+//! cargo test -p wrt-web-builder --test repo_cache_local -- --nocapture
 //! ```
 
 use std::path::{Path, PathBuf};
 
-use iwrt_builder::build::repo;
-use iwrt_builder::runner::local::LocalRunner;
-use iwrt_builder::runner::Runner;
+use wrt_web_builder::build::repo;
+use wrt_web_builder::runner::local::LocalRunner;
+use wrt_web_builder::runner::Runner;
 
 fn tmp(tag: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!("iwrt-repo-cache-{tag}-{}", std::process::id()));
@@ -162,7 +162,7 @@ async fn cache_prune_drops_the_least_recently_used_entry() {
         runner
             .exec(&format!(
                 "touch -d '{day}' {}/.meta",
-                iwrt_builder::spec::sh_quote(&entry)
+                wrt_web_builder::spec::sh_quote(&entry)
             ))
             .await
             .unwrap();

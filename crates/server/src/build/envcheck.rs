@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::config::{BuilderMode, Config};
+use crate::config::{BuilderMode, Config, Source};
 use crate::runner::{RunErrorKind, Runner};
 use crate::spec::sh_quote;
 
@@ -123,7 +123,12 @@ pub enum IndexCheck<'a> {
 /// 这样前端永远能拿到一份结构化结果，而不是一个 HTTP 502。
 ///
 /// `fresh` 是 [`super::index_fresh`] 的官方包索引预检结果（需要机型坐标才能算）。
-pub async fn run(cfg: &Config, runner: &dyn Runner, fresh: IndexCheck<'_>) -> EnvReport {
+///
+/// `source` 决定两件事：出网探测打哪个站、`ib/` 缓存统计数哪种目录名
+/// （`immortalwrt-imagebuilder-…` / `openwrt-imagebuilder-…`）。
+/// **不能省**：OpenWrt 页的体检若照 ImmortalWrt 探测，会报「官方站可达、缓存 0 个」，
+/// 而真实情况恰恰相反（OpenWrt 可达性才是问题、缓存其实有 3 个）。
+pub async fn run(source: Source, cfg: &Config, runner: &dyn Runner, fresh: IndexCheck<'_>) -> EnvReport {
     let started = Instant::now();
     let mut report = EnvReport {
         ok: false,
@@ -211,7 +216,8 @@ pub async fn run(cfg: &Config, runner: &dyn Runner, fresh: IndexCheck<'_>) -> En
     ));
 
     // ---- 2. 出网（工具链是在构建机上下载的，这项不过就一步都动不了）----
-    let probe_url = format!("{}/releases/", cfg.download_base.trim_end_matches('/'));
+    // 探的是**这一页那个源**的站：两个源各有一个下载基址，探错站等于替另一个源打包票
+    let probe_url = format!("{}/releases/", source.base_in(cfg).trim_end_matches('/'));
     let out = runner
         .exec(&format!(
             "out=$(curl -sS --max-time 20 -o /dev/null -w '%{{http_code}}' {} 2>&1); rc=$?; echo \"RC=$rc\"; echo \"OUT=$out\"",
@@ -221,7 +227,7 @@ pub async fn run(cfg: &Config, runner: &dyn Runner, fresh: IndexCheck<'_>) -> En
     match out {
         Err(err) => report.items.push(item(
             "outbound",
-            &format!("{where_}能访问官方下载站"),
+            &format!("{where_}能访问 {} 官方下载站", source.label()),
             CheckStatus::Error,
             Some("curl_missing_or_blocked"),
             format!("连跑探测命令都失败：{err}"),
@@ -572,21 +578,21 @@ pub async fn run(cfg: &Config, runner: &dyn Runner, fresh: IndexCheck<'_>) -> En
     // ② `<IB>/packages/` 里有没有上一轮留下的第三方包——进程被 kill / 容器重启时收尾不跑，
     //    而这个目录官方就是当包源挂上的（下一次构建会把它当本地源装进镜像）；
     // ③ 第三方包下载缓存 `<workdir>/repo-cache/` 占多少、有没有超 `IWRT_REPO_CACHE_MAX_GB`。
-    let probe = cache_probe_cmd(&cfg.ib_cache_dir, &cfg.workdir);
+    let probe = cache_probe_cmd(source, &cfg.ib_cache_dir, &cfg.workdir);
     match runner.exec(&probe).await {
         Ok(o) => {
             let p = parse_cache_probe(&o.stdout);
             let (status, fix) = cache_verdict(&p);
             report.items.push(item(
                 "cache",
-                "ImageBuilder 缓存与上次残留",
+                &format!("ImageBuilder 缓存与上次残留（只数 {} 的目录）", source.label()),
                 status,
                 if status == CheckStatus::Warn {
                     Some("ib_cache_residue")
                 } else {
                     None
                 },
-                cache_detail(&p),
+                cache_detail(source, &p),
                 fix,
             ));
             let (rc_status, rc_fix) = repo_cache_verdict(cfg.repo_cache_max_gb, &p);
@@ -690,7 +696,7 @@ const IB_LRU_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 ///   数错了会永远报“0 个缓存”；
 /// * 残留包只能按官方清单（`<key>/.iwrt-ib-packages`）比；没清单的组合**不计数**，另走 `NOLIST` 报一条
 ///   能操作的提示 —— 拿“目录里有东西”当残留会把官方自带的 libc/kernel 包报成残留。
-pub fn cache_probe_cmd(ib_dir: &str, workdir: &str) -> String {
+pub fn cache_probe_cmd(source: Source, ib_dir: &str, workdir: &str) -> String {
     let wd = workdir.trim_end_matches('/');
     let idx = crate::build::toolchain::IB_INDEX_FILES
         .iter()
@@ -699,18 +705,25 @@ pub fn cache_probe_cmd(ib_dir: &str, workdir: &str) -> String {
         .join(" ");
     format!(
         "cd {ib} 2>/dev/null || exit 0; \
-         printf 'IB='; for d in */; do ls -d \"$d\"immortalwrt-imagebuilder-*/ >/dev/null 2>&1 && echo x; done | wc -l; \
+         printf 'IB='; for d in {pfx}-*/; do ls -d \"$d\"{pfx}-imagebuilder-*/ >/dev/null 2>&1 && echo x; done | wc -l; \
          printf 'IBSIZE='; du -sx --block-size=1 . 2>/dev/null | awk '{{print $1}}'; \
          printf 'DOWNLOADS='; ls -1 ./*/*.tar.zst 2>/dev/null | wc -l; \
          printf 'BUILDS='; ls {wd}/builds 2>/dev/null | wc -l; \
-         printf 'RESIDUE='; for p in */immortalwrt-imagebuilder-*/packages; do \
+         printf 'RESIDUE='; for p in {pfx}-*/{pfx}-imagebuilder-*/packages; do \
          [ -d \"$p\" ] || continue; a=\"$(dirname \"$p\")/../.iwrt-ib-packages\"; [ -s \"$a\" ] || continue; \
          ls -1 \"$p\" 2>/dev/null | grep -Fxv -f \"$a\" | grep -Fxv {idx} | wc -l; done | awk '{{s+=$1}} END {{print s+0}}'; \
-         printf 'NOLIST='; for p in */immortalwrt-imagebuilder-*/packages; do \
+         printf 'NOLIST='; for p in {pfx}-*/{pfx}-imagebuilder-*/packages; do \
          [ -d \"$p\" ] || continue; [ -s \"$(dirname \"$p\")/../.iwrt-ib-packages\" ] || echo x; done | wc -l; \
          printf 'REPOCACHE='; du -sx --block-size=1 {rc} 2>/dev/null | awk '{{print $1}}'; \
-         printf 'REPOCACHE_N='; ls -1 {rc} 2>/dev/null | wc -l; echo END",
+         printf 'REPOCACHE_N='; ls -1 {rc} 2>/dev/null | wc -l; \
+         printf 'LEGACY='; for d in */; do case \"$d\" in immortalwrt-*/|openwrt-*/) ;; *) echo x;; esac; done | wc -l; echo END",
         ib = sh_quote(ib_dir),
+        // {pfx} 是 ImageBuilder 解压目录名的前缀（两个源不同：immortalwrt- / openwrt-），
+        // 与 `ib =`（缓存根目录）不是一回事，所以名字分开写。
+        // IB / RESIDUE / NOLIST 三项都限定在 `{pfx}-*/` 之下：换源前的旧命名目录
+        // （不带前缀）不会被新的 ib_key 命中，把它算进"本源有几个组合"就会报出
+        // "有 3 个组合，但每次构建都说没缓存"这种自相矛盾的结论。
+        pfx = source.slug(),
         wd = sh_quote(wd),
         rc = sh_quote(&format!("{wd}/repo-cache")),
         idx = idx,
@@ -730,6 +743,10 @@ pub struct CacheProbe {
     pub no_list: i64,
     pub repo_cache: u64,
     pub repo_cache_entries: i64,
+    /// 目录名**不带源前缀**的旧缓存组合数（换源改造之前的命名：`24.10.7-ath79-generic`）。
+    /// 新键是 `immortalwrt-24.10.7-ath79-generic`，所以这些目录不会再被复用，
+    /// 只会白占磁盘 —— 不写出来，用户只会看到"缓存 3 个组合"却一个都命中不了。
+    pub legacy: i64,
 }
 
 fn parse_cache_probe(text: &str) -> CacheProbe {
@@ -743,16 +760,21 @@ fn parse_cache_probe(text: &str) -> CacheProbe {
         no_list: n("NOLIST"),
         repo_cache: n("REPOCACHE").max(0) as u64,
         repo_cache_entries: n("REPOCACHE_N"),
+        legacy: n("LEGACY"),
     }
 }
 
 /// 第 9 项正文（进体检页，也进日志）：把“多少个、多大、有没有残留”写成能对着做决定的一句话
-fn cache_detail(p: &CacheProbe) -> String {
+fn cache_detail(source: Source, p: &CacheProbe) -> String {
+    // 组合数按**本源**统计（探测命令的目录前缀就是源 slug），
+    // 但占用与包体文件数是整个 ib/ 目录的磁盘事实 —— 两个源的缓存同住一个 ib/ 根目录，
+    // 按源切分占用会让"磁盘还剩多少"这个问题答错，所以这里把口径写明白。
     let mut detail = format!(
-        "ImageBuilder 缓存 {} 个已解压组合（含 {} 个下载包，共 {}）",
+        "{} 在这台机器上有 {} 个已解压组合；整个 ib/ 目录共 {}（含 {} 个下载包，两个源的缓存同住这一个目录）",
+        source.label(),
         p.ib,
-        p.downloads,
-        crate::runner::human_bytes(p.ib_size)
+        crate::runner::human_bytes(p.ib_size),
+        p.downloads
     );
     if p.builds > 0 {
         detail.push_str(&format!(
@@ -765,6 +787,14 @@ fn cache_detail(p: &CacheProbe) -> String {
             "；`<IB>/packages/` 里还有 {} 个名单外的残留包（上一轮被 kill / 重启没收尾）。\
              下次构建开头会自动清掉，但本次体检不删东西",
             p.residue
+        ));
+    }
+    if p.legacy > 0 {
+        // 换源改造之前的命名（不带 immortalwrt- / openwrt- 前缀）不会再被新键命中。
+        // 说清楚"不会被自动复用、也不会被构建删掉"，否则只会看到磁盘一点点涨。
+        detail.push_str(&format!(
+            "；另有 {} 个旧命名（不带源前缀）的缓存目录，换源后不会再被复用，首次构建该组合会重下一次工具链；保留策略按 LRU 仍会清它们",
+            p.legacy
         ));
     }
     if p.no_list > 0 {
@@ -1100,9 +1130,13 @@ mod tests {
     use crate::runner::local::LocalRunner;
     use crate::runner::ssh::SshRunner;
 
-    /// 第 9 项的 shell 探测在真目录上跑一遗：已解压组合的层数是 `<ib>/<key>/immortalwrt-imagebuilder-…/`，
+    /// 第 9 项的 shell 探测在真目录上跑一遍：已解压组合的层数是 `<ib>/<key>/<源>-imagebuilder-…/`，
     /// 数错就永远报“0 个缓存”；残留包必须按官方清单比 —— 把官方自带的 libc/kernel 报成残留，
     /// 用户就会去删不该删的东西。
+    ///
+    /// 顺带钉住**按源统计**：目录里同时躺着两个源的缓存时，ImmortalWrt 的探测不该数到
+    /// `openwrt-imagebuilder-…`。不这样做的话，OpenWrt 页的体检会说“缓存 3 个、残留 1 个”，
+    /// 而那 3 个其实是 ImmortalWrt 的 —— 用户按提示去清缓存就会删错东西。
     #[tokio::test]
     async fn cache_probe_counts_combos_residue_and_repo_cache() {
         let base = std::env::temp_dir().join(format!("iwrt-envcheck-{}", std::process::id()));
@@ -1110,8 +1144,10 @@ mod tests {
         let ib = base.join("ib");
         let work = base.join("work");
         // 组合 1：有官方清单，packages/ 里多了一个上一轮被 kill 留下的第三方包
-        let key1 = "25.12.2-x86-64";
-        let root1 = format!("{key1}/immortalwrt-imagebuilder-{key1}.Linux-x86_64");
+        // 缓存目录名带源 slug（`builds.ib_key` 同形），官方包体名不带
+        let key1 = "immortalwrt-25.12.2-x86-64";
+        let combo1 = "25.12.2-x86-64";
+        let root1 = format!("{key1}/immortalwrt-imagebuilder-{combo1}.Linux-x86_64");
         let pkgs1 = ib.join(&root1).join("packages");
         std::fs::create_dir_all(&pkgs1).unwrap();
         for f in [
@@ -1127,15 +1163,28 @@ mod tests {
             "libc-5.15.180-r1.apk\nkernel-6.6.123-r1.apk\nREADME.md\n",
         )
         .unwrap();
-        std::fs::write(ib.join(key1).join(format!("immortalwrt-imagebuilder-{key1}.Linux-x86_64.tar.zst")), "x")
+        std::fs::write(ib.join(key1).join(format!("immortalwrt-imagebuilder-{combo1}.Linux-x86_64.tar.zst")), "x")
             .unwrap();
         // 组合 2：本机制上线前的老缓存，没清单
-        let key2 = "24.10.7-ath79-generic";
+        let key2 = "immortalwrt-24.10.7-ath79-generic";
+        let combo2 = "24.10.7-ath79-generic";
         let pkgs2 = ib
-            .join(format!("{key2}/immortalwrt-imagebuilder-{key2}.Linux-x86_64"))
+            .join(format!("{key2}/immortalwrt-imagebuilder-{combo2}.Linux-x86_64"))
             .join("packages");
         std::fs::create_dir_all(&pkgs2).unwrap();
         std::fs::write(pkgs2.join("Packages"), "x").unwrap();
+        // 另一个源的缓存：同一个版本号，不同站。ImmortalWrt 的探测不该数到它
+        let key3 = "openwrt-24.10.7-ath79-generic";
+        let pkgs3 = ib
+            .join(format!("{key3}/openwrt-imagebuilder-{combo2}.Linux-x86_64"))
+            .join("packages");
+        std::fs::create_dir_all(&pkgs3).unwrap();
+        std::fs::write(pkgs3.join("libc-5.15.180-r1.apk"), "x").unwrap();
+        // 换源前的旧命名（不带源前缀）：不该被算进"本源已解压组合"，但要单独报出来
+        let legacy_root = ib
+            .join("23.05.5-ath79-generic/immortalwrt-imagebuilder-23.05.5-ath79-generic.Linux-x86_64")
+            .join("packages");
+        std::fs::create_dir_all(&legacy_root).unwrap();
         // 第三方包下载缓存：一个条目（一个目录 = 包文件 + .meta）
         let rc = work.join("repo-cache/ab12cd34ef56ab789012-app.ipk");
         std::fs::create_dir_all(&rc).unwrap();
@@ -1145,12 +1194,25 @@ mod tests {
         std::fs::create_dir_all(work.join("builds/b7")).unwrap();
 
         let out = LocalRunner::new()
-            .exec(&cache_probe_cmd(&ib.to_string_lossy(), &work.to_string_lossy()))
+            .exec(&cache_probe_cmd(Source::Immortalwrt, &ib.to_string_lossy(), &work.to_string_lossy()))
             .await
             .expect("探测命令该跑成")
             .stdout;
         let p = parse_cache_probe(&out);
         assert_eq!(p.ib, 2, "两个已解压组合：{out}");
+        assert_eq!(p.legacy, 1, "旧命名（不带源前缀）的目录要单独数出来：{out}");
+        // 同一个目录、换成 OpenWrt 的探测：只该看到 openwrt-imagebuilder-… 那一组
+        let out2 = LocalRunner::new()
+            .exec(&cache_probe_cmd(Source::Openwrt, &ib.to_string_lossy(), &work.to_string_lossy()))
+            .await
+            .expect("探测命令该跑成")
+            .stdout;
+        let p2 = parse_cache_probe(&out2);
+        assert_eq!(p2.ib, 1, "OpenWrt 只看到自己那组：{out2}");
+        // 下载包体与占用按整个 ib/ 目录统计（磁盘事实不分源），只有"已解压组合数"按源
+        assert_eq!(p2.downloads, 1, "两个源各留了一个 .tar.zst，这里看的是整个目录：{out2}");
+        assert_eq!(p2.residue, 0, "OpenWrt 那组只有一个官方 libc：{out2}");
+        assert_eq!(p2.no_list, 1, "OpenWrt 那组也没清单：{out2}");
         assert_eq!(p.downloads, 1, "只留了一个 .tar.zst：{out}");
         assert_eq!(
             p.residue, 1,
@@ -1163,9 +1225,9 @@ mod tests {
         // 缺清单比“有残留”更值得挡一眼：那些残留不会自动消
         let (status, fix) = cache_verdict(&p);
         let fix_text = fix.expect("该给可操作的修法");
-        assert_eq!(status, CheckStatus::Warn, "{}", cache_detail(&p));
+        assert_eq!(status, CheckStatus::Warn, "{}", cache_detail(Source::Immortalwrt, &p));
         assert!(fix_text.contains("重解压"), "{fix_text}");
-        let detail = cache_detail(&p);
+        let detail = cache_detail(Source::Immortalwrt, &p);
         assert!(detail.contains("残留包"), "{detail}");
 
         let _ = std::fs::remove_dir_all(&base);
@@ -1203,13 +1265,18 @@ mod tests {
     /// 否则改了那边、体检这边依旧报残留
     #[test]
     fn cache_probe_uses_the_shared_index_file_list() {
-        let cmd = cache_probe_cmd("/data/builder/ib", "/data/builder");
+        let cmd = cache_probe_cmd(Source::Immortalwrt, "/data/builder/ib", "/data/builder");
         for f in crate::build::toolchain::IB_INDEX_FILES {
             assert!(cmd.contains(&format!("-e {f}")), "{f} 没写进探测命令：{cmd}");
         }
         assert!(cmd.contains(".iwrt-ib-packages"), "{cmd}");
         assert!(cmd.contains("*/immortalwrt-imagebuilder-*/packages"), "{cmd}");
         assert!(cmd.contains("/data/builder/repo-cache"), "{cmd}");
+        // 目录名前缀跟着源：换成 OpenWrt 就不能再出现 immortalwrt- 前缀，
+        // 否则 OpenWrt 页的体检永远报「缓存 0 个」，提示用户去重下 100 MB
+        let cmd2 = cache_probe_cmd(Source::Openwrt, "/data/builder/ib", "/data/builder");
+        assert!(cmd2.contains("*/openwrt-imagebuilder-*/packages"), "{cmd2}");
+        assert!(!cmd2.contains("immortalwrt-imagebuilder"), "探测里混进了另一个源的前缀：{cmd2}");
     }
 
     #[test]

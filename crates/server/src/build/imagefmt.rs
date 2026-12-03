@@ -227,7 +227,7 @@ pub fn canonical_block(outside_block: &str, fmts: &ImageFormats) -> String {
 fn canonical_block_with(fmts: &ImageFormats, action: PartsizeAction) -> String {
     let mut s = String::new();
     s.push_str(MARK_BEGIN);
-    s.push_str(" (由 ImmortalWrt-web-builder 每次构建整块写入；手改这段会在下次构建被覆盖)\n");
+    s.push_str(" (由 wrt-web-builder 每次构建整块写入；手改这段会在下次构建被覆盖)\n");
     for f in FORMATS {
         if flag(fmts, f.field) {
             s.push_str(&format!("{}=y\n", f.symbol));

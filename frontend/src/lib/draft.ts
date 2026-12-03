@@ -1,5 +1,6 @@
 import { DEFAULT_IMAGE_FORMATS, DEFAULT_SPEC, type BuildSpec, type ImageFormatsSpec } from '@/api/types'
 import { PARTSIZE } from '@/lib/imageformats'
+import { draftKey, LEGACY_DRAFT_KEY, type Source } from '@/lib/source'
 
 /**
  * 本地草稿：填一半刷新页面不丢表单。
@@ -9,8 +10,11 @@ import { PARTSIZE } from '@/lib/imageformats'
  * 前端要是把它们写进 localStorage，就等于把后端刚清掉的东西又存回浏览器里，
  * 而且存的是比数据库更随手能读的地方（同机其他进程、别人登录你的浏览器、任何一段 XSS）。
  * 代价很明确：刷新后这两个框要重填 —— 页面上会把这句话写在旁边，不让人猜。
+ *
+ * 第二层取舍：**草稿按下载源分开存**（`wrt.draft.immortalwrt.v1` / `wrt.draft.openwrt.v1`）。
+ * 共用一份的后果是切页时表单被原样带过去：两边版本号相同（都有 24.10.7），
+ * 坐标看着合法、提交后却在包索引那步失败，而且界面上完全看不出这是另一源的草稿。
  */
-const KEY = 'iwrt.draft.v1'
 
 export interface Draft {
   spec: BuildSpec
@@ -98,18 +102,37 @@ function sane(raw: unknown): BuildSpec | null {
   }
 }
 
-export function loadDraft(): Draft | null {
+function readRaw(key: string): Draft | null {
+  const raw = localStorage.getItem(key)
+  if (!raw) return null
+  const parsed = JSON.parse(raw) as { spec?: unknown; saved_at?: unknown }
+  const spec = sane(parsed?.spec)
+  if (!spec) {
+    // 结构对不上（老版本留下的）：删掉，别猜
+    localStorage.removeItem(key)
+    return null
+  }
+  const savedAt = typeof parsed.saved_at === 'number' ? parsed.saved_at : Math.floor(Date.now() / 1000)
+  return { spec, savedAt }
+}
+
+export function loadDraft(source: Source): Draft | null {
   try {
-    const raw = localStorage.getItem(KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as { spec?: unknown; saved_at?: unknown }
-    const spec = sane(parsed?.spec)
-    if (!spec) {
-      localStorage.removeItem(KEY)
-      return null
+    const key = draftKey(source)
+    const fresh = readRaw(key)
+    if (fresh) return fresh
+    // 老 key（改名前只有一个源）只搬一次，并且**只当它是 ImmortalWrt 的草稿**：
+    // 老版本只能构建 ImmortalWrt，把它同时搬给 OpenWrt 页，
+    // 用户会看到"我从没填过的机型和包"，而且坐标在另一源未必成立。
+    if (source === 'immortalwrt') {
+      const legacy = readRaw(LEGACY_DRAFT_KEY)
+      if (legacy) {
+        localStorage.setItem(key, JSON.stringify({ spec: legacy.spec, saved_at: legacy.savedAt }))
+        localStorage.removeItem(LEGACY_DRAFT_KEY)
+        return legacy
+      }
     }
-    const savedAt = typeof parsed.saved_at === 'number' ? parsed.saved_at : Math.floor(Date.now() / 1000)
-    return { spec, savedAt }
+    return null
   } catch {
     // 隐私模式 / 存储被禁：草稿是便利功能，坏了不能让页面起不来
     return null
@@ -117,23 +140,23 @@ export function loadDraft(): Draft | null {
 }
 
 /** 写盘（永远先剥口令）。返回写入的时间戳；不值得存时返回 null 并顺手删掉旧草稿 */
-export function saveDraft(spec: BuildSpec): number | null {
+export function saveDraft(source: Source, spec: BuildSpec): number | null {
   if (!draftWorthSaving(spec)) {
-    clearDraft()
+    clearDraft(source)
     return null
   }
   const at = Math.floor(Date.now() / 1000)
   try {
-    localStorage.setItem(KEY, JSON.stringify({ spec: stripSecrets(spec), saved_at: at }))
+    localStorage.setItem(draftKey(source), JSON.stringify({ spec: stripSecrets(spec), saved_at: at }))
     return at
   } catch {
     return null
   }
 }
 
-export function clearDraft(): void {
+export function clearDraft(source: Source): void {
   try {
-    localStorage.removeItem(KEY)
+    localStorage.removeItem(draftKey(source))
   } catch {
     /* 存储不可用，本来也没有草稿可清 */
   }

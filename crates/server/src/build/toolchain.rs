@@ -21,7 +21,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::config::Config;
+use crate::config::{Config, Source};
 use crate::meta::http::{FetchError, Http};
 use crate::runner::{human_bytes, RunError, Runner};
 use crate::spec::sh_quote;
@@ -160,8 +160,14 @@ pub struct IbRef {
     pub size: Option<u64>,
 }
 
-pub fn ib_key(version: &str, target: &str, subtarget: &str) -> String {
-    format!("{version}-{target}-{subtarget}")
+/// 工具链缓存目录名（= `builds.ib_key`）。
+///
+/// **必须带源 slug**：两个源的版本号完全相同（24.10.7、25.12.2 两边都有），
+/// 不带 slug 的话 ImmortalWrt 与 OpenWrt 会抢同一个 `ib_cache/<key>/` 目录。
+/// 后果不是"下次重下"那么轻：`purge_shared_ib_state` 是按「上一次是什么状态」清理的，
+/// 两个源交替用同一目录，会让一次构建看到另一源的 `.config` 与 `packages/`。
+pub fn ib_key(source: Source, version: &str, target: &str, subtarget: &str) -> String {
+    format!("{}-{version}-{target}-{subtarget}", source.slug())
 }
 
 /// 目标目录（`releases/24.10.7/targets/ath79/generic/`），用于拼 `sha256sums` 与包体 URL。
@@ -216,7 +222,16 @@ pub struct ReadyMarker {
 }
 
 /// 准备（或复用）某个组合的 ImageBuilder。
+///
+/// `http` 必须是**该源**的访问器（`MetaService::http_for(source)`）：
+/// 工具链文件名一律从该源的 `sha256sums` 里读（`immortalwrt-imagebuilder-…` /
+/// `openwrt-imagebuilder-…`，snapshots 都不带版本号），拿错站的清单就会 404 或装错工具链。
+// 参数已经到 8 个（多出来的就是 source）。不打包成 struct 的理由：
+// 调用点只有流水线一处 + 集成测试几处，包一层反而要把 cfg/http/runner 再搬一遍；
+// 真正容易错的"源"参数已被放在**第一位**，漏传会直接编译不过。
+#[allow(clippy::too_many_arguments)]
 pub async fn prepare(
+    source: Source,
     cfg: &Config,
     http: &Http,
     runner: &dyn Runner,
@@ -225,7 +240,7 @@ pub async fn prepare(
     subtarget: &str,
     sink: &dyn Progress,
 ) -> Result<IbRef, ToolError> {
-    let key = ib_key(version, target, subtarget);
+    let key = ib_key(source, version, target, subtarget);
     let dir = format!("{}/{}", cfg.ib_cache_dir.trim_end_matches('/'), key);
     let rel_dir = format!(
         "{}targets/{target}/{subtarget}/",
@@ -565,7 +580,7 @@ pub async fn download(
 fn download_script(pid: &str, log: &str, rc: &str, part: &str, url: &str, resume: bool) -> String {
     let resume_opt = if resume { " -C -" } else { "" };
     format!(
-        "#!/bin/sh\n# 由 ImmortalWrt-web-builder 生成：下载 ImageBuilder\n\
+        "#!/bin/sh\n# 由 wrt-web-builder 生成：下载 ImageBuilder\n\
          echo $$ > {pid}\n\
          curl -fSL --connect-timeout 20 --retry 1 --retry-delay 5 \
            --speed-limit {SPEED_LIMIT_BPS} --speed-time {SPEED_TIME_SECS}{resume_opt} \
@@ -1264,14 +1279,30 @@ mod tests {
     }
 
     #[test]
-    fn ib_key_is_cache_dir_name() {
-        assert_eq!(
-            ib_key("24.10.7", "ath79", "generic"),
-            "24.10.7-ath79-generic"
-        );
-        assert_eq!(
-            ib_key("snapshots", "armsr", "armv8"),
-            "snapshots-armsr-armv8"
+    fn ib_key_leads_with_the_source_slug() {
+        // 版本号在两个源之间会撞（两边都有 24.10.7 / 25.12.2），
+        // 所以 key 的第一段必须是源 slug：不带的话两个源会抢同一个 ib_cache/<key>/ 目录，
+        // 现象是"构建看着很快"，但一次构建看到的是另一源的 .config 与 packages/。
+        assert_eq!(ib_key(Source::Immortalwrt, "24.10.7", "ath79", "generic"), "immortalwrt-24.10.7-ath79-generic");
+        assert_eq!(ib_key(Source::Openwrt, "24.10.7", "ath79", "generic"), "openwrt-24.10.7-ath79-generic");
+        assert_eq!(ib_key(Source::Openwrt, "snapshots", "armsr", "armv8"), "openwrt-snapshots-armsr-armv8");
+        // 目录名里不能出现需要 shell 转义的字符：这些 key 会被拼进
+        // `rm -rf <ib_cache_dir>/<key>`、`du`、LRU 扫描等命令，带空格或引号就会删错东西
+        for key in [
+            ib_key(Source::Immortalwrt, "24.10.7", "ath79", "generic"),
+            ib_key(Source::Openwrt, "snapshots", "x86", "64"),
+        ] {
+            assert!(key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.'), "{key}");
+        }
+    }
+
+    /// 同一个版本/坐标在两个源必须是**不同**的缓存目录。
+    /// 这条断言看着显然，但它挡住的是"以后有人把 slug 当成可选参数省掉"。
+    #[test]
+    fn two_sources_never_share_one_ib_cache_dir() {
+        assert_ne!(
+            ib_key(Source::Immortalwrt, "25.12.2", "ath79", "generic"),
+            ib_key(Source::Openwrt, "25.12.2", "ath79", "generic")
         );
     }
 

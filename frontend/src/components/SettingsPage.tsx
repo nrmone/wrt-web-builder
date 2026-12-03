@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { ArrowLeft, PlugZap, Save } from 'lucide-react'
 
-import type { SettingsResponse, SshTestResult } from '@/api/types'
+import type { SettingsResponse, SourceInfo, SourceTestResult, SshTestResult } from '@/api/types'
 import { api, ApiError } from '@/api/client'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -40,6 +40,8 @@ export function SettingsPage({ onExit }: { onExit: () => void }) {
   const [backendFields, setBackendFields] = useState<Record<string, string>>({})
   const [testing, setTesting] = useState(false)
   const [test, setTest] = useState<SshTestResult | null>(null)
+  // 两个下载源当前生效的基址（后端 sources[] 原样回显，这里不自己拼地址）
+  const sources = data?.sources ?? []
 
   // 新数据到达且用户没有未保存的修改时，草稿跟数据走（locked 轮询不会打断正在编辑的表单）
   useEffect(() => {
@@ -184,6 +186,9 @@ export function SettingsPage({ onExit }: { onExit: () => void }) {
           )}
         </div>
       )}
+
+      {/* ── 下载源（只读）── */}
+      <SourceCards sources={sources} />
 
       {/* ── 卡片 1：构建位置 ── */}
       <Card>
@@ -454,5 +459,126 @@ function Field({ label, id, testid, value, onChange, placeholder, problem, hint,
         </p>
       )}
     </div>
+  )
+}
+
+// ------------------------------------------------------------------ 下载源（只读）
+
+/**
+ * 两个下载源的当前生效地址 + 逐源「测试连接」。
+ *
+ * 为什么这里只读（决策 2 / 5）：源基址是 .env 里的启动快照，不是 settings 表的字段。
+ * 运行时能改的话，同一条构建的 ImageBuilder 与包索引会来自两个不同的站
+ * —— 产物是混的，而且看不出来。所以后端 PUT 明确拒绝 `download_base` 一类字段，
+ * 这里也不放输入框，只把"去哪儿改"写清楚。
+ *
+ * 「测试连接」打的是刷新版本列表用的同一个路径（后端共用 `RELEASES_INDEX`）：
+ * 只 TCP 连上不叫通，基址少写一层时 HTTP 200 但目录里一个版本号都解析不出来，
+ * 用户就会看到"测试通过"然后刷新失败。所以这里必须把解析出的版本数一起显示。
+ */
+function SourceCards({ sources }: { sources: SourceInfo[] }) {
+  const [busy, setBusy] = useState<string | null>(null)
+  const [results, setResults] = useState<Record<string, SourceTestResult>>({})
+
+  async function test(source: string) {
+    setBusy(source)
+    try {
+      const res = await api.post<SourceTestResult>('/settings/source-test', { source })
+      setResults((prev) => ({ ...prev, [source]: res }))
+    } catch (err) {
+      // 后端这条永不 500，走到这里只可能是网络层/参数层的问题，仍然按数据显示，不弹错误页
+      const e = err instanceof ApiError ? err : null
+      setResults((prev) => ({
+        ...prev,
+        [source]: {
+          source,
+          label: source,
+          base_url: '',
+          url: '',
+          ok: false,
+          elapsed_ms: 0,
+          code: e?.code ?? 'network_error',
+          message: e?.message ?? String((err as Error)?.message ?? err),
+        },
+      }))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  if (sources.length === 0) {
+    // 后端没回 sources[]：多半是版本没跟上。写出来比空着好，否则用户以为只有一个源
+    return (
+      <Card data-testid="settings-sources-card">
+        <CardHeader>
+          <CardTitle className="text-base">下载源</CardTitle>
+          <CardDescription>后端没回下载源信息（接口版本偏旧？）。构建页仍能正常用，但这里看不到当前生效的地址。</CardDescription>
+        </CardHeader>
+      </Card>
+    )
+  }
+
+  return (
+    <Card data-testid="settings-sources-card">
+      <CardHeader>
+        <CardTitle className="text-base">下载源（只读）</CardTitle>
+        <CardDescription>
+          两个官方站同时配好，构建页各取各自的数据；互不影响，也不存在"切源"这个动作。
+          要换地址就改 <span className="font-mono">.env</span> 里对应的变量再重启服务 ——
+          这里改了不会被保存（后端会明确拒绝这类字段）：构建中途换源，会让工具链与包索引来自两个不同的站。
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        {sources.map((s) => {
+          const r = results[s.source]
+          return (
+            <div key={s.source} className="space-y-1.5 rounded-md border p-3" data-testid={`settings-source-${s.source}`}>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-medium">{s.label}</span>
+                <Badge variant={s.using_default ? 'secondary' : 'outline'} data-testid={`settings-source-${s.source}-origin`}>
+                  {s.using_default ? '内置默认地址' : `来自 ${s.env_key}`}
+                </Badge>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="ml-auto"
+                  disabled={busy !== null}
+                  onClick={() => test(s.source)}
+                  data-testid={`settings-source-${s.source}-test`}
+                >
+                  <PlugZap /> {busy === s.source ? '测试中…' : '测试连接'}
+                </Button>
+              </div>
+              <p className="font-mono text-xs break-all text-muted-foreground" data-testid={`settings-source-${s.source}-base`}>
+                {s.base_url}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                改它：<span className="font-mono">{s.env_key}</span>（未设置或留空就用内置默认{' '}
+                <span className="font-mono">{s.default_base_url}</span>；填了非法地址会回落成内置默认并在服务日志里报错）
+              </p>
+              {r ? (
+                <p
+                  className={
+                    r.ok
+                      ? 'text-xs text-primary'
+                      : 'text-xs text-destructive'
+                  }
+                  data-testid={`settings-source-${s.source}-result`}
+                >
+                  {r.ok
+                    ? `通了：${r.elapsed_ms} ms，/releases/ 里解析到 ${r.version_entries ?? 0} 个版本目录`
+                    : `不通【${r.code ?? 'unknown'}】：${r.message ?? ''}（打的是 ${r.url || s.base_url}）`}
+                </p>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  没测过。测试打的是刷新版本列表用的同一个路径（含 <span className="font-mono">releases/</span>），
+                  连不上或解析不出版本都会照实说。
+                </p>
+              )}
+            </div>
+          )
+        })}
+      </CardContent>
+    </Card>
   )
 }

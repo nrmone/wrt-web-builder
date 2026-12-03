@@ -17,9 +17,11 @@ use salvo::http::ResBody;
 use salvo::prelude::*;
 use serde_json::{json, Value};
 
+use crate::api::meta::need_source;
 use crate::app::{app, body_json, fail, ok_created, ok_json};
 use crate::build::events::build_status;
 use crate::build::{artifact, queue};
+use crate::config::Source;
 use crate::db::Db;
 use crate::error::{ApiError, Code};
 use crate::spec::{BuildSpec, SecretFlags};
@@ -43,13 +45,21 @@ async fn create(req: &mut Request, res: &mut Response) {
         Ok(None) => return fail(res, &ApiError::bad("请求体不能为空：直接放构建配置（version/target/subtarget/profile_key/…）")),
         Err(e) => return fail(res, &e),
     };
+    // 这条构建属于哪个源：**必须写在 body 顶层**，且不在 spec 的字段里。
+    // 为什么不塞进 spec：spec 描述的是"构出来长什么样"，源是"从哪拿工具链与包"；
+    // 混进去的话所有老配方/老草稿都没有这个字段，解析直接失败，
+    // 而且 spec 的校验（spec.check()）也得跟着多一条与表单无关的规则。
+    let source = match body_source(&body) {
+        Ok(s) => s,
+        Err(e) => return fail(res, &e),
+    };
     // 兼容两种写法：直接放 spec，或者 {"spec": {...}}（跟 /api/recipes 的形状对齐）
     let spec_value = body.get("spec").filter(|v| v.is_object()).cloned().unwrap_or(body);
     let mut spec: BuildSpec = match serde_json::from_value(spec_value) {
         Ok(s) => s,
         Err(e) => return fail(res, &ApiError::bad(format!("构建配置格式不对：{e}"))),
     };
-    match create_build(&app().db, &mut spec).await {
+    match create_build(&app().db, source, &mut spec).await {
         Ok(v) => ok_created(res, &v),
         Err(e) => fail(res, &e),
     }
@@ -58,7 +68,7 @@ async fn create(req: &mut Request, res: &mut Response) {
 /// 校验 → 落库（脱敏 spec）→ 完整 spec 进内存口令表 → 唤醒 worker。
 ///
 /// 校验顺序是"便宜的先跑"：本地正则 → 机型是否存在 → 官方包索引（要联网/建索引，最贵）。
-async fn create_build(db: &Db, spec: &mut BuildSpec) -> Result<Value, ApiError> {
+async fn create_build(db: &Db, source: Source, spec: &mut BuildSpec) -> Result<Value, ApiError> {
     let a = app();
     let check = spec.check();
     if !check.errors.is_empty() {
@@ -68,15 +78,21 @@ async fn create_build(db: &Db, spec: &mut BuildSpec) -> Result<Value, ApiError> 
             json!({ "errors": problems(&check.errors), "warnings": problems(&check.warnings) }),
         ));
     }
-    if !a.meta.device_exists(&spec.version, &spec.target, &spec.subtarget, &spec.profile_key).await {
+    if !a.meta.device_exists(source, &spec.version, &spec.target, &spec.subtarget, &spec.profile_key).await {
         return Err(ApiError::not_found(
             Code::UnknownCoordinate,
-            format!("官方元数据里没有 {}/{}/{} 这个机型，先在页面里刷新该版本的机型列表", spec.version, spec.target, spec.subtarget),
+            format!(
+                "{} 的官方元数据里没有 {}/{}/{} 这个机型，先在页面里刷新该版本的机型列表",
+                source.label(),
+                spec.version,
+                spec.target,
+                spec.subtarget
+            ),
         ));
     }
     // 官方包名校验：查得到索引时才查；查不到的名字不硬拦，因为第三方仓库里可能有同名包
     let mut warnings: Vec<Value> = check.warnings.iter().map(problem_json).collect();
-    warnings.extend(package_name_warnings(&app(), spec).await);
+    warnings.extend(package_name_warnings(&app(), source, spec).await);
 
     let (sanitized, flags) = spec.sanitized_for_recipe();
     let spec_json = serde_json::to_string(&sanitized).map_err(|e| ApiError::internal(format!("序列化构建配置失败：{e}")))?;
@@ -85,6 +101,8 @@ async fn create_build(db: &Db, spec: &mut BuildSpec) -> Result<Value, ApiError> 
         db,
         &queue::NewBuild {
             id: id.clone(),
+            // 入库即定死：这条构建属于哪个源，之后改 env 也不会把它换到另一个站
+            source: source.slug().to_string(),
             spec_json,
             version: spec.version.clone(),
             target: spec.target.clone(),
@@ -102,9 +120,10 @@ async fn create_build(db: &Db, spec: &mut BuildSpec) -> Result<Value, ApiError> 
     a.wake.wake();
 
     let pos = queue::queue_position(db, &id).await?;
-    tracing::info!(build = %id, profile = %spec.profile_key, version = %spec.version, "构建已入队");
+    tracing::info!(build = %id, source = source.slug(), profile = %spec.profile_key, version = %spec.version, "构建已入队");
     Ok(json!({
         "id": id,
+        "source": source.slug(),
         "status": "queued",
         "queue_pos": pos,
         "created_at": crate::db::now_ts(),
@@ -114,16 +133,22 @@ async fn create_build(db: &Db, spec: &mut BuildSpec) -> Result<Value, ApiError> 
     }))
 }
 
-async fn package_name_warnings(a: &crate::app::App, spec: &BuildSpec) -> Vec<Value> {
+/// 可选包名 vs 该源的官方包索引。
+///
+/// **必须按源比**：有些包只在 ImmortalWrt 有（`default-settings-chn`、
+/// `luci-app-attendedsysupgrade`、`wpad-openssl`），OpenWrt 索引里根本没有。
+/// 拿错索引的结果是把 ImmortalWrt 的合法包名报成"官方索引里没有"，
+/// 或者反过来让 OpenWrt 上真不存在的名字悄悄过关。
+async fn package_name_warnings(a: &crate::app::App, source: Source, spec: &BuildSpec) -> Vec<Value> {
     if spec.packages.is_empty() {
         return Vec::new();
     }
-    let arch = match a.meta.arch_for(&spec.version, &spec.target, &spec.subtarget).await {
+    let arch = match a.meta.arch_for(source, &spec.version, &spec.target, &spec.subtarget).await {
         Ok(v) => v,
         // 没有 arch 就没法查索引，别把提交卡住
         Err(_) => return vec![json!({"code":"package_index_unavailable","message":"这个组合还没有包索引，可选包名未校验（构建时若包名不对，make image 会失败）"})],
     };
-    match a.meta.packages_exist(&spec.version, &arch, &spec.packages).await {
+    match a.meta.packages_exist(source, &spec.version, &arch, &spec.packages).await {
         // None = 这个 (version, arch) 还没建索引 → 没法判断，只提示"未校验"
         Ok(None) => vec![json!({"code":"package_index_unavailable","message":format!("版本 {} 的 {arch} 包索引还没建，可选包名未校验（不建索引也能构建，只是包名写错要等到 make image 才知道）", spec.version)})],
         Ok(Some(missing)) if missing.is_empty() => Vec::new(),
@@ -131,10 +156,34 @@ async fn package_name_warnings(a: &crate::app::App, spec: &BuildSpec) -> Vec<Val
             // 只警告不拦：官方索引里没有的名字，很可能来自用户自己的第三方仓库
             "code": "packages_not_in_official_index",
             "names": missing,
-            "message": format!("官方包索引（{arch}）里找不到：{}。如果它们来自你的第三方仓库就没问题，否则 make image 会失败", missing.join("、")),
+            "message": format!("{} 的官方包索引（{arch}）里找不到：{}。如果它们来自你的第三方仓库就没问题，否则 make image 会失败；换个源试试（有些包只在其中一个源有）", source.label(), missing.join("、")),
         })],
         Err(_) => vec![json!({"code":"package_index_unavailable","message":"包索引查询失败，可选包名未校验（构建时若包名不对，make image 会失败）"})],
     }
+}
+
+/// POST body 里的 `source`（必填，值必须是 `immortalwrt` | `openwrt`）。
+///
+/// 放在 body 而不是查询串：与 `/api/recipes` 读 `body.name` 的写法一致，
+/// 也让"提交的源"与"入库的源"是同一个字段 —— 用查询串的话会出现
+/// URL 写 openwrt、body 里 spec 是 immortalwrt 的坐标这种自相矛盾的请求。
+fn body_source(body: &Value) -> Result<Source, ApiError> {
+    let raw = match body.get("source") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => {
+            return Err(ApiError::bad(format!(
+                "构建必须带 source（可选：{}）；它决定从哪个下载源取工具链与包",
+                Source::slugs_joined()
+            )))
+        }
+    };
+    Source::parse_strict(&raw).ok_or_else(|| {
+        ApiError::bad_with(
+            Code::InvalidRequest,
+            format!("source 只能是 {}，收到的是「{raw}」", Source::slugs_joined()),
+            json!({ "source": raw, "allowed": ["immortalwrt", "openwrt"] }),
+        )
+    })
 }
 
 /// 构建 id：日期在前，人工翻目录时按时间排序直观；后缀 6 位防同秒撞车。
@@ -156,14 +205,20 @@ fn problem_json(p: &crate::spec::Problem) -> Value {
 
 #[handler]
 async fn list(req: &Request, res: &mut Response) {
+    let source = match need_source(req) {
+        Ok(s) => s,
+        Err(e) => return fail(res, &e),
+    };
     let limit = crate::app::query(req, "limit").and_then(|v| v.parse::<i64>().ok()).unwrap_or(30).clamp(1, 200);
-    match list_builds(&app().db, limit).await {
+    match list_builds(&app().db, source, limit).await {
         Ok(v) => ok_json(res, &v),
         Err(e) => fail(res, &e),
     }
 }
 
-async fn list_builds(db: &Db, limit: i64) -> Result<Value, ApiError> {
+/// 某一页的历史列表：**只列这个源的构建**，别的源的历史在另一页。
+/// `queue` 是全队的（串行队列本身是全局的），跨源提示靠 `queue.running.source`。
+async fn list_builds(db: &Db, source: Source, limit: i64) -> Result<Value, ApiError> {
     // 注意：rusqlite 的 Statement/连接守卫**不能跨 await 存活**（不是 Send），
     // 所以列表先在一个块里读完，出了块再调 queue::status()。
     let items = {
@@ -179,15 +234,16 @@ async fn list_builds(db: &Db, limit: i64) -> Result<Value, ApiError> {
                     b.artifacts_kept,
                     (SELECT COUNT(*) FROM artifacts a WHERE a.build_id=b.id AND a.present=1),
                     b.summary
-             FROM builds b ORDER BY b.created_at DESC LIMIT ?1",
+             FROM builds b WHERE b.source=?1 ORDER BY b.created_at DESC LIMIT ?2",
     )
     .map_err(|e| ApiError::internal(format!("读取构建列表失败：{e}")))?;
         let rows = stmt
-        .query_map(params![limit], |r| {
+        .query_map(params![source.slug(), limit], |r| {
             let summary: String = r.get(16)?;
             let s: Value = serde_json::from_str(&summary).unwrap_or_else(|_| json!({}));
             Ok(json!({
                 "id": r.get::<_, String>(0)?,
+                "source": source.slug(),
                 "status": r.get::<_, String>(1)?,
                 "stage": r.get::<_, String>(2)?,
                 "version": r.get::<_, String>(3)?,
@@ -212,7 +268,7 @@ async fn list_builds(db: &Db, limit: i64) -> Result<Value, ApiError> {
         rows.map(|x| x.map_err(|e| ApiError::internal(format!("读取构建列表失败：{e}")))).collect::<Result<Vec<_>, _>>()?
     };
     let q = queue::status(db).await?;
-    Ok(json!({ "count": items.len(), "builds": items, "queue": q }))
+    Ok(json!({ "source": source.slug(), "count": items.len(), "builds": items, "queue": q }))
 }
 
 // ─────────────────────────── GET /api/builds/{id} ───────────────────────────
@@ -231,7 +287,8 @@ async fn detail(req: &Request, res: &mut Response) {
 
 /// (spec_json, stage, started_at, finished_at, queue_pos, created_at, err_code, err_text,
 ///  root_pw_hash, summary, artifacts_kept) —— 太长，起个名字免得 clippy 一路报警
-type DetailRow = (String, String, Option<i64>, Option<i64>, i64, i64, Option<String>, Option<String>, Option<String>, String, i64, String);
+/// 末尾多出来的 `String` 是这条构建的源（`immortalwrt` | `openwrt`）。
+type DetailRow = (String, String, Option<i64>, Option<i64>, i64, i64, Option<String>, Option<String>, Option<String>, String, i64, String, String);
 
 async fn build_detail(db: &Db, id: &str) -> Result<Option<Value>, ApiError> {
     let Some(status) = build_status(db, id).await? else { return Ok(None) };
@@ -241,7 +298,7 @@ async fn build_detail(db: &Db, id: &str) -> Result<Option<Value>, ApiError> {
     //  root_pw_hash, summary, artifacts_kept)
     let row: DetailRow = g
         .query_row(
-            "SELECT spec_json, stage, started_at, finished_at, queue_pos, created_at, err_code, err_text, root_pw_hash, summary, artifacts_kept, secret_flags
+            "SELECT spec_json, stage, started_at, finished_at, queue_pos, created_at, err_code, err_text, root_pw_hash, summary, artifacts_kept, secret_flags, source
              FROM builds WHERE id=?1",
             params![id],
             |r| {
@@ -258,12 +315,13 @@ async fn build_detail(db: &Db, id: &str) -> Result<Option<Value>, ApiError> {
                     r.get(9)?,
                     r.get(10)?,
                     r.get(11)?,
+                    r.get(12)?,
                 ))
             },
         )
         .map_err(|e| ApiError::internal(format!("读取构建详情失败：{e}")))?;
     drop(g);
-    let (spec_json, stage, started_at, finished_at, queue_pos, created_at, err_code, err_text, root_pw_hash, summary, artifacts_kept, flags_json) = row;
+    let (spec_json, stage, started_at, finished_at, queue_pos, created_at, err_code, err_text, root_pw_hash, summary, artifacts_kept, flags_json, source) = row;
 
     let spec: BuildSpec = serde_json::from_str(&spec_json).unwrap_or_default();
     // 口令填没填过只能问当初记下的那列：库里那份 spec 的三类口令是空串
@@ -274,6 +332,7 @@ async fn build_detail(db: &Db, id: &str) -> Result<Option<Value>, ApiError> {
 
     Ok(Some(json!({
         "id": id,
+        "source": source,
         "status": status,
         "stage": stage,
         "version": spec.version,

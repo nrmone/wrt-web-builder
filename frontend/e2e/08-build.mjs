@@ -28,10 +28,10 @@ import { execSync, spawn } from 'node:child_process'
 import { openSync, readFileSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { BASE, focusShot, openPage, pageImport, report, shot } from './helpers.mjs'
+import { BASE, focusShot, openPage, pageImport, report, shot, srcQ } from './helpers.mjs'
 
 const REPO = process.env.IWRT_REPO ?? '/workspace/ImmortalWrt-web-builder'
-const SERVER_CMD = process.env.IWRT_SERVER_CMD ?? './target/debug/iwrt-builder'
+const SERVER_CMD = process.env.IWRT_SERVER_CMD ?? './target/debug/wrt-web-builder'
 const API = process.env.E2E_API ?? 'http://127.0.0.1:8080'
 const PW = `E2Esecretpw-$9'x` // 含 $ 和单引号：既验 shell 转义，也验日志打码
 const TS = Date.now()
@@ -292,7 +292,7 @@ async function assertQueueBadge(id) {
   await page.getByTestId('build-queue').filter({ hasText: /排队第 \d+ 位/ }).waitFor({ timeout: 60_000 })
   const q = await page.getByTestId('build-queue').innerText()
   ok.v &= /排队第 \d+ 位/.test(q) ? log(`排队位次徽章：${q}`) : fail(`位次徽章不对：${q}`)
-  const snap = await (await fetch(`${API}/api/builds?limit=10`)).json()
+  const snap = await (await fetch(`${API}/api/builds?${srcQ('limit=10')}`)).json()
   ok.v &= snap.queue?.running && snap.queue?.queued?.some((x) => x.id === id)
     ? log(`后端队列快照一致：running=${snap.queue.running.id}、排队 ${snap.queue.queued.length} 条（含 ${id.slice(-6)}）`)
     : fail(`队列快照里没有排队那条：${JSON.stringify(snap.queue)}`)
@@ -302,7 +302,7 @@ async function assertQueueBadge(id) {
 async function ensureBuilderOk() {
   const deadline = Date.now() + 240_000
   while (Date.now() < deadline) {
-    const r = await fetch(`${API}/api/env-check`).then((x) => x.json()).catch(() => null)
+    const r = await fetch(`${API}/api/env-check?${srcQ()}`).then((x) => x.json()).catch(() => null)
     if (r?.ok) return log('构建机体检通过，可以提交成功路径的构建')
     const bad = (r?.items ?? []).filter((i) => i.status === 'bad' || i.status === 'warn').map((i) => `${i.key}:${(i.detail ?? '').slice(0, 60)}`)
     log(`体检还没过（${bad.join(' | ') || '未知'}），20s 后重检`)
@@ -407,7 +407,7 @@ async function waitStatus(id, want, timeout) {
 
 /** 后端 pid。pgrep 会把 <defunct> 僵尸也算进来，所以按 /proc/<pid>/stat 的状态再筛一遍 */
 function serverPid() {
-  const out = execSync('pgrep -x iwrt-builder || true', { encoding: 'utf8' }).trim().split('\n').filter(Boolean)
+  const out = execSync('pgrep -x wrt-web-builder || true', { encoding: 'utf8' }).trim().split('\n').filter(Boolean)
   const alive = out.filter((p) => {
     try {
       return !/\) Z /.test(readFileSync(`/proc/${p}/stat`, 'utf8'))

@@ -4,22 +4,23 @@
 
 use std::path::{Path, PathBuf};
 
-use iwrt_builder::build::{artifact, retention};
-use iwrt_builder::config::{Config, SshConfig};
-use iwrt_builder::db;
+use wrt_web_builder::build::{artifact, retention};
+use wrt_web_builder::config::{Config, SshConfig};
+use wrt_web_builder::db;
 
 fn cfg(data: &Path, keep: usize) -> Config {
     Config {
         listen: "127.0.0.1:0".into(),
         data_dir: data.to_path_buf(),
         download_base: "https://downloads.immortalwrt.org".into(),
+        openwrt_download_base: "https://downloads.openwrt.org".into(),
         auto_refresh: false,
         refresh_interval_hours: 6,
         snapshots_ttl_hours: 24,
         keep_build_artifacts: keep,
         ib_max_gb: 20,
         repo_cache_max_gb: 2,
-        builder_mode: iwrt_builder::config::BuilderMode::Ssh,
+        builder_mode: wrt_web_builder::config::BuilderMode::Ssh,
         workdir: "/opt/wrtbuilder".into(),
         ib_cache_dir: "/opt/wrtbuilder/ib".into(),
         build_jobs: None,
