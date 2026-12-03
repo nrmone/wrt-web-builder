@@ -75,7 +75,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 ARG APT_MIRROR=deb.debian.org
 
 # ── 为什么运行层要装“构建依赖” ──
-# 默认 `IWRT_BUILDER_MODE=local`：`make image` 就在**这个容器里**跑（不再需要第二台构建机），
+# 默认构建位置是「本机」：`make image` 就在**这个容器里**跑（不再需要第二台构建机），
 # 所以镜像必须自带跑 ImageBuilder 所需的全套命令。下面这份清单不是抄官方文档，
 # 而是在 Debian 12（与运行层同一系统）里真跑一遍 25.12.2 x86-64 ImageBuilder 测出来的：
 # 每缺一个就在下面那个表里对应一条真实报错（完整记录见 plans/one-image-with-build.md 步骤 0）。
@@ -99,6 +99,7 @@ ARG APT_MIRROR=deb.debian.org
 # （gcc/cc1 在包自带的 staging_dir/host/bin 里），装它要多 300 MB 以上。
 # 代价写在 内部决策记录 05「单镜像自带构建能力」第 3 条：部分路由器机型会在 ImageBuilder 里编 .dts，撞到 dtc 时
 # 只需补一个 `device-tree-compiler`（约 200 KB），不需要整套 gcc；在那之前可用 IWRT_BUILDER_MODE=ssh。
+# （构建位置在 Web「设置」页切：选「SSH 构建机」就回到外部构建机的老路。）
 RUN set -eux; \
     # bookworm 用 deb822 格式的 debian.sources；老镜像只有 sources.list。两个都试，
     # 写死一个的话换基础镜像小版本时会直接 sed: can't read ... 把构建弄挂。
@@ -151,7 +152,8 @@ RUN groupadd -g 100 users 2>/dev/null || true \
 COPY --from=backend /app/target/release/iwrt-builder /usr/local/bin/iwrt-builder
 
 # 运行期默认值：数据落在 /data（compose 把它 bind 出来），监听 0.0.0.0:8080 供宿主机访问。
-# 口令一律不给默认值 —— IWRT_SSH_PASSWORD 只从 env/.env 注入，写进镜像就等于进了 registry 与 git 历史。
+# 这里只留「启动前才能定」的两项。可调项（含 SSH 连接信息）都存在数据目录的 app.db（设置页），
+# 绝不在镜像或 .env 里给口令默认值 —— 写进镜像就等于进了 registry 与 git 历史。
 ENV IWRT_LISTEN=0.0.0.0:8080 \
     IWRT_DATA_DIR=/data
 

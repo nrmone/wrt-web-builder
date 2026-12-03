@@ -7,7 +7,7 @@
 //!    不隔离的话产物落在 `<IB>/bin/targets/...`，而 `<IB>` 是按 (版本,target,subtarget) 复用的缓存 ——
 //!    上一轮的旧固件会躺在同一个目录里，"文件存在"就不再等于"这次构建成功了"，
 //!    用户会把上一次的固件当成新的刷进去。隔离后清理也简单：删掉 `<build_dir>` 就干净了。
-//! 2. **产物放开的边界**（第 6 步「镜像格式」之后修订）：
+//! 2. **产物放开的边界**（第 7 步「镜像格式」之后修订）：
 //!    官方 `images[]` 对得上的名字 → 正常可下载；
 //!    官方没有、但扩展名属于镜像类白名单（`.img/.iso/.qcow2/...`）的文件 → **也可下载**，
 //!    入库带 `note=not_in_official_list`，前端必须标注"官方清单没有此文件，本次按你选的格式生成"。
@@ -198,9 +198,12 @@ pub fn responsible_symbol(off: &OfficialImage, fmts: &ImageFormats) -> Option<&'
     if name.ends_with(".iso") && !imagefmt::flag(fmts, "iso_images") {
         return Some("CONFIG_ISO_IMAGES");
     }
-    // x86 二级门：关掉对应引导项时，combined/combined-efi 全家（img、虚拟盘、iso）都不产。
+    // 引导二级门（`IMAGES-$(CONFIG_GRUB_IMAGES)` / `…GRUB_EFI…`，条目里以 `combined` /
+    // `combined-efi` 命名）：x86 两个都用、loongarch64 只用 EFI（loongarch64/image/Makefile:83,86）。
+    // **armsr 是假门控**：它的 `combined-efi.img(.gz)` 走 `IMAGES-y` 无条件（armsr/image/Makefile:74-77），
+    // 所以引导开关怎么关它都照常产出 → 根本走不到这个分支（不会误标 `disabled_by_choice`）。
     // 若这条映射在别的机型上偏保守（其实还产），后果只是条目被标成「按选择未生成」，
-    // 文件本身照常作为额外产物出现 —— 不会吞文件。
+    // 文件本身照常作为额外产物出现 —— 不会吞文件。开关在各机型上的作用表见 `imagefmt::boot_effect`。
     let efi = name.contains("combined-efi") || name.ends_with("image-efi.iso");
     if efi && !imagefmt::flag(fmts, "grub_efi_images") {
         return Some("CONFIG_GRUB_EFI_IMAGES");
@@ -709,7 +712,7 @@ mod tests {
         }
     }
 
-    /// 契约点名的对齐（第 6 步之后）：官方对得上 → 可下载；
+    /// 契约点名的对齐（第 7 步之后）：官方对得上 → 可下载；
     /// 官方没有但扩展名是镜像类 → 可下载 + note；中间产物 → 不开放。
     #[test]
     fn official_matches_publishable_image_like_extras_publishable_with_note() {
@@ -717,7 +720,7 @@ mod tests {
         let got = produced(&[
             ("immortalwrt-24.10.7-ath79-generic-8dev_carambola2-squashfs-sysupgrade.bin", 8_388_608),
             ("immortalwrt-24.10.7-ath79-generic-8dev_carambola2.manifest", 4_096),
-            // 第 6 步勾了 targz/ext4 才会出现的两类"官方清单里没有"的文件
+            // 第 7 步勾了 targz/ext4 才会出现的两类"官方清单里没有"的文件
             ("immortalwrt-24.10.7-ath79-generic-8dev_carambola2-rootfs.tar.gz", 1_000),
             ("immortalwrt-24.10.7-ath79-generic-8dev_carambola2-ext4-sysupgrade.bin", 999),
             // 中间产物：白名单外，继续不开放
@@ -923,6 +926,7 @@ mod tests {
             snapshots_ttl_hours: 6,
             keep_build_artifacts: 10,
             ib_max_gb: 20,
+            repo_cache_max_gb: 2,
             builder_mode: crate::config::BuilderMode::Ssh,
             workdir: "/tmp/nobody".into(),
             ib_cache_dir: "/tmp/nobody/ib".into(),

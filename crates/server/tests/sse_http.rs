@@ -20,7 +20,7 @@ use iwrt_builder::build::Level;
 use iwrt_builder::config::Config;
 use iwrt_builder::db;
 use iwrt_builder::meta::MetaService;
-use iwrt_builder::runner::ssh::SshRunner;
+use iwrt_builder::settings::Runtime;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -111,13 +111,13 @@ async fn sse_endpoint_replays_redacts_and_says_done() {
     }
 
     let cfg = Config::from_env();
+    let runtime = Arc::new(Runtime::with_cfg(cfg));
     let app = Arc::new(App {
-        cfg: cfg.clone(),
+        runtime: runtime.clone(),
         db: d.clone(),
-        meta: Arc::new(MetaService::new(&cfg, d.clone())),
+        meta: Arc::new(MetaService::new(runtime.clone(), d.clone())),
         refreshing: Arc::new(AtomicBool::new(false)),
         prefetching: Arc::new(AtomicBool::new(false)),
-        runner: Arc::new(SshRunner::new(cfg.ssh.clone())),
         envchecking: Arc::new(AtomicBool::new(false)),
         buses: BusRegistry::new(),
         secrets: Arc::new(iwrt_builder::build::pipeline::SecretVault::new()),

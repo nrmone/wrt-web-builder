@@ -10,7 +10,7 @@
 - **时间戳一律 Unix 秒**（不是毫秒），字段名统一 `fetched_at` / `created_at` / `updated_at` / `last_used_at`。
 - 坐标参数（`version` / `target` / `subtarget` / `profile` / `arch`）后端做白名单校验，含 `..`、`/`、空格等一律 400，不会拼进 URL 或 SQL。
 - 成功响应**不套 `data` 外壳**，直接是资源对象；失败才用统一错误壳。
-- 元数据是"缓存优先"：库里已有就不重抓。`snapshots` 默认 24 小时过期（`IWRT_SNAPSHOT_TTL_HOURS`），**正式版视为不变、不过期**，要强制重取用 `POST /api/refresh`。
+- 元数据是"缓存优先"：库里已有就不重抓。`snapshots` 默认 24 小时过期（设置页 `snapshots_ttl_hours`，§16），**正式版视为不变、不过期**，要强制重取用 `POST /api/refresh`。
 - 未匹配的 `/api/**` 路径也返回 JSON 错误壳，不会返回 HTML，前端 `res.json()` 可以放心调。
 
 ### 错误壳
@@ -35,6 +35,7 @@
 | `recipe_not_found` | 404 | 配方 id 不存在（已删除） |
 | `recipe_name_conflict` | 409 | 配方重名。`detail.existing_id` 给"是否覆盖"对话框用 |
 | `not_indexed` | 409 | 该 (version, arch) 的包索引还没建。**P1 不会返回这个码**（搜包时会自动建索引），预留给 P2 提交构建时的快检 |
+| `build_running` | 409 | 有构建正在跑时改设置（§16）。前端别重试：等这条构建结束再存。`detail` 里带正在跑的 `build_id` |
 | `internal_error` | 500 | 兜底 |
 
 ## 1. 健康检查
@@ -246,25 +247,52 @@
   "version": "24.10.7", "target": "ath79", "subtarget": "generic", "profile_key": "8dev_carambola2",
   "packages": ["curl"],
   "thirdparty": [ { "name": "我的包", "url": "https://…/a.ipk", "packages": "", "note": "" } ],
+  "thirdparty_refresh": false,
   "pppoe": { "enabled": false, "username": "", "password": "" },
   "lan_ip": "192.168.1.1",
   "hostname": "",
-  "wifi": { "ssid": "", "key": "" },
   "root_password": "",
   "ipv6": true,
   "image_formats": {
     "grub_images": true, "grub_efi_images": true,
     "iso_images": false, "qcow2_images": false, "vdi_images": false, "vmdk_images": false, "vhdx_images": false,
-    "target_rootfs_squashfs": true, "target_rootfs_ext4fs": false, "target_rootfs_targz": false
+    "target_rootfs_squashfs": true, "target_rootfs_ext4fs": false, "target_rootfs_targz": false,
+    "target_rootfs_partsizes": 300
   }
 }
 ```
 
-默认值：PPPoE 关闭、LAN `192.168.1.1`、root 密码空、SSID/密钥空、hostname 空、IPv6 开启。字段缺省即按这些默认（前端可以只送用户改过的字段）。
+默认值：PPPoE 关闭、LAN `192.168.1.1`、root 密码空、hostname 空、**保留 IPv6**（`ipv6: true`，= 不改官方默认配置）。字段缺省即按这些默认（前端可以只送用户改过的字段）。
+`ipv6` 的语义（别搞反）：`true` = 保留，注入脚本里**不出现**任何禁 IPv6 语句；`false` = 彻底禁用
+（uci 语义层删 `ip6assign`/`ula_prefix` + 设备层每个 `config device` 段 `ipv6 '0'`，连 link-local 都不配；
+边界：内核仍编译 IPv6、回环 `::1` 保留）。字段名与开关方向自始一致，没有取反，也没有迁移。
 
-`image_formats` 是「镜像格式」步（第 6 步）的 10 个开关，对应 ImageBuilder `.config` 里的同名 `CONFIG_*` 符号（见 `内部设计记录 04` §9）。**整个字段缺省 = 全用上面这组默认值** —— 老配方、老草稿没有这个字段也按这组补，绝不从 ImageBuilder 缓存里的 `.config` 反读当默认（缓存是共享的，上一单改过它；而且默认值跟着前端走，用户永远知道选了啥）。两组各至少一个：`grub_images`/`grub_efi_images` 是一组，另外 8 个格式是一组。
+`thirdparty_refresh`（布尔，缺省 `false`）是第三方包下载缓存的**全局**开关，不是每条来源一个：
 
-> **重要：配方里不保存任何密码。** 存的时候 `pppoe.password`、`wifi.key`、`root_password` 会被清空，后端只在 `secret_flags` 里记"原本填过哪些"。所有读取配方的接口都不可能返回明文密码。
+| 送什么 | 意思 |
+|---|---|
+| `false`（默认） | 同一条 URL 上次下过就直接用 `<workdir>/repo-cache/` 里的文件（**不发请求**）；日志逐条写「复用上次下载的 xxx（sha256 `…`、缓存于 …）」，没命中的那条走 curl |
+| `true` | 本次不读缓存、每条都重下；**新下回来的仍写回缓存**（语义是“刷新”，不是“丢弃”） |
+
+> **已知行为（不是 bug）：不勾这个开关时，源上文件换了内容后端不会提醒。**
+> 不做 HEAD / If-Modified-Since 探测（多一轮往返就多一套挂法：GitHub 对 HEAD 限流、CDN 不返 `Last-Modified`、
+> 代理吃掉请求，而这些挂法会弄坏本来能成的构建）。要自己判断就比对日志里的 `sha256` 与缓存时间，
+> 或者直接刷一下开关重下。机制见 `内部设计记录 04` §4.7。
+
+`image_formats` 是「镜像格式」步（第 7 步）的 10 个开关，对应 ImageBuilder `.config` 里的同名 `CONFIG_*` 符号（见 `内部设计记录 04` §9）。**整个字段缺省 = 全用上面这组默认值** —— 老配方、老草稿没有这个字段也按这组补，绝不从 ImageBuilder 缓存里的 `.config` 反读当默认（缓存是共享的，上一单改过它；而且默认值跟着前端走，用户永远知道选了啥）。两组各至少一个：`grub_images`/`grub_efi_images` 是一组，另外 8 个格式是一组。
+
+`target_rootfs_partsizes`（同一个对象里的最后一项，不是开关）是**根分区大小**，对应 `CONFIG_TARGET_ROOTFS_PARTSIZE`，单位 MiB，**三态**：
+
+| 送什么 | 意思 | 写进 `.config` 时 |
+|---|---|---|
+| `300`（或 160–8192 里任何整数） | 开覆盖，按这个尺寸出盘 | 删掉机型自带那一行，在标记块里写 `=N` |
+| `null` | 不覆盖，沿随机型官方 `.config` 里的尺寸 | 这一行**一个字节都不动** |
+| 缺省（老配方/老草稿） | 按 `300` 补（与页面默认一致） | 同第一行 |
+
+只有 qcow2 / vdi / vmdk / vhdx / squashfs / ext4 会用到它；**只勾 ISO 和/或 targz 时这个值会被忽略**（后端不写也不删任何行，日志里有一行「已忽略填写值」）—— 源码依据：`Build/iso` 只有 `mkisofs -R -b …`，没有任何分区/尺寸参数；`Image/mkfs/targz` 是 `tar | gzip`，没有尺寸概念。
+默认 300 与范围 160–8192 的依据、以及为什么必须拦 `0` 与负数（一个在构建期报错但不指向填小了，一个干脆构建成功、产出分区表离谱的盘），见 `plans/research-kernel-rootfs-partsize.md`。
+
+> **重要：配方里不保存任何密码。** 存的时候 `pppoe.password`、`root_password` 会被清空，后端只在 `secret_flags` 里记"原本填过哪些"。所有读取配方的接口都不可能返回明文密码。
 
 ### `POST /api/recipes` — 存配方
 
@@ -274,8 +302,8 @@
 {
   "id": "fe72038d-…", "name": "文档示例", "note": "docs/api.md 用",
   "version": "24.10.6", "target": "ath79", "subtarget": "generic", "profile_key": "8dev_carambola2",
-  "spec": { "…": "已脱敏的 spec：pppoe.password / wifi.key / root_password 都是空串" },
-  "secret_flags": { "pppoe_password": true, "root_password": true, "wifi_key": true },
+  "spec": { "…": "已脱敏的 spec：pppoe.password / root_password 都是空串" },
+  "secret_flags": { "pppoe_password": true, "root_password": true },
   "created_at": 1795541494, "updated_at": 1795541494, "last_used_at": null
 }
 ```
@@ -310,9 +338,9 @@
     { "code": "packages_missing", "field": "packages",
       "message": "这些可选包在 24.10.7/mips_24kc 里已经不存在：no-such-pkg-zz" },
     { "code": "secrets_not_stored", "field": "secrets",
-      "message": "配方不保存密码，请重新填写：pppoe.password, wifi.key, root_password" }
+      "message": "配方不保存密码，请重新填写：pppoe.password, root_password" }
   ],
-  "spec_check": { "errors": [], "warnings": [ { "code": "open_network", "field": "wifi.key", "message": "…" } ] }
+  "spec_check": { "errors": [], "warnings": [] }
 }
 ```
 
@@ -348,9 +376,9 @@
   带了机型坐标才会算 `repo_index` 那一项（比官方 target 包索引与 arch 基础包索引的 `Last-Modified`）；
   不带就是 `skipped` + `not_checked`，不猜机型。坐标里有非法字符同样走 `skipped` ——
   体检永远返回数据，不返回 4xx
-- 下面的“真实响应”是 2026-11-25 抓的（`IWRT_BUILDER_MODE=ssh`），那时还没有 `repo_index` 这一项
+- 下面的“真实响应”是 2026-11-25 抓的（那时构建位置还是 env 里的 `IWRT_BUILDER_MODE=ssh`；这个开关现在在 §16 的设置里），那时还没有 `repo_index` 这一项
 
-### 模式差异（`IWRT_BUILDER_MODE=local` 时不一样在哪）
+### 模式差异（构建位置 =「本机」（§16 设置里的 `builder_mode`）时不一样在哪）
 
 本机模式没有 SSH，所以**第一项换成 `exec`**（不是 `ssh`），`builder` 也不再是 `user@host:port`：
 
@@ -367,7 +395,7 @@
 三条要记住的差别：
 
 1. 标题里的“构建机”换成“本容器”（同一份文案由 `BuilderMode::where_label` 决定），
-   `disk`/`workdir`/`cache` 这些项的**语义不变**，只是路径变成 `IWRT_WORKDIR`。
+   `disk`/`workdir`/`cache` 这些项的**语义不变**，只是路径变成派生的 `<IWRT_DATA_DIR>/builder`。
 2. **不会自动装东西**：`fixed` 这个 status 只在 ssh 模式出现；本机模式缺工具一律 `error`
    （`zstd_missing_in_image` / `missing_tool`），`fix` 指向 Dockerfile 而不是 `apt-get` 现装。
 3. `workdir` 那一项的“属主”是 `stat -c %U` 实测出来的，不是把配置里的用户名抄一遍。
@@ -416,7 +444,7 @@
 | `ssh_timeout` | error | TCP 连上但握手/执行超时 | "防火墙只放行了一半，或构建机负载过高" |
 | `no_outbound` | error | 构建机访问不了下载站 | `detail` 已按 curl 退出码分开写：`6`=解析不了域名、`7`=连不上、`28`=超时、`35`=TLS 被中间设备断开、`60`=证书链、`22`=HTTP 错误 |
 | `missing_curl_or_ca` | error | 没有 curl 或缺 CA 证书 | 给 `sudo apt-get install -y ca-certificates curl` |
-| `wrong_arch` | error | 不是 x86_64 | 换 x86_64 的机器；本机模式还可以 `IWRT_BUILDER_MODE=ssh` 指到一台 x86_64 构建机（官方只发 Linux-x86_64 的 ImageBuilder） |
+| `wrong_arch` | error | 不是 x86_64 | 换 x86_64 的机器；或在 §16 设置里把构建位置切到 SSH，指到一台 x86_64 构建机 |
 | `disk_too_low` | error | 可用 < 5 GB | 清 `builds/` 与旧 `ib/` 组合 |
 | `disk_tight` | warn | 可用 5~10 GB | "能跑，但同盘再放第二个组合可能中途爆盘" |
 | `zstd_install_failed` | error | 自动安装 zstd 失败 | 给 `sudo apt-get update && sudo apt-get install -y zstd`（顺序不能反，见 `内部设计记录 04` §4.3 ①） |
@@ -424,15 +452,15 @@
 | `zstd_missing_in_image` | error | 本机模式：镜像里缺 zstd（**不会**在运行容器里现装） | 改 Dockerfile 运行层并重建镜像；Dockerfile 里的 `command -v` 自检下次构建就会拦住 |
 | `missing_tool` | error | 缺 make/wget/flock/tar/sha256sum（`wget` 是实测补的：`make image` 组镜像时 ImageBuilder 自己会调它） | ssh 模式给 `apt-get install -y …`；本机模式改 Dockerfile |
 | `missing_optional_tool` | warn | 缺 file / openssl | 说明缺 openssl 时 root 密码改走设备端设置 |
-| `ib_cache_not_writable` | error | 工具链缓存目录建不出文件。最常见是升级后 .env 里还留着**远程构建机的路径**（`/opt/wrtbuilder/ib`），而本机模式的容器只把数据目录挂成 `/data`；现象是构建跑到工具链阶段才炸在 `mkdir: … Permission denied`，看起来像下载失败 | 留空 `IWRT_IB_CACHE_DIR`（默认 `<数据目录>/builder/ib`），或给那个路径加一条卷 |
-| `workdir_not_writable` | error | 工作目录建不出文件 | ssh 模式：`chown -R <user> <dir>`；本机模式：宿主机上 `chmod 777 <数据目录>`（docker 首次创建是 root 755），或 `IWRT_WORKDIR` 换到别的盘 |
+| `ib_cache_not_writable` | error | 工具链缓存目录（`<IWRT_DATA_DIR>/ib_cache`，派生、不可配）建不出文件。本机模式最常见是数据目录属主与 `user:` 不成对；ssh 模式是**构建机上没有这个路径**（路径按构建机自己的文件系统解释，切 ssh 前要预建） | `fix` 里带可复制的 `mkdir -p … && chown -R …` 命令，照抄即可 |
+| `workdir_not_writable` | error | 工作目录（`<IWRT_DATA_DIR>/builder`，同样派生）建不出文件 | 同上：`fix` 给可复制命令。本机模式别忘了根因常在宿主机目录权限（docker 首次创建是 root 755），见 README「一」 |
 | `check_failed` | warn | 探测命令本身没跑成 | 只显示 `detail`，不猜原因 |
 | `repo_index_skew` | warn | 官方 `snapshots` 的 **target 包索引**与 **arch 基础包索引**不是同一次构建（相差 > 3 天）。`detail` 带两个日期与相差天数 | **不挡构建**，但要提前说：两侧不同期时机型出厂包依赖的库很可能在旧索引里不存在，最后会挂在 `packages_unresolvable` 上。`fix` 里给了在构建机上自证的命令 |
 | `not_checked` | skipped | 没带机型坐标（或查不到该机型的 arch），没法比两侧索引 | 灰，不解释原因即可 |
 
 ### 两个失败样例（实测）
 
-端口写错（`IWRT_SSH_PORT=2224`，该端口无监听）：
+端口写错（旧样例：env 里 `IWRT_SSH_PORT=2224`，该端口无监听；现在端口是 §16 设置里的字段）：
 
 ```json
 { "ok": false, "summary": { "ok": 0, "error": 1, "skipped": 8, "…": 0 },
@@ -447,7 +475,7 @@
 { "ok": false,
   "items": [ { "key": "ssh", "status": "error", "code": "ssh_auth_failed",
     "detail": "构建机认证失败（用户 builder）：服务器拒绝了这个口令（口令不对，或该账号不允许密码登录）",
-    "fix": "确认 IWRT_SSH_PASSWORD 是否与构建机 builder.example:2223 上 builder 账号的口令一致。容器重建后口令会回到 compose 的 .env 值" } ] }
+    "fix": "确认设置页里的 SSH 口令是否与构建机 builder.example:2223 上 builder 账号的口令一致（旧样例抓的是 env 时代，文案已随 §16 更新）容器重建后口令会回到 compose 的 .env 值" } ] }
 ```
 
 这两条是刻意做成长的不一样的：**看到 `ssh_connect_failed` 去查网络和端口，看到 `ssh_auth_failed` 才去查口令**，混成一个"SSH 连接失败"就只能瞎试。
@@ -545,7 +573,6 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
   "version": "24.10.7", "target": "ath79", "subtarget": "generic", "profile_key": "8dev_carambola2",
   "hostname": "gw-home", "lan_ip": "192.168.1.50",
   "pppoe": {"enabled": true, "username": "isp-user", "password": "ppp$ecret"},
-  "wifi":  {"ssid": "HomeAP", "key": "wifiK3y!"},
   "root_password": "Adm$in'"'"'Pw`1",
   "packages": ["curl"],
   "thirdparty": [{"url": "https://repo.example.com/mytool_1.0_mips_24kc.ipk"}]
@@ -560,7 +587,7 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
   "status": "queued",
   "queue_pos": 1,
   "created_at": 1795581420,
-  "secret_flags": { "pppoe_password": true, "wifi_key": true, "root_password": true },
+  "secret_flags": { "pppoe_password": true, "root_password": true },
   "warnings": [],
   "log_url": "/api/builds/b20261125-043712-a1b2c3/events"
 }
@@ -571,7 +598,7 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
 | `id` | 构建 id，格式固定 `b<yyyyMMdd>-<HHmmss>-<6 位十六进制>`（如 `b20261125-183411-fc9f4c`，长 23）。日期在前是为了人工翻产物目录时按时间排序直观，后缀防同秒撞车。后面 SSE、详情、下载全用它；**要拼正则的话只校验这个形状，别假设中间有 `2026-11-25` 这种带横杠的日期** |
 | `status` | 只能是 `queued`。真跑起来之后的状态变化去详情/列表看 |
 | `queue_pos` | 入队序号（单调递增，可能不连续）。给人看的第几名用 `queue_position` |
-| `secret_flags` | **三类口令填没填过**的标记。因为库里不存口令，前端要显示"root 口令：已设置（不保存）"只能靠它 |
+| `secret_flags` | **两类口令填没填过**的标记。因为库里不存口令，前端要显示"root 口令：已设置（不保存）"只能靠它 |
 | `warnings` | 不拦但有风险的事项，见下表。`[{field, code, message}]` |
 | `log_url` | 直接给 `EventSource` 用的相对路径 |
 
@@ -591,10 +618,11 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
 | `required` / `invalid_version` | 坐标缺失 / 版本号不是官方格式 | 拼错的版本号会让后面的 `sha256sums` 404，报错离根因更远 |
 | `package_starts_with_dash` | 可选包名以 `-` 开头 | ImageBuilder 的 `PACKAGES` 语法里 `-包名` 表示**把这个包从固件里删掉**。写成 `-curl` 的现象是"构建成功但固件里没有 curl"，属于最难查的那类，所以当场拒 |
 | `package_name_has_space` | 一个包里写了空格（`"curl htop"`） | `PACKAGES` 是空白分隔的，一条里塞两个名字会被拆开，用户以为只装了一个 |
-| `newline_in_value` | 口令/SSID 里有换行 | 换行会把一行 uci 命令劈成两条，第二条是垃圾命令；这种值也没法安全引起来 |
+| `newline_in_value` | 口令里有换行 | 换行会把一行 uci 命令劈成两条，第二条是垃圾命令；这种值也没法安全引起来 |
 | `bad_url_shape` | 第三方包地址根本不是“一个文件”：空 / 末尾是 `/` 的目录或网页 / 只剩域名 / 文件名不安全或带不支持的字符 | 实测（2026-11-30）有人填了 GitHub 的**发布页**。不拦的话它会入队、下载、跑一分多钟才在构建里报 `repo_bad_url`，而且日志里看不出是地址填错。`message` 里带直链示例 |
 | `unsupported_suffix` | 第三方包地址后缀不在 `.ipk`/`.apk`/`.tar.gz`/`.tgz`/`.zip` 里 | 以前只警告、到构建期才报 `repo_bad_url`；现在提交时就拒。看着像发布页时（路径有 `/releases` 但没有 `/releases/download/`）`message` 会直接点名去 Assets 里复制直链 |
 | `invalid_package_name` | 第三方包的 `packages`（「包名」框）里有不是合法包名的 token（只允许字母数字与 `. _ + -`，首个字符字母/数字；多个用空白或半/全角逗号分号顿号分隔） | 不拦的话：排队 → 下载几十 MB → 解压 → 跑 `make image`，最后才在第三方包阶段以 `repo_package_not_found` 挂掉，日志里看不出是拼错（实测最常见的错法是写了文件名 `nikki-2026.10.10-r1.apk` 或打了中文）。`field` 是 `thirdparty[i].packages`，前端把错挂到那个框上 |
+| `rootfs_partsize_range` | 第 7 步「根分区大小」开覆盖时填了区间外的整数（合法区间 **160–8192** MiB，默认 300）。`field` 是 `image_formats.target_rootfs_partsizes`；送 `null`（不覆盖）永远合法、不报这条 | 不拦的话两种实测现象都很难查：填 **0** 时 `ptgen: Invalid size in partition 1!` + `make_ext4fs: Need size of filesystem`，构建期失败但报错完全不指向“填小了”；填**负数**更坑，`ptgen` 不报错、尺寸无符号回绕成天文数字，**构建会成功**，要到虚拟机里才发现盘不对。不拦超大值则是“构建成功但产出一块离谱的盘” |
 | `image_format_group_empty` | 「镜像格式」两组各要求至少一个：引导组（`grub_images`/`grub_efi_images`）全关，或格式组（ISO/qcow2/vdi/vmdk/vhdx/squashfs/ext4/targz）全关。`field` 是 `image_formats.boot` / `image_formats.rootfs`，前端按它挂到对应分组标题上 | 全关的 spec 送进 ImageBuilder 只会做出一台**没有可刷镜像**的构建：引导全关在 x86 上 `make` 直接以 `_check_profile` 式的报错挂掉，格式全关则退出码 0、产物目录空 —— 后者连错都不报，只有提交时拦得住 |
 
 `warnings[].code`：
@@ -603,12 +631,11 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
 |---|---|
 | `packages_not_in_official_index` | 可选包在官方包索引里找不到。**不硬拦**：它很可能来自你自己的第三方仓库（`thirdparty` 字段），只是我们无从证明 |
 | `package_index_unavailable` | 这个 (版本, arch) 的包索引还没建，包名没校验过。不建索引也能构建，代价是包名写错要等到 `make image` 才知道（§5 可以主动建） |
-| `open_network` | WiFi 填了 SSID 但密钥为空 → 开放网络 |
 
-### 三类口令到底去了哪（前端要能说清楚）
+### 两类口令到底去了哪（前端要能说清楚）
 
 1. **明文只活在进程内存里**：`POST` 成功后放进一张按 build id 索引的口令表，构建开始时取走一次，构建结束（成功或失败）立刻删。
-2. **库里那三份是空的**：`builds.spec_json` 里 `pppoe.password` / `wifi.key` / `root_password` 恒为 `""`；`builds.root_pw_hash` 只有 sha512-crypt 哈希（`$6$…`），是构建机上 `openssl passwd -6` 算出来的，服务端从没见过哈希以外的派生物。
+2. **库里那两份是空的**：`builds.spec_json` 里 `pppoe.password` / `root_password` 恒为 `""`；`builds.root_pw_hash` 只有 sha512-crypt 哈希（`$6$…`），是构建机上 `openssl passwd -6` 算出来的，服务端从没见过哈希以外的派生物。
 3. 所以**详情页回填不了口令**，这是刻意的。UI 上应该显示"已设置（不保存）"（读 `secret_flags`），点"另存为配方/重新构建"时要求用户重填。
 4. **排队期间服务重启**：口令表跟着进程没了，这条构建会以 `secrets_lost` 失败，文案直接说"口令不在内存里了，请重新提交"。为什么不做成"照常构建"：那会做出一块**没有 root 密码**的固件，而且没人知道。
 
@@ -660,8 +687,8 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
   "created_at": 1795581420, "started_at": 1795581422, "finished_at": 1795581510,
   "queue_pos": 1, "queue_position": null,
   "err_code": null, "err_text": null,
-  "spec": { "...": "脱敏后的 spec，三类口令是空串" },
-  "secret_flags": { "pppoe_password": true, "wifi_key": true, "root_password": true },
+  "spec": { "...": "脱敏后的 spec，两类口令是空串" },
+  "secret_flags": { "pppoe_password": true, "root_password": true },
   "root_pw_hash_set": true,
   "artifacts": [
     { "name": "immortalwrt-24.10.7-ath79-generic-8dev_carambola2-squashfs-sysupgrade.bin",
@@ -678,7 +705,7 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
   "summary": {
     "duration_secs": 88,
     "ib": { "key": "24.10.7-ath79-generic", "reused": true },
-    "overlay_sections": ["hostname", "lan_ip", "pppoe", "ipv6_off", "wifi", "root_password"],
+    "overlay_sections": ["hostname", "lan_ip", "pppoe", "ipv6_off", "root_password"],
     "root_password_set": true,
     "packages_requested": ["curl"],
     "thirdparty_packages": ["mytool"],
@@ -686,7 +713,7 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
     "artifacts": [ { "name": "…", "kind": "sysupgrade", "size": 8126464, "sha256": "…" } ],
     "missing_official_images": ["immortalwrt-…-initramfs-kernel.bin"],
     "official_reference_artifacts": ["immortalwrt-…-initramfs-kernel.bin"],
-    "image_formats": { "grub_images": true, "grub_efi_images": true, "iso_images": false, "qcow2_images": false, "vdi_images": false, "vmdk_images": false, "vhdx_images": false, "target_rootfs_squashfs": true, "target_rootfs_ext4fs": false, "target_rootfs_targz": false },
+    "image_formats": { "grub_images": true, "grub_efi_images": true, "iso_images": false, "qcow2_images": false, "vdi_images": false, "vmdk_images": false, "vhdx_images": false, "target_rootfs_squashfs": true, "target_rootfs_ext4fs": false, "target_rootfs_targz": false, "target_rootfs_partsizes": 300 },
     "disabled_official_images": [ { "name": "immortalwrt-…-x86-64-combined-ext4.img.gz", "symbol": "CONFIG_TARGET_ROOTFS_EXT4FS" } ],
     "extra_image_artifacts": ["immortalwrt-…-x86-64-rootfs.ext4.gz"],
     "compressed_image_variants": [ { "name": "immortalwrt-…-ext4-combined-efi.qcow2", "file": "immortalwrt-…-ext4-combined-efi.qcow2.gz" } ],
@@ -702,23 +729,29 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
 | 字段 | 说明 |
 |---|---|
 | `err_text` | 失败详情。`make image` 失败时是**三段式**：`{阶段} 失败（退出码 N）` / `执行的命令：…` / `第一条报错：…`。直接 `<pre>` 显示，不要折行 |
-| `spec` | 脱敏后的配置，可以直接回填表单（除了三类口令） |
+| `spec` | 脱敏后的配置，可以直接回填表单（除了两类口令） |
 | `root_pw_hash_set` | 构建机上算过 root 哈希没有。排队中的构建是 `false`（还没算），别当成"没设密码" |
 | `artifacts[].present` | 只有 `true` 的才能下载；`false` 的下载接口回 409 |
 | `artifacts[].kind` | `sysupgrade` / `factory` / `kernel` / `manifest` / `other`，用来分图标。`manifest` 是 ImageBuilder 生成的包清单（官方发布时会剥掉它，但它是"包到底装没装进去"的唯一凭据），可以下载 |
 | `artifacts[].url` | 该产物的下载地址，直接用，别自己拼 |
 | `artifacts[].origin` / `built_here` | `build`=本次 ImageBuilder 做出来的；`official`=**官方原始文件**，因为 ImageBuilder 根本不产出这类文件（不重编内核），我们按官方 `sha256sums` 校验后附进来给救砖用。`origin=official` 的文件里**没有**用户加的包、也没有他填的配置，前端必须显式标注，否则用户会以为自己的 curl 在这份固件里 |
-| `summary.overlay_sections` | 这次真写进 uci-defaults 的配置块（机器名，顺序即脚本里的顺序）：`hostname` 主机名 / `lan_ip` LAN IPv4 / `pppoe` WAN 改 PPPoE / `ipv6_off` 关 IPv6 / `wifi` SSID+PSK / `root_password` root 口令。没填的项不会出现在这里 —— 空数组是"你什么都没配"，不是"注入失败" |
+| `summary.overlay_sections` | 这次真写进 uci-defaults 的配置块（机器名，顺序即脚本里的顺序），现在只有这几类：`hostname` 主机名 / `lan_ip` LAN IPv4 / `pppoe` WAN 改 PPPoE / `ipv6_off` **不保留 IPv6（`ipv6: false`，彻底禁用）** / `root_password` root 口令。没填的项不会出现在这里 —— 空数组是"你什么都没配"，不是"注入失败"；默认（保留 IPv6）时 `ipv6_off` **不在**这里，因为官方配置一个字没动 |
 | `summary.missing_official_images` | 官方 `images[]` 里列了、但这次 ImageBuilder 没产出的文件名。**不等于构建失败**（ImageBuilder 对某些机型不产 `initramfs-kernel.bin`），但要在页面上说明白，否则用户会以为少了固件 |
 | `summary.official_reference_artifacts` | 上表里 `origin=official` 那几个文件名（= 本机没做、附的官方原件）。空数组说明官方列的文件 ImageBuilder 全做出来了 |
-| `artifacts[].note` | 空串 = 正常。三个非空值（前端必须把它显示成人话，见 §14）：`not_in_official_list` = 这个文件是本次按你选的格式多做出来的（官方清单没有）；`disabled_by_choice` = 官方清单里有、但因为你在第 6 步关了对应开关所以**故意没做** —— 这是「按你的选择」，不是构建故障；`compressed_variant` = 官方列的是未压缩名，本次实际落盘的是同名 `.gz`（去那条下载）|
-| `summary.image_formats` | 第 6 步 10 个开关**写进 `.config` 后 grep 回读**到的生效值（不是前端提交值 —— 提交值可能和生效值不同：ib 缓存被手改过时日志里会有 `image_format_unexpected_value`）。老构建没有这个字段（缺省 = 不知道，历史页显示「该构建没有记录」） |
+| `artifacts[].note` | 空串 = 正常。三个非空值（前端必须把它显示成人话，见 §14）：`not_in_official_list` = 这个文件是本次按你选的格式多做出来的（官方清单没有）；`disabled_by_choice` = 官方清单里有、但因为你在第 7 步关了对应开关所以**故意没做** —— 这是「按你的选择」，不是构建故障；`compressed_variant` = 官方列的是未压缩名，本次实际落盘的是同名 `.gz`（去那条下载）|
+| `summary.image_formats` | 第 7 步 10 个开关**写进 `.config` 后 grep 回读**到的生效值（不是前端提交值 —— 提交值可能和生效值不同：ib 缓存被手改过时日志里会有 `image_format_unexpected_value`）。老构建没有这个字段（缺省 = 不知道，历史页显示「该构建没有记录」） |
+| `summary.image_formats.target_rootfs_partsizes` | 同一次 grep 回读里 `CONFIG_TARGET_ROOTFS_PARTSIZE` 的**生效值**（MiB）：历史页靠它回答“那次出的盘到底多大”。数字 = 本次 `.config` 里确实有这一行（覆盖写的、机型自带的、或安全网补的都算）；`null` = 本次压根没有这一行（机型不认该符号且没触发安全网，或只勾了 ISO/targz）。老构建没有这个 key → 显示「该构建没有记录」，不拿默认值冒充。为什么写这个值、机型原值是多少，都在同一次构建的日志里（`stage=注入配置`，每行都点名“机型原值 → 本次值”或“沿随机型”） |
 | `summary.disabled_official_images` | 官方清单里被用户关掉的开关点名没产出的条目 `{name, symbol}`。它与 `missing_official_images` **刻意分开**：前者是「你让它别做的」，后者是「ImageBuilder 做不出来/构建真失败了」，混在一起用户就没法区分「我的选择生效了」和「构建坏了」 |
-| `summary.extra_image_artifacts` | 产物目录里出现、但官方清单没有、且扩展名在镜像白名单里的文件（第 6 步勾了 ext4/targz/虚拟盘时会出现）。它们可以下载，产物区要标注「官方清单没有此文件，本次按你选的格式生成」 |
+| `summary.extra_image_artifacts` | 产物目录里出现、但官方清单没有、且扩展名在镜像白名单里的文件（第 7 步勾了 ext4/targz/虚拟盘时会出现）。它们可以下载，产物区要标注「官方清单没有此文件，本次按你选的格式生成」 |
 | `summary.ib.reused` | 这次有没有命中 `ib/` 缓存（`false` = 真下了一次） |
-| `summary.artifacts_pruned` / `summary.ib_evicted` | 这次收尾时保留策略删了什么：前者是被清掉产物文件的**其它**构建 id（`IWRT_KEEP_BUILD_ARTIFACTS`，默认 10），后者是被 LRU 淘汰的 `ib/` 组合目录（`IWRT_IB_MAX_GB`，默认 20 GB）。两者都只是"发生了什么"的记录，**不影响本次构建结论**；对应的人话说明在同一次构建的日志 `stage=清理` 里 |
+| `summary.artifacts_pruned` / `summary.ib_evicted` | 这次收尾时保留策略删了什么：前者是被清掉产物文件的**其它**构建 id（设置页 `keep_build_artifacts`，§16，默认 10），后者是被 LRU 淘汰的 `ib/` 组合目录（`IWRT_IB_MAX_GB`，默认 20 GB）。两者都只是"发生了什么"的记录，**不影响本次构建结论**；对应的人话说明在同一次构建的日志 `stage=清理` 里 |
 | `summary.thirdparty_packages` | 本次实际要烘进固件的第三方**包名**（不是文件名）：ipk 读 `control` 里的 `Package`，apk 读 `.PKGINFO` 的 `pkgname`，25.12 官方 apk 是 ADB 二进制格式读不到字段时按文件名切（`htop-3.5.3-r1.apk` → `htop`）。填了「包名」则这份名单已按白名单收窄（= 扫到的 ∩ 用户填的）。这些名字会被一并送进 `make image` 的 `PACKAGES`，并且逐个到 manifest 里核对 —— 没对上就判失败（`thirdparty_not_in_manifest`） |
 | `summary.thirdparty_in_repo` | 只放进 ImageBuilder 的 `packages/`、**没**写进 `PACKAGES` 的第三方包名（即归档里没被「包名」选中的那几个）。为什么要记：像 `mihomo-alpha` 这类会被 apk 当依赖自己挑一个进固件（官方 25.12.2 仓库里没有 mihomo），manifest 里会出现、但不在本次指定名单里；不记一行事后没法回答“这个包哪来的” |
+| `summary.thirdparty_from_cache` | 本次哪几条第三方地址是直接从 `repo-cache/` 拿的（**没走网络**）；命中那条的日志同时写了 `sha256` 与缓存时间，这就是“内容对不对”的比对材料（见 §7 `thirdparty_refresh`）。没这个字段 = 该构建在缓存机制上线前（历史页显示“没记录”，不猜） |
+| `summary.thirdparty_refresh` | 那次构建是不是送了 `true`（全部重新下载） |
+| `summary.repo_cache_pruned` | 本次因超设置页的第三方包缓存上限（§16）被 LRU 删掉的缓存条目数（删了只是下次多下一次） |
+| `summary.ib_packages_purged` / `ib_index_refreshed` / `ib_rootfs_purged` | 开头与收尾各清了一次共享 ImageBuilder 缓存：删掉的残留包数 / 刷掉的索引数 / 删掉的半截 rootfs 目录数（见 `内部设计记录 04` §9.7） |
+| `summary.ib_purge_detail` | 真删过东西才写：`before_packages` / `before_rootfs_dirs` / `after_packages` / `allowlist_missing`（缺官方清单 → 残留包没敢清） |
 | `summary.first_boot_install` | `true` 表示第三方包**没有**烘进固件，改成首次开机安装；同时意味着**构建期没有验证过它能装上**（离线装 apk 这条路在 ImageBuilder 里不通，见 `内部设计记录 04` §4）。前端要把这句话原样显示出来 |
 
 失败态的取数建议：`status` 变成 `failed` 后，页面显示 `err_code` + `err_text`，并把 `GET /api/builds/{id}/events?from=<最后一条>` 的尾巴也拉一次 —— 三段式摘要之外，用户往往还要看上下文才知道怎么改。
@@ -758,12 +791,12 @@ $ sha256sum immortalwrt-…-squashfs-sysupgrade.bin      # 应与下面这个头
 
 **为什么下载有白名单**：`BIN_DIR` 里可能出现我们认不出来源的文件（例如 ImageBuilder 自己留下的临时物）。把来路不明的字节当成"你的固件"发给用户，比拒绝下载更糟。默认只放行官方清单里的名字，对不齐的文件以 `present=0` 记录在产物清单里，看得到、下不了。
 
-**第 6 步带来的两个例外**：
+**第 7 步带来的两个例外**：
 
 - 官方清单没有、但扩展名在**镜像类白名单**（`.img .img.gz .img.xz .bin .iso .qcow2 .vdi .vmdk .vhdx .tar.gz .cpio.gz` 加虚拟盘的压缩变体 `.qcow2.gz .vdi.gz .vmdk.gz .vhdx.gz`）里的文件：`present=1` 可下载，`note="not_in_official_list"`。它们几乎必然是所选格式做出来的（勾 vdi 却冒出个 `.qcow2` 是没道理的），文件名可核对。不在白名单且不在官方清单的照旧 `present=0`。
 - 官方清单有、对应开关被用户关了：`present=0`，`note="disabled_by_choice"`。它的 409 文案与"ImageBuilder 不产"那条**必须分开** —— 前者问"要不要重新勾上再构建"，后者问"要不要重跑/换机型"。
 
-**第 6 步的第三种情况：压缩变体 `compressed_variant`**（真机二轮实测，armsr 与 x86 都有）：官方清单列的是未压缩名（`ext4-combined-efi.qcow2`、`.vmdk`、`.vhdx`），但 ImageBuilder 对 ext4 底盘的虚拟盘**总是 gzip 后才落进 BIN_DIR**（只有 `.qcow2.gz`/`.vmdk.gz`/`.vhdx.gz`，未压缩原名根本不存在）。
+**第 7 步的第三种情况：压缩变体 `compressed_variant`**（真机二轮实测，armsr 与 x86 都有）：官方清单列的是未压缩名（`ext4-combined-efi.qcow2`、`.vmdk`、`.vhdx`），但 ImageBuilder 对 ext4 底盘的虚拟盘**总是 gzip 后才落进 BIN_DIR**（只有 `.qcow2.gz`/`.vmdk.gz`/`.vhdx.gz`，未压缩原名根本不存在）。
 这时产物清单里出现两行：
 - 未压缩名那行 `present=0`、`note="compressed_variant"`（不可下载，只指路）；
 - 同名 `.gz` 那行进镜像类白名单 → `present=1` 可下载（`note="not_in_official_list"`）。
@@ -785,7 +818,7 @@ $ sha256sum immortalwrt-…-squashfs-sysupgrade.bin      # 应与下面这个头
 | `unknown_coordinate` | 工具链 | 版本/target/subtarget 不在官方元数据里，先刷新（§2/§3） |
 | `toolchain_failed` | 工具链 | `sha256sums` 或 ImageBuilder 包下载/校验失败：多半是构建机出网或官方站抖动 |
 | `overlay_failed` | 配置注入 | 生成/上传 uci-defaults 脚本失败（构建机目录不可写、`openssl` 缺失） |
-| `image_format_tool_missing` | 配置注入 | 第 6 步选的格式需要构建机上没有的外部工具（qcow2/vdi/vmdk/vhdx → `qemu-img`；ISO → `mkisofs/genisoimage/xorrisofs` 全无，系统 PATH 与 IB 自带 host/bin 都查过）。**在下载包之前**就拦。不拦的话：make 先花 4 分钟上下下载装包，最后挂在组镜像那步只留一句 `WARNING: Install qemu-img to create VDI/VMDK images` + 退出码 1，现象像包出问题 |
+| `image_format_tool_missing` | 配置注入 | 第 7 步选的格式需要构建机上没有的外部工具（qcow2/vdi/vmdk/vhdx → `qemu-img`；ISO → `mkisofs/genisoimage/xorrisofs` 全无，系统 PATH 与 IB 自带 host/bin 都查过）。**在下载包之前**就拦。不拦的话：make 先花 4 分钟上下下载装包，最后挂在组镜像那步只留一句 `WARNING: Install qemu-img to create VDI/VMDK images` + 退出码 1，现象像包出问题 |
 | `image_format_config_write_failed` | 配置注入 | 改写 `<IB>/.config` 这条链上任一步失败：文件不在（解压不完整）、下载/写回失败、生成的内容自检没过、写完 grep 回读不到块。宁可不构建也不带着没验证过的 `.config` 跑 make —— 那会做出**格式和你选的不一样**的固件，而且全程绿色 |
 | `wgetrc_failed` | `make image` | 写 wget 重试配置失败（构建目录不可写） |
 | `make_image_failed` | `make image` | 真正做镜像失败。`err_text` 是三段式：阶段 / 执行的命令 / 第一条报错。**“第一条报错”现在是一整块 apk/opkg 报错（含 `required by:` 那几行），不是 `make[…]: *** [package_install] Error 5` 这种 make 记账行** |
@@ -811,10 +844,11 @@ $ sha256sum immortalwrt-…-squashfs-sysupgrade.bin      # 应与下面这个头
 | code | 级别 | 意思 |
 |---|---|---|
 | `ib_does_not_produce` | warn | 官方 `images[]` 里的这个文件 ImageBuilder 不产出（典型是 `initramfs-kernel.bin`）；回传阶段会补官方原件并标 `origin=official` |
-| `artifact_disabled_by_choice` | warn | 官方清单里的这个条目因第 6 步关了开关而没产出（点名是哪个开关）。与 `ib_does_not_produce` 严格分开：那是构建问题，这是你的选择生效了 |
+| `artifact_disabled_by_choice` | warn | 官方清单里的这个条目因第 7 步关了开关而没产出（点名是哪个开关）。与 `ib_does_not_produce` 严格分开：那是构建问题，这是你的选择生效了 |
 | `artifact_not_in_official_list` | warn | 产物目录里有官方清单没有、但扩展名属于镜像类白名单的文件（勾了 ext4/targz/虚拟盘常见）。已放行下载，产物区标注「官方清单没有此文件，本次按你选的格式生成」 |
 | `artifact_compressed_variant` | warn | 官方清单列的是未压缩名（`ext4-combined-efi.qcow2/.vmdk/.vhdx`），本次 make 落盘的是同名 `.gz`。未压缩名那行 `note=compressed_variant` 指路、`.gz` 那行可下载 —— 不算缺产（见 §14）。armsr 与 x86 的 ext4 底盘虚拟盘实测这样 |
 | `image_format_unexpected_value` | warn | grep 回读发现某开关的值不是 `y` 也不是 not-set（比如有人手改过 ib 缓存里的 `.config` 写了 `=n`）。make 的 `ifdef` 只认「定义且非空」，按启用对待；这行日志说明**实际生效的可能和你勾的不一样** |
+| `image_format_boot_noop_on_target` | warn | 第 7 步的引导开关（`GRUB_IMAGES`/`GRUB_EFI_IMAGES`）在**这个机型上不门控产物**（机型 Makefile 不读它，或 Kconfig 里没这一项），勾了不会多产任何文件。不拦只说破：拦下来会让 armsr 这类机型两个都关时被挡住，而那个配置本来能正常出 `combined-efi`（见 `内部设计记录 04` §9.8；界面上这类开关已置灰） |
 | `official_reference_unverifiable` | warn | 官方清单里没有该文件的 sha256，没法证明抓到的原件没坏，所以**不附** |
 | `package_format_mismatch` | warn | 第三方包格式和该版本的官方包管理器不符（24.x 期望 ipk、25.x 期望 apk）。不硬拦：混用有时确实装得上 |
 | `manifest_missing` | warn | 产物里没有 `.manifest`，没法核对固件到底装了哪些包 |
@@ -831,10 +865,86 @@ $ sha256sum immortalwrt-…-squashfs-sysupgrade.bin      # 应与下面这个头
 | `cores_unknown` | warn | 读不到 `nproc`，按 4 路并发跑 |
 | `too_large` / `symlink_skipped` | warn/info | 第三方归档里的超限文件 / 软链接（软链接只列出不部署，防穿越） |
 | `residue_left` | warn | 收尾没删干净的东西（远端构建目录或 IB 里上传的包）。只说明"有残留"，不改变构建结论 |
+| `image_config_restored` | warn | 这次要改的 `<IB>/.config` 与上次写回的（`.iwrt-ib-config.last`）不一致 = 有人手改过或被别的工具改过。已按官方原件（`.iwrt-ib-config.orig`）重写，**那份改动已丢弃**（见 `内部设计记录 04` §9.2） |
+| `ib_packages_not_purged` | warn | 这份 ib 缓存缺官方包名单（机制上线前解压的老缓存），本次**没清** `<IB>/packages/` 里的残留包。为什么不清：分不清哪个是官方自带的 `libc`/`kernel`，多删一次的后果是一句不相干的 `Unable to find a kernel for the target`。重跑一次该组合的构建会从留下的 `.tar.zst` 补建名单 |
+| `ib_purge_failed` | warn | 共享 ImageBuilder 缓存没清成（带路径与原因）。不改构建结论，但下一次可能看到上一轮的残留包或半截 rootfs |
+| `repo_cache_note` | warn/info | 下载缓存的一句话：命中了哪一天哪个 sha256 的文件、条目大小与记录对不上（已丢掉重下）、写回缓存失败（本次照常，只是下次还要重下） |
+| `repo_cache_pruned` | warn | `repo-cache/` 超过设置页的第三方包缓存上限（§16），按最久未用删了哪几个条目（只是下次要多下一次） |
+| `repo_cache_prune_failed` | warn | 缓存体积检查/清理没跑成（磁盘可能继续涨） |
 | `first_boot_install` | warn | 第三方包走"首次开机安装"（构建期没验证过能装上） |
 | `env_fixed` | info | 体检顺手修好了什么（实测：缺 `zstd` 时 `sudo apt-get install -y zstd`） |
 | `package_index_info` | info | 包索引信息（包数、抓取时间） |
-| `wifi_open_network` / `wifi_key_without_ssid` | warn | WiFi 配置不完整或开放网络 |
 
 注：`warnings[].code` 是**去重后**的集合（同一 code 发多次只记一次），所以它能回答"这次构建遇到过哪类问题"，
 不能回答"发生了几次"。次数在日志行里。
+
+## 16. 设置 `GET/PUT /api/settings`、`POST /api/settings/ssh-test`
+
+可调项（构建位置、SSH 连接、并发、保留与缓存上限、元数据刷新）存在 `app.db` 的 `settings` 表（单行），
+**不再是环境变量**：`.env` 里出现 `IWRT_BUILDER_MODE`、`IWRT_SSH_*`、`IWRT_WORKDIR` 等老键会被启动时
+逐条 warn 后忽略（清单见 README「升级与回滚」）。数据目录（`IWRT_DATA_DIR`）**故意不在这里** ——
+`app.db` 就住在数据目录里，先有鸡先有蛋，所以它只能来自环境，也永远不会出现在任何响应里。
+
+### `GET /api/settings`（真实响应，空表 = 全默认）
+
+```json
+{
+  "builder_mode": "local",
+  "ssh": { "host": "", "port": 22, "user": "", "password_set": false, "password_mask": "", "connect_timeout_secs": 15 },
+  "ib_max_gb": 20,
+  "repo_cache_max_gb": 2,
+  "keep_build_artifacts": 10,
+  "build_jobs": null,
+  "auto_refresh": true,
+  "refresh_interval_hours": 6,
+  "snapshots_ttl_hours": 24,
+  "workdir": "/data/builder",
+  "ib_cache_dir": "/data/ib_cache",
+  "locked": false,
+  "limits": {
+    "build_jobs": { "min": 1, "max": 64, "hint": "允许范围 1-64；留空 = 按 nproc。容器有 CPU/内存上限时不设，可能把容器 OOM kill（连 Web 一起没）" },
+    "ssh_port": { "min": 1, "max": 65535, "hint": "允许范围 1-65535；端口必须在 1-65535" }
+  }
+}
+```
+
+- **口令永不回显**：只有 `ssh.password_set`（bool）与 `ssh.password_mask`（`"••••••••"` 或空串）。
+  口令明文存库是拍板的决策（README §七 / 内部决策记录 05），但接口层面也不给拿回明文的路径。
+- `workdir` / `ib_cache_dir` 是**只读展示**：由数据目录派生（`<IWRT_DATA_DIR>/builder`、`<IWRT_DATA_DIR>/ib_cache`），
+  改不了。响应里没有任何 `data_dir` 字段（有测试钉住这一点）。
+- `limits` 把每个数字字段的后端范围与提示原样带给前端，**前端校验与红字文案就吃这个**，别再手写一份区间。
+- `locked=true` 表示有构建正在跑：表单该置灰；这只是提示，真正的闸在 PUT。
+
+### `PUT /api/settings` —— 名字是 PUT，语义是 PATCH
+
+只发**改过的字段**：字段缺失 = 保持原值；数字字段发 `null` = 恢复代码默认；字符串发 `""` = 清空
+（`ssh_password` 的 `""` 是显式"删除已存口令"，前端只在用户点「清除口令」时才发）。
+**`ssh_password` 留空 = 不发这个字段** —— 表单里口令框不回显，空框绝不能被当成"清空"发出去，
+否则改个并发就会把构建机口令抹掉（e2e 13 用 sqlite 直查钉住这条）。
+
+- 未识别的字段（包括试图发 `data_dir`）直接忽略，不报错也不生效。
+- 空 body / 只有被忽略字段 → 400 `invalid_request`。
+- 越界 → 400，`detail.errors[]` 带 `{field, code, message}`（message 就是 `limits.hint` 的文案），
+  **一个都不保存**（没有部分写入）。
+- ssh 模式一致性：切到 `builder_mode=ssh` 时 `ssh_host`/`ssh_user` 必须已有或这一次带上，
+  否则 400，`errors[].field` 指到缺的那个字段上。
+- 正在跑构建 → **409 `build_running`**（`detail.build_id`）。正在跑的那条构建用的是它开始那一刻的
+  设置快照；新设置从下一条起效。
+
+保存成功的响应与 `GET` 同形（同一份最新快照），前端直接用它刷新表单。
+
+### `POST /api/settings/ssh-test` —— 「测试连接」按钮
+
+body 收表单当前填的 SSH 草稿（`ssh_host/port/user/password/connect_timeout_secs`）：
+`password` **留空 = 用库里已存的口令**（配合"不回显"的表单）；填了 = 用表单里的值测，**不保存**。
+不发起构建、不写库。永远返回 200，结果在 body 里：
+
+```json
+{ "ok": false, "code": "ssh_auth_failed",
+  "message": "构建机认证失败（用户 builder）：服务器拒绝了这个口令（口令不对，或该账号不允许密码登录）",
+  "fix": "确认设置页里的 SSH 口令是否与 builder.example:2224 这个账号的口令一致（口令明文存在 app.db，容器重建不会丢）",
+  "addr": "builder.example:2224", "duration_ms": 68 }
+```
+
+`code` 与体检/构建用的是同一套分类（`ssh_connect_failed` / `ssh_timeout` / `ssh_auth_failed` /
+`ssh_exec_failed`…），前端按 code 分支，别按文案。超时上限 = `connect_timeout_secs + 5`。

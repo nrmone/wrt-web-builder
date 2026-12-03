@@ -22,9 +22,9 @@ use std::sync::Arc;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
-use crate::config::Config;
 use crate::db::{now_ts, Db};
 use crate::error::{ApiError, Code};
+use crate::settings::Runtime;
 
 use self::dirindex::{is_safe_component, is_valid_version, release_tuple};
 use self::http::Http;
@@ -43,16 +43,18 @@ pub struct MetaService {
     pub http: Http,
     pub db: Db,
     download_base: String,
-    snapshots_ttl_secs: i64,
+    /// TTL 在 `is_stale` 现读：以前是启动时算死的字段，「改了 TTL，『数据可能过期』判定不变」。
+    runtime: Arc<Runtime>,
 }
 
 impl MetaService {
-    pub fn new(cfg: &Config, db: Db) -> Self {
+    pub fn new(runtime: Arc<Runtime>, db: Db) -> Self {
+        let cfg = runtime.cfg();
         Self {
             http: Http::new(&cfg.download_base),
             db,
-            download_base: cfg.download_base.clone(),
-            snapshots_ttl_secs: cfg.snapshots_ttl_hours.max(1) * 3600,
+            download_base: cfg.download_base,
+            runtime,
         }
     }
 
@@ -883,7 +885,8 @@ impl MetaService {
         if version != "snapshots" {
             return false; // 正式版内容不变
         }
-        fetched_at == 0 || now_ts() - fetched_at > self.snapshots_ttl_secs
+        let ttl_secs = self.runtime.cfg().snapshots_ttl_hours.max(1) * 3600;
+        fetched_at == 0 || now_ts() - fetched_at > ttl_secs
     }
 
     fn raw_status(&self, db: &rusqlite::Connection, version: &str, kind: &str) -> Result<Option<Value>, ApiError> {

@@ -8,7 +8,7 @@
 //! | `GET /api/builds/{id}/events` | SSE 日志流（见 `api/build_events.rs`） |
 //! | `GET /api/builds/{id}/artifacts/{name}` | 下载产物 |
 //!
-//! 安全边界：所有响应里都不会出现 PPPoE 口令、WiFi 密钥、root 明文口令 ——
+//! 安全边界：所有响应里都不会出现 PPPoE 口令、root 明文口令 ——
 //! 库里存的那份 `spec_json` 本来就是脱敏后的（`BuildSpec::sanitized_for_recipe`），
 //! 接口只是把它原样吐出来，所以"忘了打码"这件事在结构上就不成立。
 
@@ -312,7 +312,7 @@ async fn download(req: &Request, res: &mut Response) {
     let Some(name) = req.param::<&str>("name").map(|v| v.to_string()) else {
         return fail(res, &ApiError::bad("缺少产物名"));
     };
-    let f = match serve_artifact(&app().cfg, &app().db, &id, &name).await {
+    let f = match serve_artifact(&app().runtime.cfg(), &app().db, &id, &name).await {
         Ok(f) => f,
         Err(e) => return fail(res, &e),
     };

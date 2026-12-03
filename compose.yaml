@@ -1,12 +1,12 @@
 # ImmortalWrt 固件构建工具 —— 部署
 #
-# 结论：默认 IWRT_BUILDER_MODE=local，**一个容器就够** —— 前端、后端、SQLite、构建引擎都在
+# 结论：默认就在本容器构建，**一个容器就够** —— 前端、后端、SQLite、构建引擎都在
 # 这个镜像里，`make image` 就在本容器跑，不需要第二台构建机。
 #
-# 想退回"另一台机器专门构建"（想让构建不吃这块盘、或本机不是 x86_64）：
-#   IWRT_BUILDER_MODE=ssh + IWRT_SSH_HOST/PORT/USER/PASSWORD，
-#   对端可以是另一台构建机（Ubuntu 22.04 + sshd，端口 2223）。
-#   它故意不写进这份 compose 的 depends_on：不在同一台机器上时硬绑只会让这边起不来还看不出来是谁的问题。
+# 想把构建挪到另一台机器（构建不吃这块盘、或本机不是 x86_64）：打开 Web 界面的
+# 「设置」页 → 构建位置选「SSH 构建机」，填地址/账号/口令即可（存进数据目录的 app.db，
+# 重启不丢；对端可以是另一台构建机 的 sshd）。
+# 它故意不写进这份 compose 的 depends_on：不在同一台机器上时硬绑只会让这边起不来还看不出来是谁的问题。
 #
 # 用之前：cp .env.example .env（本机模式连 .env 都可以不写，全部有默认值）。
 # 机器相关的两项也在 .env 里：IWRT_DATA_HOST（数据目录在宿主机上的位置）、
@@ -37,9 +37,10 @@ services:
       # 还在新目录里建一份空库，事后容易改错那份。
       - ${IWRT_DATA_HOST:-/mnt/user/appdata/iwrt-web-builder}:/data
       #
-      # ⚠ 本机模式起这个卷会明显变大：ImageBuilder 工具链缓存放在它下面（默认 /data/builder/ib），
+      # ⚠ 本机模式下这个卷会明显变大：构建工作区（/data/builder）与 ImageBuilder 工具链缓存
+      #   （/data/ib_cache）都放在数据目录下面，
       #   一个「版本 + target + subtarget」组合解压后约 1.4 GB，构建中途 build_dir 还要再吃约 1 GB。
-      #   上限由 IWRT_IB_MAX_GB 控制（默认 20 GB，超过按最久未用删整组合）。
+      #   上限在「设置」页调（默认 20 GB，超过按最久未用删整组合）。
       # 数据目录写不进去时，现象是启动就退出、反复重启：
       #   数据库初始化失败 error=打开数据库失败 /data/app.db：unable to open database file
       # 如果目录是 docker 首次挂载时以 root 建的（755），改下面的 user: 也救不了 ——
@@ -62,42 +63,15 @@ services:
       IWRT_LISTEN: 0.0.0.0:8080
       IWRT_DATA_DIR: /data
 
-      # ── 构建在哪跑（本机/远程）──
-      # local = 就在本容器里 make image（默认）；ssh = SSH 到另一台构建机。
-      # 写错值不会启动失败：日志里一条 warn，然后按 local 跑。
-      IWRT_BUILDER_MODE: ${IWRT_BUILDER_MODE:-local}
-
-      # ── 构建工作区与工具链缓存（本机/远程用同一对变量名）──
-      # 留空 = 按模式取默认：local 用 <IWRT_DATA_DIR>/builder（跟着 /data 卷走，
-      # 重建容器不用重下 100+ MB 工具链）；ssh 用 /opt/wrtbuilder（远端构建机的老路径）。
-      # 旧名 IWRT_SSH_WORKDIR 仍然认，但日志里会提醒改名。
-      IWRT_WORKDIR: ${IWRT_WORKDIR:-}
-      IWRT_IB_CACHE_DIR: ${IWRT_IB_CACHE_DIR:-}
-      # 缓存总量上限（GB）。超过按最久未用删整个「版本+target+subtarget」目录。
-      IWRT_IB_MAX_GB: ${IWRT_IB_MAX_GB:-20}
-      # make image -j<N>。留空 = 问 nproc，而容器里 nproc 读到的是**宿主机**核数。
-      # 给容器加了 CPU/内存限制、或机器本身紧张时建议设 2–4；不设又撞上资源上限的后果：
-      # 容器被 OOM kill（连 Web 一起没），这条构建变成 interrupted，日志里也没有报错可读。
-      IWRT_BUILD_JOBS: ${IWRT_BUILD_JOBS:-}
-
-      # ── 仅 IWRT_BUILDER_MODE=ssh 时需要（本机模式一个都不读）──
-      # 口令不再由 compose 挡：以前这里写 ${IWRT_SSH_PASSWORD:?...}，缺了就拒绝启动，
-      # 本机模式下那会让升级直接起不来。现在改由程序按模式判断：mode=ssh 且口令为空时
-      # 照常启动，但日志里有一条明确的 error，且体检会报 ssh_auth_failed。
-      IWRT_SSH_HOST: ${IWRT_SSH_HOST:-builder.example}
-      IWRT_SSH_PORT: ${IWRT_SSH_PORT:-2223}
-      IWRT_SSH_USER: ${IWRT_SSH_USER:-builder}
-      IWRT_SSH_PASSWORD: ${IWRT_SSH_PASSWORD:-}
-      # 连接构建机的超时（秒）
-      IWRT_SSH_CONNECT_TIMEOUT: ${IWRT_SSH_CONNECT_TIMEOUT:-15}
-
-      # ── 官方源与缓存策略（都有可用默认值）──
-      # 换内网镜像只改这一项；用自签证书的话还要把 CA 放进运行镜像的信任库，见 README
+      # ── 可调项不在这里 ──
+      # 构建位置 / SSH 连接 / 并发 / 缓存上限 / 保留数 / 元数据刷新都已搬进 Web「设置」页
+      # （存 app.db，改完即时生效）。旧的 IWRT_BUILDER_MODE / IWRT_WORKDIR / IWRT_IB_CACHE_DIR /
+      # IWRT_IB_MAX_GB / IWRT_REPO_CACHE_MAX_GB / IWRT_BUILD_JOBS / IWRT_SSH_* /
+      # IWRT_AUTO_REFRESH / IWRT_REFRESH_HOURS / IWRT_SNAPSHOT_TTL_HOURS /
+      # IWRT_KEEP_BUILD_ARTIFACTS 写了不生效，启动日志会逐条点名后忽略。
+      #
+      # 换内网镜像源只改下面这一项；用自签证书还要把 CA 放进运行镜像的信任库，见 README
       IWRT_DOWNLOAD_BASE: ${IWRT_DOWNLOAD_BASE:-https://downloads.immortalwrt.org}
-      IWRT_AUTO_REFRESH: ${IWRT_AUTO_REFRESH:-1}
-      IWRT_REFRESH_HOURS: ${IWRT_REFRESH_HOURS:-6}
-      IWRT_SNAPSHOT_TTL_HOURS: ${IWRT_SNAPSHOT_TTL_HOURS:-24}
-      IWRT_KEEP_BUILD_ARTIFACTS: ${IWRT_KEEP_BUILD_ARTIFACTS:-10}
 
       # 日志级别（tracing env-filter 语法）。排查构建问题时用 debug
       RUST_LOG: ${RUST_LOG:-info,reqwest=warn,hyper=warn}

@@ -195,11 +195,6 @@ export interface PppoeSpec {
   password: string
 }
 
-export interface WifiSpec {
-  ssid: string
-  key: string
-}
-
 export interface ThirdpartySpec {
   /** 显示名：只用来在日志里认出是哪一条，不决定装哪些包 */
   name: string
@@ -218,18 +213,27 @@ export interface BuildSpec {
   profile_key: string
   packages: string[]
   thirdparty: ThirdpartySpec[]
+  /**
+   * 第三方包下载缓存总开关。`false`（默认）= 命中构建机上的 `repo-cache/` 就复用上次下载的文件；
+   * `true` = 本次不读缓存、每条都重下（新文件仍写回缓存）。
+   *
+   * 为什么没有“自动发现源上文件变了”：后端不发的 HEAD / 不比 Last-Modified（多一轮往返多一套挂法），
+   * 补偿是日志与摘要会给出命中文件的 sha256 与缓存时间。字段缺失（旧草稿/旧配方）= `false`。
+   */
+  thirdparty_refresh: boolean
   pppoe: PppoeSpec
   lan_ip: string
   hostname: string
-  wifi: WifiSpec
   root_password: string
+  /** 「保留 IPv6」：true（默认）= 不碰官方默认；false = 彻底禁用（uci 语义层 + 设备层 disable_ipv6）。
+   *  与后端 `spec.rs::BuildSpec::ipv6`、UI 开关方向完全一致，**没有取反，别顺手反方向** */
   ipv6: boolean
-  /** 第 6 步：镜像格式。key 与后端 `spec.rs::ImageFormats` 字段一一对应（见 lib/imageformats.ts） */
+  /** 第 7 步：镜像格式。key 与后端 `spec.rs::ImageFormats` 字段一一对应（见 lib/imageformats.ts） */
   image_formats: ImageFormatsSpec
 }
 
 /**
- * 镜像格式开关（第 6 步）。字段名 = 后端 `CONFIG_<大写>` 符号去掉 `CONFIG_` 后小写，
+ * 镜像格式开关（第 7 步）。字段名 = 后端 `CONFIG_<大写>` 符号去掉 `CONFIG_` 后小写，
  * 三处（前端 key / spec 字段 / .config 符号）共用一套名字，防止漂移。
  * 默认值与后端 `ImageFormats::default()` 必须一致：组 A 引导全选，组 B 只选 squashfs。
  */
@@ -244,6 +248,13 @@ export interface ImageFormatsSpec {
   target_rootfs_squashfs: boolean
   target_rootfs_ext4fs: boolean
   target_rootfs_targz: boolean
+  /**
+   * 根分区大小（MiB，整数）——对应 `CONFIG_TARGET_ROOTFS_PARTSIZE`。
+   * 三态：`number` = 开覆盖（写进 `.config`，并删掉机型自带那一行）；
+   * `null` = 不覆盖，沿随机型官方 `.config` 里的尺寸。
+   * 只勾 ISO / targz 时这两个格式不使用该参数，填了也会被忽略。
+   */
+  target_rootfs_partsizes: number | null
 }
 
 /** 与后端 `ImageFormats::default()` 一致（老配方/老草稿缺字段时也按这套兜底） */
@@ -258,6 +269,7 @@ export const DEFAULT_IMAGE_FORMATS: ImageFormatsSpec = {
   target_rootfs_squashfs: true,
   target_rootfs_ext4fs: false,
   target_rootfs_targz: false,
+  target_rootfs_partsizes: 300,
 }
 
 export const DEFAULT_SPEC: BuildSpec = {
@@ -267,10 +279,10 @@ export const DEFAULT_SPEC: BuildSpec = {
   profile_key: '',
   packages: [],
   thirdparty: [],
+  thirdparty_refresh: false,
   pppoe: { enabled: false, username: '', password: '' },
   lan_ip: '192.168.1.1',
   hostname: '',
-  wifi: { ssid: '', key: '' },
   root_password: '',
   ipv6: true,
   image_formats: DEFAULT_IMAGE_FORMATS,
@@ -278,7 +290,6 @@ export const DEFAULT_SPEC: BuildSpec = {
 
 export interface SecretFlags {
   pppoe_password?: boolean
-  wifi_key?: boolean
   root_password?: boolean
 }
 
@@ -399,10 +410,26 @@ export interface BuildSummary {
   root_password_set?: boolean
   packages_requested?: string[]
   thirdparty_packages?: string[]
+  /** 本次哪几条第三方包地址是直接从 `repo-cache/` 拿的（没走网络）；日志里逐条写了 sha256 与缓存时间 */
+  thirdparty_from_cache?: string[]
+  /** 那次构建是不是勾了「本次全部重新下载」 */
+  thirdparty_refresh?: boolean
+  /** 被缓存体积上限（LRU）删掉的条目数 */
+  repo_cache_pruned?: number
+  /** 共享 ImageBuilder 缓存里清掉的残留（见 内部设计记录 04 §9.2） */
+  ib_packages_purged?: number
+  ib_index_refreshed?: number
+  ib_rootfs_purged?: number
+  ib_purge_detail?: {
+    before_packages?: string[]
+    before_rootfs_dirs?: string[]
+    after_packages?: string[]
+    allowlist_missing?: boolean
+  }
   manifest_packages?: number
   artifacts?: { name: string; kind: string; size: number | null; sha256: string | null }[]
   missing_official_images?: string[]
-  /** 第 6 步：那次构建**回读 .config 后真正生效**的 10 个开关（字段名同 spec.image_formats） */
+  /** 第 7 步：那次构建**回读 .config 后真正生效**的 10 个开关（字段名同 spec.image_formats） */
   image_formats?: ImageFormatsSpec
   /** 官方清单里有、但按选择没生成的条目（name + 责任开关） */
   disabled_official_images?: { name: string; symbol: string }[]
@@ -471,4 +498,54 @@ export interface BuildsResponse {
     running: { id: string; stage: string; started_at: number } | null
     queued: { id: string; queue_pos: number }[]
   }
+}
+
+// ─────────────────────────────── 设置（设置页） ───────────────────────────────
+
+/** 数值项的合法范围 + 为什么要有这个范围（后端 limits 原样回显，前端不硬编码范围）。 */
+export interface SettingsLimit {
+  min: number
+  max: number
+  /** 「设错的后果」的人话，直接抄进字段下方提示 */
+  hint: string
+}
+
+export interface SettingsSsh {
+  host: string
+  port: number
+  user: string
+  /** 口令不回传明文：只回是否已设 + 固定掩码 */
+  password_set: boolean
+  password_mask: string
+  connect_timeout_secs: number
+}
+
+/** GET /api/settings（PUT 成功后回同一形状）。 */
+export interface SettingsResponse {
+  builder_mode: 'local' | 'ssh'
+  ssh: SettingsSsh
+  ib_max_gb: number
+  repo_cache_max_gb: number
+  keep_build_artifacts: number
+  /** null = 按 nproc */
+  build_jobs: number | null
+  auto_refresh: boolean
+  refresh_interval_hours: number
+  snapshots_ttl_hours: number
+  /** 只读：由数据目录派生，PUT 不接受 */
+  workdir: string
+  ib_cache_dir: string
+  /** 有构建在跑：表单置灰（后端还会 409 兜底） */
+  locked: boolean
+  limits: Record<string, SettingsLimit>
+}
+
+/** POST /api/settings/ssh-test —— 永不 500，连不上是数据不是故障。 */
+export interface SshTestResult {
+  ok: boolean
+  code: 'ok' | 'ssh_connect_failed' | 'ssh_auth_failed' | 'ssh_timeout' | string
+  message: string
+  fix: string
+  addr: string
+  duration_ms: number
 }

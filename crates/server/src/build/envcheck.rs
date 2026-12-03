@@ -1,6 +1,6 @@
 //! 构建机体检（`GET /api/env-check`）。
 //!
-//! 为什么要单独做一件事：构建流水线里最贵的失败是"跑到第 5 步才发现构建机没装 zstd"
+//! 为什么要单独做一件事：构建流水线里最贵的失败是"跑到第 6 步才发现构建机没装 zstd"
 //! —— 用户已经等了 7 分钟下载工具链。体检在构建开始前（以及页面上手动点一次）把
 //! 这些前提条件一次问清，并把每一项的**修法**写出来。
 //!
@@ -182,6 +182,7 @@ pub async fn run(cfg: &Config, runner: &dyn Runner, fresh: IndexCheck<'_>) -> En
             ("tools", "make/wget/flock/tar/sha256sum 等构建依赖".to_string()),
             ("workdir", "工作目录可写".to_string()),
             ("cache", "ImageBuilder 缓存与上次残留".to_string()),
+            ("repo_cache", "第三方包下载缓存".to_string()),
             ("repo_index", "官方包索引是否同期（target / arch）".to_string()),
         ] {
             report.items.push(item(
@@ -517,19 +518,7 @@ pub async fn run(cfg: &Config, runner: &dyn Runner, fresh: IndexCheck<'_>) -> En
             CheckStatus::Error,
             Some("workdir_not_writable"),
             format!("{} 建不出文件：{}", cfg.workdir, first_problem(&o)),
-            Some(if local_mode {
-                format!(
-                    "容器里跑的进程写不进 {dir}。常见原因是数据目录由 docker 首次以 root 建（755）：\
-                     在宿主机上 mkdir -p <数据目录> && chmod 777 <数据目录>；\
-                     或把构建工作目录挪到别处：IWRT_WORKDIR=/mnt/other/path",
-                    dir = cfg.workdir
-                )
-            } else {
-                format!(
-                    "chown -R {} {} 或改 IWRT_WORKDIR",
-                    cfg.ssh.user, cfg.workdir
-                )
-            }),
+            Some(workdir_fix_text(cfg, local_mode)),
         )),
         Err(err) => report.items.push(item(
             "workdir",
@@ -542,10 +531,10 @@ pub async fn run(cfg: &Config, runner: &dyn Runner, fresh: IndexCheck<'_>) -> En
     }
 
     // ---- 8b. 工具链缓存目录可写 ----
-    // 为什么不并进上面那项：`ib_cache_dir` 可以单独配，而升级时旧 .env 里往往还留着
-    // **远程构建机的路径**（现网实测：IWRT_IB_CACHE_DIR=/opt/wrtbuilder/ib）。只查 workdir 的话，
-    // 构建会跑到工具链阶段才炸在
-    //     mkdir: cannot create directory '/opt/wrtbuilder': Permission denied
+    // 为什么不并进上面那项：两个目录现在都从数据目录派生（<data>/builder、<data>/ib_cache），
+    // 但失败原因可以不同 —— 例如升级后只预建了 builder/ 没有 ib_cache/，或 ssh 模式下
+    // 构建机上只建了一个。只查 workdir 的话，构建会跑到工具链阶段才炸在
+    //     mkdir: cannot create directory '/data/ib_cache': Permission denied
     // 而前端把 toolchain 阶段的失败显示成"下载失败，多半是链路抖动"——方向完全错。
     let ib_probe = writability_probe(&cfg.ib_cache_dir);
     match runner.exec(&ib_probe).await {
@@ -555,9 +544,8 @@ pub async fn run(cfg: &Config, runner: &dyn Runner, fresh: IndexCheck<'_>) -> En
                 cfg.ib_cache_dir,
                 owner_label(parse_key_value_string(&o.stdout, "OWNER"))
             );
-            if !cfg.ib_cache_dir.starts_with(&cfg.workdir) {
-                detail.push_str("；它不在 IWRT_WORKDIR 下面，是单独配的缓存目录");
-            }
+            // 新布局下 ib_cache 永远与 builder 并列（都从数据目录派生），说清楚防止用户去找旧路径
+            detail.push_str(&format!("；它与 {} 并列，两者都由 IWRT_DATA_DIR 派生", cfg.workdir));
             report.items.push(item("ib_cache", "工具链缓存目录可写", CheckStatus::Ok, None, detail, None));
         }
         Ok(o) => report.items.push(item(
@@ -566,7 +554,7 @@ pub async fn run(cfg: &Config, runner: &dyn Runner, fresh: IndexCheck<'_>) -> En
             CheckStatus::Error,
             Some("ib_cache_not_writable"),
             format!("{} 建不出文件：{}", cfg.ib_cache_dir, first_problem(&o)),
-            Some(ib_cache_fix_text(&cfg.ib_cache_dir, local_mode, Some(&cfg.ssh.user))),
+            Some(ib_cache_fix_text(cfg, local_mode)),
         )),
         Err(err) => report.items.push(item(
             "ib_cache",
@@ -574,63 +562,65 @@ pub async fn run(cfg: &Config, runner: &dyn Runner, fresh: IndexCheck<'_>) -> En
             CheckStatus::Error,
             Some("ib_cache_not_writable"),
             format!("探测命令失败：{err}"),
-            Some(ib_cache_fix_text(&cfg.ib_cache_dir, local_mode, Some(&cfg.ssh.user))),
+            Some(ib_cache_fix_text(cfg, local_mode)),
         )),
     }
 
-    // ---- 9. 缓存与上次残留（只报不删；删除在构建流程里做）----
-    let probe = format!(
-        "cd {} 2>/dev/null || exit 0; printf 'IB='; ls -d immortalwrt-imagebuilder-*/ 2>/dev/null | wc -l; printf 'IBSIZE='; du -sx --block-size=1 . 2>/dev/null | awk '{{print $1}}'; printf 'DOWNLOADS='; ls -1 *.tar.zst 2>/dev/null | wc -l; printf 'BUILDS='; ls {}/builds 2>/dev/null | wc -l; echo END",
-        sh_quote(&cfg.ib_cache_dir),
-        sh_quote(&cfg.workdir)
-    );
+    // ---- 9. 缓存与上次残留（只报不删；删在构建流程里按白名单 / LRU 做）----
+    // 三件事一起探，因为它们都是“`ib/` 是跟 (版本,target,subtarget) 走的共享缓存”带出来的：
+    // ① 已解压组合数与占用（超阈值按 LRU 清整组合）；
+    // ② `<IB>/packages/` 里有没有上一轮留下的第三方包——进程被 kill / 容器重启时收尾不跑，
+    //    而这个目录官方就是当包源挂上的（下一次构建会把它当本地源装进镜像）；
+    // ③ 第三方包下载缓存 `<workdir>/repo-cache/` 占多少、有没有超 `IWRT_REPO_CACHE_MAX_GB`。
+    let probe = cache_probe_cmd(&cfg.ib_cache_dir, &cfg.workdir);
     match runner.exec(&probe).await {
         Ok(o) => {
-            let ib = parse_key_value_i32(&o.stdout, "IB").unwrap_or(0);
-            let ib_size = parse_key_value_i32(&o.stdout, "IBSIZE").unwrap_or(0).max(0) as u64;
-            let builds = parse_key_value_i32(&o.stdout, "BUILDS").unwrap_or(0);
-            let downloads = parse_key_value_i32(&o.stdout, "DOWNLOADS").unwrap_or(0);
-            let mut detail = format!(
-                "ImageBuilder 缓存 {ib} 个已解压组合（含 {downloads} 个下载包，共 {}）",
-                crate::runner::human_bytes(ib_size)
-            );
-            if builds > 0 {
-                detail.push_str(&format!(
-                    "；{}/builds 下还有 {builds} 个上次构建的目录 —— 正常应该在构建结束时被删掉，如果构建没跑完过就会留在这里",
-                    cfg.workdir
-                ));
-            }
-            let status = if ib_size > IB_LRU_BYTES {
-                CheckStatus::Warn
-            } else {
-                CheckStatus::Info
-            };
-            let fix = if ib_size > IB_LRU_BYTES {
-                Some(format!(
-                    "缓存超过 {}，构建流程会按最久未用删整组合；也可以现在手动删 {}/<旧组合>",
-                    crate::runner::human_bytes(IB_LRU_BYTES),
-                    cfg.ib_cache_dir
-                ))
-            } else {
-                None
-            };
+            let p = parse_cache_probe(&o.stdout);
+            let (status, fix) = cache_verdict(&p);
             report.items.push(item(
                 "cache",
                 "ImageBuilder 缓存与上次残留",
                 status,
-                None,
-                detail,
+                if status == CheckStatus::Warn {
+                    Some("ib_cache_residue")
+                } else {
+                    None
+                },
+                cache_detail(&p),
                 fix,
             ));
+            let (rc_status, rc_fix) = repo_cache_verdict(cfg.repo_cache_max_gb, &p);
+            report.items.push(item(
+                "repo_cache",
+                "第三方包下载缓存",
+                rc_status,
+                if rc_status == CheckStatus::Warn {
+                    Some("repo_cache_over_limit")
+                } else {
+                    None
+                },
+                repo_cache_detail(&cfg.workdir, cfg.repo_cache_max_gb, &p),
+                rc_fix,
+            ));
         }
-        Err(err) => report.items.push(item(
-            "cache",
-            "ImageBuilder 缓存与上次残留",
-            CheckStatus::Info,
-            None,
-            format!("读不到缓存目录：{err}"),
-            None,
-        )),
+        Err(err) => {
+            report.items.push(item(
+                "cache",
+                "ImageBuilder 缓存与上次残留",
+                CheckStatus::Info,
+                None,
+                format!("读不到缓存目录：{err}"),
+                None,
+            ));
+            report.items.push(item(
+                "repo_cache",
+                "第三方包下载缓存",
+                CheckStatus::Info,
+                None,
+                format!("读不到缓存目录：{err}"),
+                None,
+            ));
+        }
     }
 
     // ---- 9. 官方包索引是不是同一次构建（只警告，不拦）----
@@ -670,7 +660,7 @@ pub async fn run(cfg: &Config, runner: &dyn Runner, fresh: IndexCheck<'_>) -> En
 
 /// 缺了会让构建直接失败的工具 vs 只影响功能的工具（见 `内部设计记录 04` §5）
 /// 缺了只警告、不当失败的软工具。
-/// qemu-img/mkisofs/mcopy 是第 6 步镜像格式带进来的：
+/// qemu-img/mkisofs/mcopy 是第 7 步镜像格式带进来的：
 /// - qcow2/vdi/vmdk/vhdx 靠 `qemu-img`（走 PATH，**IB 包内不带**，实测 25.12.2 x86 没有）；
 /// - ISO 靠 mkisofs/genisoimage/xorrisofs：IB 包内 `staging_dir/host/bin/mkisofs` 只是指向
 ///   系统 genisoimage 的软链（25.12.2 x86 实测），机器上没装就是悬空，所以这里缺只警告；
@@ -693,6 +683,146 @@ const TOOLS_PROBE: &str =
     "for t in make wget flock tar sha256sum file openssl qemu-img mkisofs mcopy; do command -v $t >/dev/null 2>&1 || echo MISS $t; done; echo DONE";
 /// `ib/` 缓存超过这个量就提示按 LRU 清（约 8 个组合）
 const IB_LRU_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+
+/// 体检第 9 项的探测命令（第 9 项现在要看三件事，见 [`parse_cache_probe`]）。
+/// 抽成函数是为了在单测里钉住形状，最关键的两处：
+/// * 已解压组合是 `<ib_cache_dir>/<key>/immortalwrt-imagebuilder-…/`（**不是** `<ib_cache_dir>/immortalwrt-imagebuilder-…/`），
+///   数错了会永远报“0 个缓存”；
+/// * 残留包只能按官方清单（`<key>/.iwrt-ib-packages`）比；没清单的组合**不计数**，另走 `NOLIST` 报一条
+///   能操作的提示 —— 拿“目录里有东西”当残留会把官方自带的 libc/kernel 包报成残留。
+pub fn cache_probe_cmd(ib_dir: &str, workdir: &str) -> String {
+    let wd = workdir.trim_end_matches('/');
+    let idx = crate::build::toolchain::IB_INDEX_FILES
+        .iter()
+        .map(|f| format!("-e {f}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "cd {ib} 2>/dev/null || exit 0; \
+         printf 'IB='; for d in */; do ls -d \"$d\"immortalwrt-imagebuilder-*/ >/dev/null 2>&1 && echo x; done | wc -l; \
+         printf 'IBSIZE='; du -sx --block-size=1 . 2>/dev/null | awk '{{print $1}}'; \
+         printf 'DOWNLOADS='; ls -1 ./*/*.tar.zst 2>/dev/null | wc -l; \
+         printf 'BUILDS='; ls {wd}/builds 2>/dev/null | wc -l; \
+         printf 'RESIDUE='; for p in */immortalwrt-imagebuilder-*/packages; do \
+         [ -d \"$p\" ] || continue; a=\"$(dirname \"$p\")/../.iwrt-ib-packages\"; [ -s \"$a\" ] || continue; \
+         ls -1 \"$p\" 2>/dev/null | grep -Fxv -f \"$a\" | grep -Fxv {idx} | wc -l; done | awk '{{s+=$1}} END {{print s+0}}'; \
+         printf 'NOLIST='; for p in */immortalwrt-imagebuilder-*/packages; do \
+         [ -d \"$p\" ] || continue; [ -s \"$(dirname \"$p\")/../.iwrt-ib-packages\" ] || echo x; done | wc -l; \
+         printf 'REPOCACHE='; du -sx --block-size=1 {rc} 2>/dev/null | awk '{{print $1}}'; \
+         printf 'REPOCACHE_N='; ls -1 {rc} 2>/dev/null | wc -l; echo END",
+        ib = sh_quote(ib_dir),
+        wd = sh_quote(wd),
+        rc = sh_quote(&format!("{wd}/repo-cache")),
+        idx = idx,
+    )
+}
+
+/// 第 9 项探测结果（全 0 是合法结果：缓存目录还不存在）
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CacheProbe {
+    pub ib: i64,
+    pub ib_size: u64,
+    pub downloads: i64,
+    pub builds: i64,
+    /// 有官方清单的那些组合里，`packages/` 中名单外、也不是索引的文件数
+    pub residue: i64,
+    /// 没官方清单（本机制上线前的老缓存）的组合数 —— 这些组合的残留包**没敢清**
+    pub no_list: i64,
+    pub repo_cache: u64,
+    pub repo_cache_entries: i64,
+}
+
+fn parse_cache_probe(text: &str) -> CacheProbe {
+    let n = |k: &str| parse_key_value_i32(text, k).unwrap_or(0);
+    CacheProbe {
+        ib: n("IB"),
+        ib_size: n("IBSIZE").max(0) as u64,
+        downloads: n("DOWNLOADS"),
+        builds: n("BUILDS"),
+        residue: n("RESIDUE"),
+        no_list: n("NOLIST"),
+        repo_cache: n("REPOCACHE").max(0) as u64,
+        repo_cache_entries: n("REPOCACHE_N"),
+    }
+}
+
+/// 第 9 项正文（进体检页，也进日志）：把“多少个、多大、有没有残留”写成能对着做决定的一句话
+fn cache_detail(p: &CacheProbe) -> String {
+    let mut detail = format!(
+        "ImageBuilder 缓存 {} 个已解压组合（含 {} 个下载包，共 {}）",
+        p.ib,
+        p.downloads,
+        crate::runner::human_bytes(p.ib_size)
+    );
+    if p.builds > 0 {
+        detail.push_str(&format!(
+            "；builds/ 下还有 {} 个上次构建的目录 —— 正常应该在构建结束时被删掉，如果构建没跑完过就会留在这里",
+            p.builds
+        ));
+    }
+    if p.residue > 0 {
+        detail.push_str(&format!(
+            "；`<IB>/packages/` 里还有 {} 个名单外的残留包（上一轮被 kill / 重启没收尾）。\
+             下次构建开头会自动清掉，但本次体检不删东西",
+            p.residue
+        ));
+    }
+    if p.no_list > 0 {
+        detail.push_str(&format!(
+            "；有 {} 个组合缺官方包清单（本机制上线前解压的老缓存），它们的 packages/ 残留不敢清（分不清哪个是官方自带的 libc/kernel）",
+            p.no_list
+        ));
+    }
+    detail
+}
+
+fn cache_verdict(p: &CacheProbe) -> (CheckStatus, Option<String>) {
+    if p.no_list > 0 {
+        // 这种残留不会自动消：只有重新解压（或手动删整组合）才会生成清单
+        return (
+            CheckStatus::Warn,
+            Some(format!(
+                "重新跑一条该组合的构建（会从留下的 .tar.zst 补建清单），或现在手动删 {}/<那个组合> 让它重解压",
+                "<IWRT_IB_CACHE_DIR>"
+            )),
+        );
+    }
+    if p.ib_size > IB_LRU_BYTES {
+        return (
+            CheckStatus::Warn,
+            Some(format!(
+                "缓存超过 {}，构建流程会按最久未用删整组合；也可以现在手动删 <IWRT_IB_CACHE_DIR>/<旧组合>",
+                crate::runner::human_bytes(IB_LRU_BYTES)
+            )),
+        );
+    }
+    (CheckStatus::Info, None)
+}
+
+/// 第三方包下载缓存那一行：没缓存是正常态（第一次构建前就是空的），不该报成问题
+fn repo_cache_detail(workdir: &str, max_gb: u64, p: &CacheProbe) -> String {
+    let limit = max_gb.max(1) * 1024 * 1024 * 1024;
+    format!(
+        "{}/repo-cache 共 {}（{} 个条目），上限 {}（{} GB）；不勾「本次全部重新下载」时就用它，超上限按最久未用自动清",
+        workdir.trim_end_matches('/'),
+        crate::runner::human_bytes(p.repo_cache),
+        p.repo_cache_entries,
+        crate::runner::human_bytes(limit),
+        max_gb
+    )
+}
+
+fn repo_cache_verdict(max_gb: u64, p: &CacheProbe) -> (CheckStatus, Option<String>) {
+    let limit = max_gb.max(1) * 1024 * 1024 * 1024;
+    if p.repo_cache > limit {
+        // 真到这里多半是清理那步没跑成（每次构建后都会查，正常不会超）
+        return (
+            CheckStatus::Warn,
+            Some("构建日志里看 `repo_cache_prune_failed`；或直接删 <工作目录>/repo-cache/ 下的旧条目（只是下次要多下一次）".into()),
+        );
+    }
+    (CheckStatus::Info, None)
+}
 
 enum ZstdState {
     Present,
@@ -749,13 +879,14 @@ async fn ensure_zstd(mode: BuilderMode, runner: &dyn Runner) -> ZstdState {
 
 /// SSH 失败分类：口令错和端口错必须给不同 code —— 用户看到"连不上"会去查网络和端口，
 /// 看到"认证失败"才会去查口令，两者混在一起就只能瞎试。
-fn classify_ssh_failure(builder: &str, reason: &str) -> (&'static str, String) {
+/// （设置页「测试连接」也用它，见 `settings::ssh_test`。）
+pub fn classify_ssh_failure(builder: &str, reason: &str) -> (&'static str, String) {
     let lower = reason.to_lowercase();
     if lower.contains("认证") || lower.contains("auth") || lower.contains("permission denied") {
         return (
             "ssh_auth_failed",
             format!(
-                "确认 IWRT_SSH_PASSWORD 是否与 {builder} 这个账号的口令一致。容器重建后口令会回到 compose 的 .env 值"
+                "确认设置页里的 SSH 口令是否与 {builder} 这个账号的口令一致（口令明文存在 app.db，容器重建不会丢）"
             ),
         );
     }
@@ -801,9 +932,66 @@ fn parse_key_value_string(text: &str, key: &str) -> Option<String> {
 /// `df --output=avail` 的输出可能带前导空格，也可能是多行；取最后一个纯数字。
 /// 磁盘探测命令：先往上走找到最近的已存在目录，再 df。
 /// `--output=avail` 是 coreutils 的写法；老 df 不认，所以留了 `awk` 兜底。
-/// 缓存目录建不出来时的修法文案。为什么单独写：本机模式下最容易踩的是
-/// **从旧配置继承来的远程构建机绝对路径**（/opt/wrtbuilder/ib）——容器里只挂了 /data，
-/// 那个路径既不存在也不可写，但报错长得像"下载失败"。
+/// 工作目录不可写的修法文案。两种模式给的是**不同机器上**的命令：
+/// local 是容器/宿主机权限问题，ssh 是「构建机上没人预建目录」——
+/// 这是把 workdir/ib_cache 改成从数据目录派生后**第一次切 ssh 最容易撞**的错，
+/// 文案必须能直接抄（mkdir -p + chown），也不能再指向已删除的 IWRT_WORKDIR。
+fn workdir_fix_text(cfg: &Config, local_mode: bool) -> String {
+    let root = parent_dir(&cfg.workdir);
+    if local_mode {
+        format!(
+            "{w} 在本容器里不可写。最常见原因是数据目录由 docker 首次以 root 建（755），容器进程写不进去。先试：\
+             mkdir -p {w} {ib} && chmod -R 777 {w} {ib}（在宿主机对挂载进容器的目录做，或在容器 shell 里做都行）。\
+             这个路径由 IWRT_DATA_DIR 派生（<数据目录>/builder），不在设置页里；要挪只能改 IWRT_DATA_DIR 并同步改卷挂载",
+            w = cfg.workdir,
+            ib = cfg.ib_cache_dir
+        )
+    } else {
+        format!(
+            "{w} 是**构建机上**的目录：切到 ssh 后需要你先在构建机上预建（以 {u} 能写为准），第一次构建就会停在这一步。在构建机执行：\
+             mkdir -p {w} {ib} && chown -R {u}:{u} {root}",
+            w = cfg.workdir,
+            ib = cfg.ib_cache_dir,
+            u = cfg.ssh.user,
+            root = root
+        )
+    }
+}
+
+/// `/data/builder` → `/data`（chown 的公共父目录）。没有 `/` 就原样返回。
+fn parent_dir(p: &str) -> String {
+    match p.rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(i) => p[..i].to_string(),
+        None => p.to_string(),
+    }
+}
+
+/// 工具链缓存目录建不出来时的修法文案。为什么单独写：本机模式下最容易踩的是
+/// 数据目录权限（docker 首建 root 755）；ssh 模式下最容易踩的是**构建机上没预建**
+/// （新布局要求构建机上存在 <数据目录>/builder 与 <数据目录>/ib_cache）。
+/// 报错长得像"下载失败"，所以修法必须给可抄的命令。
+fn ib_cache_fix_text(cfg: &Config, local_mode: bool) -> String {
+    let root = parent_dir(&cfg.ib_cache_dir);
+    if local_mode {
+        format!(
+            "{dir} 在本容器里建不出来。本机模式下这个路径必须在本容器内存在且可写（由 IWRT_DATA_DIR 派生为 <数据目录>/ib_cache）：\
+             mkdir -p {dir} && chmod -R 777 {dir}。旧布局的 <数据目录>/builder/ib 已不再被读取，\
+             想省一次重新下载可以 mv 过来，否则让它重新下",
+            dir = cfg.ib_cache_dir
+        )
+    } else {
+        format!(
+            "{dir} 是**构建机上**的目录，需要预建。在构建机执行：\
+             mkdir -p {w} {dir} && chown -R {u}:{u} {root}",
+            dir = cfg.ib_cache_dir,
+            w = cfg.workdir,
+            u = cfg.ssh.user,
+            root = root
+        )
+    }
+}
+
 /// 目录可写性探测命令。要点：`WROTE=ok` 必须只在"建目录 + 建文件 + 删文件"全成功时才打印。
 ///
 /// 为什么专门提这句：旧写法结尾是无条件的 `; echo WRITABLE`，判断又只看 stdout 里有没有
@@ -836,24 +1024,6 @@ fn owner_label(raw: Option<String>) -> String {
 /// 探测结果里"确实写成功"的唯一判据。
 fn probe_says_writable(stdout: &str) -> bool {
     parse_key_value_string(stdout, "WROTE").as_deref() == Some("ok")
-}
-
-fn ib_cache_fix_text(dir: &str, local_mode: bool, ssh_user: Option<&str>) -> String {
-    if local_mode {
-        format!(
-            "{dir} 在本容器里建不出来。本机模式下这个路径必须在本容器内存在且可写：\
-             把 IWRT_IB_CACHE_DIR 留空就用默认 <数据目录>/builder/ib（容器里是 /data/builder/ib）；\
-             从旧配置继承来的绝对路径（例如远程构建机的 /opt/wrtbuilder/ib）要么删掉这一行，\
-             要么改到 /data 下面 —— 容器里只把数据目录挂成 /data。",
-            dir = dir
-        )
-    } else {
-        format!(
-            "chown -R {u} {dir} 或改 IWRT_IB_CACHE_DIR",
-            u = ssh_user.unwrap_or("<构建机用户>"),
-            dir = dir
-        )
-    }
 }
 
 fn disk_probe_command(workdir: &str) -> String {
@@ -927,7 +1097,120 @@ pub fn ib_required_paths() -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::local::LocalRunner;
     use crate::runner::ssh::SshRunner;
+
+    /// 第 9 项的 shell 探测在真目录上跑一遗：已解压组合的层数是 `<ib>/<key>/immortalwrt-imagebuilder-…/`，
+    /// 数错就永远报“0 个缓存”；残留包必须按官方清单比 —— 把官方自带的 libc/kernel 报成残留，
+    /// 用户就会去删不该删的东西。
+    #[tokio::test]
+    async fn cache_probe_counts_combos_residue_and_repo_cache() {
+        let base = std::env::temp_dir().join(format!("iwrt-envcheck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ib = base.join("ib");
+        let work = base.join("work");
+        // 组合 1：有官方清单，packages/ 里多了一个上一轮被 kill 留下的第三方包
+        let key1 = "25.12.2-x86-64";
+        let root1 = format!("{key1}/immortalwrt-imagebuilder-{key1}.Linux-x86_64");
+        let pkgs1 = ib.join(&root1).join("packages");
+        std::fs::create_dir_all(&pkgs1).unwrap();
+        for f in [
+            "libc-5.15.180-r1.apk",
+            "kernel-6.6.123-r1.apk",
+            "mytool_1.0_x86_64.apk",
+            "packages.adb",
+        ] {
+            std::fs::write(pkgs1.join(f), "x").unwrap();
+        }
+        std::fs::write(
+            ib.join(key1).join(".iwrt-ib-packages"),
+            "libc-5.15.180-r1.apk\nkernel-6.6.123-r1.apk\nREADME.md\n",
+        )
+        .unwrap();
+        std::fs::write(ib.join(key1).join(format!("immortalwrt-imagebuilder-{key1}.Linux-x86_64.tar.zst")), "x")
+            .unwrap();
+        // 组合 2：本机制上线前的老缓存，没清单
+        let key2 = "24.10.7-ath79-generic";
+        let pkgs2 = ib
+            .join(format!("{key2}/immortalwrt-imagebuilder-{key2}.Linux-x86_64"))
+            .join("packages");
+        std::fs::create_dir_all(&pkgs2).unwrap();
+        std::fs::write(pkgs2.join("Packages"), "x").unwrap();
+        // 第三方包下载缓存：一个条目（一个目录 = 包文件 + .meta）
+        let rc = work.join("repo-cache/ab12cd34ef56ab789012-app.ipk");
+        std::fs::create_dir_all(&rc).unwrap();
+        std::fs::write(rc.join("app.ipk"), "xxxx").unwrap();
+        std::fs::write(rc.join(".meta"), "file=app.ipk\n").unwrap();
+        // 上次没收尾留下的构建目录
+        std::fs::create_dir_all(work.join("builds/b7")).unwrap();
+
+        let out = LocalRunner::new()
+            .exec(&cache_probe_cmd(&ib.to_string_lossy(), &work.to_string_lossy()))
+            .await
+            .expect("探测命令该跑成")
+            .stdout;
+        let p = parse_cache_probe(&out);
+        assert_eq!(p.ib, 2, "两个已解压组合：{out}");
+        assert_eq!(p.downloads, 1, "只留了一个 .tar.zst：{out}");
+        assert_eq!(
+            p.residue, 1,
+            "只有 mytool 算残留（libc/kernel 在清单里、packages.adb 是索引）：{out}"
+        );
+        assert_eq!(p.no_list, 1, "24.10 那组没清单：{out}");
+        assert_eq!(p.builds, 1, "{out}");
+        assert_eq!(p.repo_cache_entries, 1, "{out}");
+        assert!(p.ib_size > 0 && p.repo_cache > 0, "{out}");
+        // 缺清单比“有残留”更值得挡一眼：那些残留不会自动消
+        let (status, fix) = cache_verdict(&p);
+        let fix_text = fix.expect("该给可操作的修法");
+        assert_eq!(status, CheckStatus::Warn, "{}", cache_detail(&p));
+        assert!(fix_text.contains("重解压"), "{fix_text}");
+        let detail = cache_detail(&p);
+        assert!(detail.contains("残留包"), "{detail}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 缓存目录还不存在（第一次体检）时，探测输出是空的 → 全 0，而不是“读不到”
+    #[test]
+    fn cache_probe_tolerates_empty_or_partial_output() {
+        assert_eq!(parse_cache_probe(""), CacheProbe::default());
+        assert_eq!(parse_cache_probe("IB=3\nEND").ib, 3);
+        assert_eq!(parse_cache_probe("IB=3\nEND").residue, 0);
+        assert_eq!(parse_cache_probe("IBSIZE=-1\nEND").ib_size, 0, "负数不能当大小用");
+    }
+
+    /// 缓存未超上限不该报成问题（上限默认 2 GB）
+    #[test]
+    fn repo_cache_check_only_warns_over_limit() {
+        let p = CacheProbe {
+            repo_cache: 64 * 1024 * 1024,
+            repo_cache_entries: 4,
+            ..Default::default()
+        };
+        assert_eq!(repo_cache_verdict(2, &p).0, CheckStatus::Info);
+        let big = CacheProbe {
+            repo_cache: 3 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
+        let (st, fix) = repo_cache_verdict(2, &big);
+        assert_eq!(st, CheckStatus::Warn);
+        assert!(fix.expect("该给修法").contains("repo-cache"));
+        assert!(repo_cache_detail("/data/builder/", 2, &p).contains("/data/builder/repo-cache"));
+    }
+
+    /// 探测命令里不得出现硬编码的索引名列表（只能从 `IB_INDEX_FILES` 生成），
+    /// 否则改了那边、体检这边依旧报残留
+    #[test]
+    fn cache_probe_uses_the_shared_index_file_list() {
+        let cmd = cache_probe_cmd("/data/builder/ib", "/data/builder");
+        for f in crate::build::toolchain::IB_INDEX_FILES {
+            assert!(cmd.contains(&format!("-e {f}")), "{f} 没写进探测命令：{cmd}");
+        }
+        assert!(cmd.contains(".iwrt-ib-packages"), "{cmd}");
+        assert!(cmd.contains("*/immortalwrt-imagebuilder-*/packages"), "{cmd}");
+        assert!(cmd.contains("/data/builder/repo-cache"), "{cmd}");
+    }
 
     #[test]
     fn parses_key_values() {
@@ -969,16 +1252,30 @@ mod tests {
         assert!(fix.contains("downloads.immortalwrt.org"));
     }
 
-    /// 现网升级踩过的坑：旧 .env 里的 IWRT_IB_CACHE_DIR=/opt/wrtbuilder/ib 会带进本机模式的容器，
-    /// 修法必须直接说"留空 / 改到 /data 下面"，而不是让用户去查网络。
+    /// 新布局（workdir/ib_cache 由数据目录派生）的修法文案：
+    /// 必须给**可直接抄的 mkdir/chown 命令**，且不得再指向已删除的 IWRT_WORKDIR / IWRT_IB_CACHE_DIR。
+    /// 第一次切 ssh 最容易撞的就是「构建机上没人预建目录」，文案要把它当场说破。
     #[test]
-    fn cache_dir_fix_names_the_stale_remote_path_trap() {
-        let fix = ib_cache_fix_text("/opt/wrtbuilder/ib", true, Some("builder"));
-        for needle in ["IWRT_IB_CACHE_DIR", "/data/builder/ib", "/opt/wrtbuilder/ib", "只把数据目录挂成 /data"] {
-            assert!(fix.contains(needle), "本机模式修法要提到 {needle}：{fix}");
-        }
-        let ssh = ib_cache_fix_text("/opt/wrtbuilder/ib", false, Some("builder"));
-        assert!(ssh.contains("chown -R builder"), "{ssh}");
+    fn fix_texts_give_copyable_commands_and_never_deleted_vars() {
+        let mut cfg = Config::from_env();
+        cfg.data_dir = "/data".into();
+        cfg.derive_paths();
+        cfg.ssh.user = "builder".into();
+
+        let local = workdir_fix_text(&cfg, true);
+        assert!(local.contains("mkdir -p /data/builder /data/ib_cache"), "{local}");
+        assert!(local.contains("IWRT_DATA_DIR"), "要说明路径从哪来：{local}");
+        assert!(!local.contains("IWRT_WORKDIR"), "已删除的变量不能再出现：{local}");
+
+        let ssh = workdir_fix_text(&cfg, false);
+        assert!(ssh.contains("构建机"), "{ssh}");
+        assert!(ssh.contains("chown -R builder:builder /data"), "{ssh}");
+
+        let ib = ib_cache_fix_text(&cfg, false);
+        assert!(ib.contains("mkdir -p /data/builder /data/ib_cache"), "{ib}");
+        let ib_local = ib_cache_fix_text(&cfg, true);
+        assert!(!ib_local.contains("IWRT_IB_CACHE_DIR"), "已删除的变量不能再出现：{ib_local}");
+        assert!(ib_local.contains("mv"), "旧布局孤儿缓存要给出 mv 的出路：{ib_local}");
     }
 
     /// 探测命令的结论必须来自"真的写成功"，不能来自一个无条件打印的哨兵。
@@ -1040,7 +1337,7 @@ mod tests {
     #[test]
     fn tools_probe_covers_every_hard_tool() {
         // wget 是实测补上的：`make image` 组镜像时 ImageBuilder 自己会调 wget 拉包
-        // qemu-img/mkisofs/mcopy 是第 6 步镜像格式加的软工具（缺了警告，不当失败）
+        // qemu-img/mkisofs/mcopy 是第 7 步镜像格式加的软工具（缺了警告，不当失败）
         for t in ["make", "wget", "flock", "tar", "sha256sum", "file", "openssl", "qemu-img", "mkisofs", "mcopy"] {
             assert!(TOOLS_PROBE.contains(t), "探测命令里少了 {t}");
         }

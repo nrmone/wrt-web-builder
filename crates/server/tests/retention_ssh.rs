@@ -29,6 +29,7 @@ fn env() -> Option<(Config, SshRunner)> {
         snapshots_ttl_hours: 24,
         keep_build_artifacts: 10,
         ib_max_gb: 20,
+        repo_cache_max_gb: 2,
         builder_mode: iwrt_builder::config::BuilderMode::Ssh,
         workdir: "/opt/wrtbuilder".into(),
         ib_cache_dir: "/opt/wrtbuilder/ib".into(),

@@ -34,6 +34,7 @@ use crate::db::Db;
 use crate::meta::http::Http;
 use crate::meta::MetaService;
 use crate::runner::{human_bytes, is_known_noise, RunError, Runner};
+use crate::settings::{make_runner, Runtime};
 use crate::spec::{sh_quote, BuildSpec};
 
 pub const STAGE_ENV: &str = "体检";
@@ -400,7 +401,7 @@ fn push_unique(v: &mut Vec<String>, s: &str) {
 /// 关键区分：挂的是**机型默认包**（`procd-ujail`、`mtd` 这种）还是**用户自己加的包**。
 /// 前者是上游官方仓库自己对不上，用户改包名、重试都没用（实测重试也是同样报错），
 /// 不说清楚的话他会去改一个本来没错的配置。
-/// `freshness` 是 [`super::index_fresh`] 测到的两个包索引日期，有就一并写进去（第 6 步接上）。
+/// `freshness` 是 [`super::index_fresh`] 测到的两个包索引日期，有就一并写进去（第 7 步接上）。
 pub fn solver_conclusion(f: &SolverFailure, freshness: Option<&str>) -> String {
     let mut out = String::new();
     out.push_str(&format!("缺的包：{}", f.missing.join("、")));
@@ -544,7 +545,7 @@ pub fn conflict_conclusion(f: &ConflictFailure, thirdparty: &[String]) -> String
     out
 }
 
-/// 一次构建要用的"不能落库的输入"（root 明文、PPPoE 口令、WiFi 密钥）放这儿。
+/// 一次构建要用的"不能落库的输入"（root 明文、PPPoE 口令）放这儿。
 #[derive(Default)]
 pub struct SecretVault {
     map: RwLock<HashMap<String, BuildSpec>>,
@@ -605,9 +606,18 @@ struct Cleanup {
     deployed: Option<repo::Deployed>,
     /// 远端本次构建目录 `<workdir>/builds/<id>`
     build_dir: Option<String>,
+    /// 本次用的那份共享 ib/ 缓存（收尾要按官方清单清它，见 `toolchain::purge_shared_ib_state`）
+    ib: Option<toolchain::IbRef>,
+    /// 开头清掉的残留（本次构建“继承”到的脏缓存）
+    purge_before: Option<toolchain::Purged>,
+    /// 收尾清掉的残留（本次构建留下的）
+    purge_after: Option<toolchain::Purged>,
 }
 
 /// 真正干活的作业，由 [`queue`] 的 worker 串行调用。
+///
+/// **每条构建新建一份**（以前它是进程级单例，`cfg`/`runner` 在启动时被烤死：
+/// 页面切成 ssh，构建仍在本容器里跑）。配置快照与执行器都由 [`BuildRunner`] 在开跑那一刻注入。
 pub struct BuildJob {
     pub cfg: Config,
     pub db: Db,
@@ -615,6 +625,38 @@ pub struct BuildJob {
     pub runner: Arc<dyn Runner>,
     pub buses: events::BusRegistry,
     pub secrets: Arc<SecretVault>,
+}
+
+/// 给队列用的薄壳：只存共享的 Arc，**每条构建开跑那一刻**取一次配置快照、现造执行器，
+/// 再委托给新建的 `BuildJob`。
+///
+/// 这条同时满足两件事：
+/// 1. **正在跑的构建行为固定**：整条流水线（含清理阶段）用的是开跑时那份配置和
+///    它自己那条连接，不会出现「用新机器的连接去删旧机器上的构建目录 → 旧机器残留
+///    第三方包 → 下次复用同一 IB 缓存的构建把别人的包烘进固件」；
+/// 2. **改设置从下一条起效**（builder_mode、jobs、缓存上限、保留个数…）。
+pub struct BuildRunner {
+    pub db: Db,
+    pub meta: Arc<MetaService>,
+    pub runtime: Arc<Runtime>,
+    pub buses: events::BusRegistry,
+    pub secrets: Arc<SecretVault>,
+}
+
+#[async_trait]
+impl queue::Job for BuildRunner {
+    async fn run(&self, build_id: &str) -> queue::JobOutcome {
+        let cfg = self.runtime.cfg(); // 开跑那一刻取一次快照，中途不再读
+        let job = BuildJob {
+            cfg: cfg.clone(),
+            db: self.db.clone(),
+            meta: self.meta.clone(),
+            runner: make_runner(&cfg),
+            buses: self.buses.clone(),
+            secrets: self.secrets.clone(),
+        };
+        job.run_inner(build_id).await
+    }
 }
 
 /// 一次收尾的保留策略做了什么（进日志与摘要，不参与构建结论）。
@@ -628,9 +670,9 @@ struct RetentionRun {
     ib_deleted: Vec<String>,
 }
 
-#[async_trait]
-impl queue::Job for BuildJob {
-    async fn run(&self, build_id: &str) -> queue::JobOutcome {
+impl BuildJob {
+    /// 跑一整条构建（含收尾清理与保留策略）。由 [`BuildRunner`] 在专属实例上调用。
+    pub async fn run_inner(&self, build_id: &str) -> queue::JobOutcome {
         let mut cleanup = Cleanup::default();
         let outcome = self.attempt(build_id, &mut cleanup).await;
         // 清理永远跑；清理失败只发 warn，不能盖掉真正的构建结论
@@ -666,6 +708,31 @@ impl queue::Job for BuildJob {
         }
         if !retention.ib_deleted.is_empty() {
             patch.insert("ib_evicted".into(), json!(retention.ib_deleted));
+        }
+        // 共享 ImageBuilder 缓存的残留清理结果（开头 + 收尾）：摘要里留下计数，
+        // 否则“上一次被杀的构建到底有没有污染这一次”事后无法回答。
+        let had_purge = cleanup.purge_before.is_some() || cleanup.purge_after.is_some();
+        let before = cleanup.purge_before.take().unwrap_or_default();
+        let after = cleanup.purge_after.take().unwrap_or_default();
+        if had_purge {
+            patch.insert("ib_packages_purged".into(), json!(before.packages.len() + after.packages.len()));
+            patch.insert("ib_index_refreshed".into(), json!(before.indexes.len() + after.indexes.len()));
+            patch.insert("ib_rootfs_purged".into(), json!(before.root_dirs.len() + after.root_dirs.len()));
+            if !(before.packages.is_empty()
+                && before.root_dirs.is_empty()
+                && after.packages.is_empty()
+                && after.root_dirs.is_empty())
+            {
+                patch.insert(
+                    "ib_purge_detail".into(),
+                    json!({
+                        "before_packages": before.packages,
+                        "before_rootfs_dirs": before.root_dirs,
+                        "after_packages": after.packages,
+                        "allowlist_missing": before.allowlist_missing || after.allowlist_missing,
+                    }),
+                );
+            }
         }
         if !patch.is_empty() {
             let _ = self.merge_summary(build_id, Value::Object(patch)).await;
@@ -814,15 +881,52 @@ impl BuildJob {
         }
         bus.info(STAGE_IB, format!("工具链就绪：{}（{}）", ib.key, if ib.reused { "复用缓存，未重新下载" } else { "本次新下载" }));
 
+        // ── 2b. 把这份共享缓存恢复到“接近刚解压”的状态 ───────────────
+        // 为什么开头也要清：被 SIGKILL / 断电 / 重启时收尾不会跑，`<IB>/packages/` 里可能
+        // 躺着上一条构建的第三方包（会被当成包源装进镜像），`build_dir/target-*/root-*` 里
+        // 可能躺着半截 rootfs（下一次 make 会在 `rm -rf $(TARGET_DIR)` 上挂在 `Directory not empty`）。
+        // 机制与“不得删 linux-*”的理由见 `build::toolchain::purge_shared_ib_state`。
+        cleanup.ib = Some(ib.clone());
+        match toolchain::purge_shared_ib_state(&*self.runner, &ib.dir, &ib.root).await {
+            Ok(p) => {
+                if p.allowlist_missing {
+                    bus.warn_line(
+                        STAGE_IB,
+                        "ib_packages_not_purged",
+                        format!(
+                            "{}（缺官方包清单，不感清残留包，免得把预置包删掉）",
+                            toolchain::describe_purge(&p)
+                        ),
+                    );
+                } else {
+                    bus.info(STAGE_IB, toolchain::describe_purge(&p));
+                }
+                cleanup.purge_before = Some(p);
+            }
+            Err(e) => bus.warn_line(
+                STAGE_IB,
+                "ib_purge_failed",
+                format!("清理共享 ImageBuilder 缓存没跑成：{e}（本次继续，但可能看到上一轮残留的包或半截 rootfs）"),
+            ),
+        }
+
         // ── 3. 配置注入 ────────────────────────────────────────────
         self.enter(build_id, bus, STAGE_OVERLAY, "注入配置（镜像格式 → uci-defaults）").await?;
         // 3a. 镜像格式：改写 <IB 根>/.config 的 10 个开关（工具预检 + 整块重写 + 回读）。
         // 必须在 make image 之前：命令行传 CONFIG_* 进不去（`image:` 目标 unset MAKEFLAGS），
         // 唯一可靠做法就是改文件。机制与三态语义见 build/imagefmt.rs 模块头。
-        let image_formats_effective = imagefmt::apply(&*self.runner, &ib.root, &full.image_formats, bus, STAGE_OVERLAY)
-            .await
-            .map_err(|e| Fail::new(STAGE_OVERLAY, e.code, e.text))?;
-        // 3b. uci-defaults（网络/WiFi/口令等）
+        let image_formats_effective = imagefmt::apply(
+            &*self.runner,
+            &ib.dir,
+            &ib.root,
+            &full.target,
+            &full.image_formats,
+            bus,
+            STAGE_OVERLAY,
+        )
+        .await
+        .map_err(|e| Fail::new(STAGE_OVERLAY, e.code, e.text))?;
+        // 3b. uci-defaults（网络 / 口令等）
         let root_pw_hash = if full.root_password.is_empty() {
             bus.info(STAGE_OVERLAY, "未填 root 口令：保持固件出厂状态");
             None
@@ -860,20 +964,67 @@ impl BuildJob {
         let mut thirdparty: Vec<String> = Vec::new();
         // 已放进 <IB>/packages/、但本次不要求装进固件的名字（靠依赖才会被挑走）
         let mut thirdparty_in_repo: Vec<String> = Vec::new();
+        // 本次从下载缓存拿到的是哪些 URL（进摘要：回答“这次为什么没走网络、用的哪天的文件”）
+        let mut thirdparty_cached: Vec<String> = Vec::new();
+        // 被缓存体积上限（LRU）删掉的条目数
+        let mut repo_cache_pruned: usize = 0;
         if full.thirdparty.is_empty() {
             self.enter(build_id, bus, STAGE_REPO, "没有第三方包，跳过").await?;
         } else {
             self.enter(build_id, bus, STAGE_REPO, &format!("准备 {} 个第三方包来源", full.thirdparty.len())).await?;
             let dirs = repo::RepoDirs::new(&build_dir, &ib.root);
             repo::prepare_dirs(&*self.runner, &dirs).await.map_err(repo_fail)?;
-            for tp in &full.thirdparty {
+            // 下载缓存（`<workdir>/repo-cache/`）：同一条 URL 上次下过就直接复用。
+            // 只看 URL、不看上游内容变没变（取舍见 `build::repo` 下载缓存一节），所以日志必须
+            // 把命中文件的 sha256 与缓存时间写出来；要强制重下就勾页面上那个开关。
+            let cache = repo::cache_dir(&self.cfg.workdir);
+            if full.thirdparty_refresh {
+                bus.info(
+                    STAGE_REPO,
+                    "已按要求跳过第三方包下载缓存：本次每条来源都重新下载（新文件仍会写回缓存）",
+                );
+            }
+            for (i, tp) in full.thirdparty.iter().enumerate() {
                 bus.info(STAGE_REPO, format!("处理「{}」：{}", tp.name, tp.url));
-                let (path, status, size) = repo::download(&*self.runner, &dirs, &tp.url).await.map_err(repo_fail)?;
-                bus.info(STAGE_REPO, format!("已下载 {}（HTTP {status}，{}）", base_name(&path), human_bytes(size)));
-                if repo::classify(&tp.url) == repo::ArtifactKind::Archive {
-                    repo::unpack(&*self.runner, &dirs, &path).await.map_err(repo_fail)?;
-                    bus.info(STAGE_REPO, format!("已解包 {}", base_name(&path)));
+                let f = repo::fetch(&*self.runner, &dirs, &cache, &tp.url, i, full.thirdparty_refresh)
+                    .await
+                    .map_err(repo_fail)?;
+                if f.from_cache {
+                    thirdparty_cached.push(tp.url.clone());
                 }
+                bus.info(STAGE_REPO, format!("已获取 {}（{}，{}）", base_name(&f.path), f.note, human_bytes(f.size)));
+                if let Some(w) = &f.warn {
+                    bus.warn_line(STAGE_REPO, "repo_cache_note", w.clone());
+                }
+                if repo::classify(&tp.url) == repo::ArtifactKind::Archive {
+                    // 按来源分目录解包：两个归档里有同名成员时不得互相覆盖
+                    let ud = dirs.source_unpacked(i);
+                    self.runner
+                        .mkdir_p(&ud)
+                        .await
+                        .map_err(|e| run_fail(STAGE_REPO, &e))?;
+                    repo::unpack_into(&*self.runner, &ud, &f.path).await.map_err(repo_fail)?;
+                    bus.info(STAGE_REPO, format!("已解包 {}", base_name(&f.path)));
+                }
+            }
+            // 缓存体积上限：不拦的后果是构建机磁盘被历史包涨满，下一次 make image 中途挂在
+            // `No space left on device`（报错与“第三方包缓存”看着毫无关系）
+            let limit = self.cfg.repo_cache_max_gb.saturating_mul(1024 * 1024 * 1024);
+            match repo::cache_prune(&*self.runner, &cache, limit).await {
+                Ok((deleted, freed, total)) if !deleted.is_empty() => {
+                    repo_cache_pruned = deleted.len();
+                    bus.warn_line(
+                        STAGE_REPO,
+                        "repo_cache_pruned",
+                        repo::describe_cache_prune(&deleted, freed, total, limit),
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => bus.warn_line(
+                    STAGE_REPO,
+                    "repo_cache_prune_failed",
+                    format!("第三方包缓存体积检查没跑成（磁盘可能继续涨）：{e}"),
+                ),
             }
             let mut entries = Vec::new();
             for dir in [&dirs.dl, &dirs.unpacked] {
@@ -1099,8 +1250,13 @@ impl BuildJob {
             // 只进了本地仓库、没进 PACKAGES 的名字：像 mihomo-* 这类会被 apk 当依赖自己挑一个进固件，
             // manifest 里会出现、但不在本次指定名单里；不记一行事后没法回答“这个包哪来的”。
             "thirdparty_in_repo": thirdparty_in_repo,
+            // 第三方包下载缓存：本次哪几条来源是直接从缓存拿的（日志里逐条写了 sha256 与缓存时间）。
+            // 不记这个，“这次为什么几秒就过了”与“用的是哪一天的文件”事后都答不上。
+            "thirdparty_from_cache": thirdparty_cached,
+            "thirdparty_refresh": full.thirdparty_refresh,
+            "repo_cache_pruned": repo_cache_pruned,
             "manifest_packages": manifest_count,
-            // 第 6 步：本次真正生效的 10 个开关（按 .config 回读，不按提交值 ——
+            // 第 7 步：本次真正生效的 10 个开关（按 .config 回读，不按提交值 ——
             // 历史页要说清「那次到底出了哪些格式」，两者不一致本身就是必须暴露的问题）
             "image_formats": image_formats_effective,
             "artifacts": plan.rows.iter().filter(|r| r.present).map(|r| json!({"name": r.name, "kind": r.kind, "size": r.size, "sha256": r.sha256, "origin": r.origin})).collect::<Vec<_>>(),
@@ -1187,6 +1343,8 @@ impl BuildJob {
     ///    `package_install` 前两行直接 install 它们。删了之后 `opkg install` 拿到零个参数，
     ///    报的是 "the install command requires at least one argument"，看着像包名写错，
     ///    实际上整个工具链缓存被废掉，只能重新解压。
+    // 8 个参数：与同文件另一处先例一致（阶段函数需要的上下文就是这么多，打包结构体反而拆散可读性）
+    #[allow(clippy::too_many_arguments)]
     async fn run_image(
         &self,
         cmd: &str,
@@ -1464,6 +1622,24 @@ impl BuildJob {
                 failed.push(format!("{dir}：{e}"));
             }
         }
+        // 共享 ib/ 缓存不能跟着 `builds/<id>` 一起“整体删掉就干净”——它是跨构建复用的。
+        // 收尾再清一次，让下一次开局就是干净的（开头那次是补锅，这次是防锅）。
+        if let Some(ib) = cleanup.ib.as_ref() {
+            match toolchain::purge_shared_ib_state(&*self.runner, &ib.dir, &ib.root).await {
+                Ok(p) => {
+                    for f in &p.failed {
+                        failed.push(f.clone());
+                    }
+                    if !p.packages.is_empty() || !p.root_dirs.is_empty() {
+                        if let Some(bus) = self.buses.get(build_id) {
+                            bus.info(STAGE_CLEAN, toolchain::describe_purge(&p));
+                        }
+                    }
+                    cleanup.purge_after = Some(p);
+                }
+                Err(e) => failed.push(format!("共享 ImageBuilder 缓存清理：{}", e)),
+            }
+        }
         // 顺手把上次被 SIGKILL 打断留下的 builds/<id> 也扫掉：进程死在半路时收尾不会跑，
         // 那种目录会一直躺在构建机上并让体检每次报警
         {
@@ -1501,6 +1677,8 @@ fn repo_fail(e: repo::RepoError) -> Fail {
         repo::RepoError::Unpack { .. } => "repo_unpack_failed",
         repo::RepoError::Deploy { .. } => "repo_deploy_failed",
         repo::RepoError::BadUrl { .. } | repo::RepoError::UnsupportedExt { .. } => "repo_bad_url",
+        // 缓存本身写不坏构建（`fetch` 自吸并重下），能冒到这里的都是缓存目录不可写一类环境问题
+        repo::RepoError::Cache { .. } => "repo_cache_failed",
         repo::RepoError::Runner(_) => "ssh_failed",
     };
     Fail::new(STAGE_REPO, code, e.to_string())
@@ -2109,7 +2287,10 @@ mod tests {
         let job = BuildJob {
             cfg: Config::from_env(),
             db,
-            meta: Arc::new(MetaService::new(&Config::from_env(), crate::db::open_memory().unwrap())),
+            meta: Arc::new(MetaService::new(
+                Arc::new(crate::settings::Runtime::with_cfg(Config::from_env())),
+                crate::db::open_memory().unwrap(),
+            )),
             runner: Arc::new(SshRunner::new(Config::from_env().ssh)),
             buses: events::BusRegistry::new(),
             secrets: Arc::new(SecretVault::new()),

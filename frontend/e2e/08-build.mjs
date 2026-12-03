@@ -512,10 +512,8 @@ async function fillNetwork(pg) {
   if ((await sw.getAttribute('aria-checked')) !== 'true') await sw.click()
   await pg.getByTestId('net-pppoe-username').fill('e2e-user@isp')
   await pg.getByTestId('net-pppoe-password').fill(PW)
-  await pg.getByTestId('net-wifi-ssid').fill('e2e-ap')
-  await pg.getByTestId('net-wifi-key').fill(PW)
   await pg.getByTestId('net-root-password').fill(PW)
-  log('网络配置填好（三处口令含 $ 和单引号）')
+  log('网络配置填好（两处口令含 $ 和单引号）')
 }
 
 async function addPackage(pg, name) {

@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use iwrt_builder::build::events::BusRegistry;
 use iwrt_builder::build::pipeline::{SecretVault, BuildJob};
-use iwrt_builder::build::queue::{self, Job, NewBuild};
+use iwrt_builder::build::queue::{self, NewBuild};
 use iwrt_builder::build::{artifact, events};
 use iwrt_builder::config::{Config, SshConfig};
 use iwrt_builder::db;
@@ -69,6 +69,7 @@ fn env_cfg() -> Option<(Config, SshRunner, PathBuf)> {
         // 故意只留 1 个：第二次构建结束时应该把第一次的产物文件清掉（task-2.8 的收尾接线就靠这里验）
         keep_build_artifacts: 1,
         ib_max_gb: 20,
+        repo_cache_max_gb: 2,
         builder_mode: iwrt_builder::config::BuilderMode::Ssh,
         workdir: "/opt/wrtbuilder".into(),
         ib_cache_dir: "/opt/wrtbuilder/ib".into(),
@@ -99,14 +100,15 @@ fn spec() -> BuildSpec {
             packages: "htop".into(),
             note: String::new(),
         }],
+        // 本次新增的第三方包下载缓存开关：默认关（命中缓存就复用），这里保持默认
+        thirdparty_refresh: false,
         hostname: "iwrt-it".into(),
         lan_ip: "192.168.1.50".into(),
         root_password: ROOT_PW.into(),
-        wifi: iwrt_builder::spec::Wifi { ssid: "ItAp".into(), key: "ItKey12345".into() },
         // PPPoE 口令刻意带 $ 与 '：拆包后要能看到脚本里的引号是对的（见 2.2 节"引号分工"）
         pppoe: iwrt_builder::spec::Pppoe { enabled: true, username: "ituser@example.com".into(), password: "It$ppp'o`e".into() },
         ipv6: false,
-        // 第 6 步：显式带上，且比默认多勾 ext4 + targz —— 顺带覆盖「.config 改写后多出
+        // 第 7 步：显式带上，且比默认多勾 ext4 + targz —— 顺带覆盖「.config 改写后多出
         // ext4-sysupgrade / rootfs.tar.gz 这类官方清单里没有的产物」这条放开路径。
         image_formats: iwrt_builder::spec::ImageFormats {
             target_rootfs_ext4fs: true,
@@ -130,7 +132,7 @@ async fn pipeline_builds_and_fetches_on_real_builder() {
     };
     let _serial = builder_guard().await;
     let dbp = db::open_memory().unwrap();
-    let meta = Arc::new(MetaService::new(&cfg, dbp.clone()));
+    let meta = Arc::new(MetaService::new(Arc::new(iwrt_builder::settings::Runtime::with_cfg(cfg.clone())), dbp.clone()));
     seed_meta(&meta).await;
 
     let id = "it-pipeline-1".to_string();
@@ -165,7 +167,7 @@ async fn pipeline_builds_and_fetches_on_real_builder() {
     };
 
     let started = Instant::now();
-    let out = job.run(&id).await;
+    let out = job.run_inner(&id).await;
     let log = events::replay(&dbp, &id, 0, 100_000).await.unwrap();
     println!("—— 构建 {}：{}（{:.0} s，{} 行日志）", id, out.status, started.elapsed().as_secs_f64(), log.len());
     for e in log.iter().filter(|e| e.level != iwrt_builder::build::Level::Info) {
@@ -256,6 +258,14 @@ dd if={bin} of={dir}/rootfs.bin bs=1024 skip=$((OFF/1024)) status=none
     assert!(script.contains("set network.lan.ipaddr='192.168.1.50'"), "固件里的脚本没有 LAN IP 段：{script}");
     assert!(script.contains("set network.wan.proto='pppoe'"), "固件里的脚本没有 PPPoE：{script}");
     assert!(script.contains("set network.wan6.proto='none'"), "固件里的脚本没有关 IPv6：{script}");
+    // 「彻底禁用」是两层（uci 语义层 + 设备层）：只有 wan6.proto=none 那一半不算数 ——
+    // 出厂 ip6assign/ula_prefix 还在的话 netifd 照旧在 br-lan 配 ULA 发前缀（真机实测漏的就是它）。
+    // 拆包看到的必须与 overlay.rs / golden 同形态：动态路径走单条 uci（引号只给 shell）。
+    assert!(script.contains("delete network.globals.ula_prefix"), "固件里的脚本没删出厂 ula_prefix：{script}");
+    assert!(script.contains(r#"uci -q delete "network.$i.ip6assign""#), "固件里的脚本没删 ip6assign：{script}");
+    assert!(script.contains(r#"uci -q set "network.$d.ipv6"'=0'"#), "固件里的脚本没有设备层 disable_ipv6：{script}");
+    assert!(script.contains(r#"uci -q set "dhcp.$s.ra"'=disabled'"#), "固件里的脚本没有 dhcp 段枚举：{script}");
+    assert!(!script.contains("restart"), "uci-defaults 里不该 restart 服务（脚本被 boot source，network 还没起）：{script}");
     // 引号分工（内部设计记录 04 §2.2）：口令里有 $ 与 '，只能写成
     //     uci -q set "network.wan.password"'=It$ppp'\''o`e'
     // 即"双引号包 path + 单引号包 =值"，值里的单引号按 shell 规则换成 '\''。
@@ -267,11 +277,12 @@ dd if={bin} of={dir}/rootfs.bin bs=1024 skip=$((OFF/1024)) status=none
     assert!(pppoe_line.matches('\\').count() >= 1, "口令里的单引号没按 shell 规则转成 '\\'' ：{pppoe_line}");
     assert!(pppoe_line.ends_with("e'"), "值的引号没闭合：{pppoe_line}");
     println!("  固件里 PPPoE 那行：{pppoe_line}");
-    assert!(script.contains(r#"wireless.$s.ssid"'="#), "固件里的脚本没有 WiFi 段：{script}");
+    // 无线配置已下线：真机产物里也不许出现任何 wireless 调用（反向断言，防"顺手加回去"）
+    assert!(!script.contains("wireless"), "固件脚本里出现了 wireless 注入：{script}");
     assert!(script.contains("root:$6$"), "固件里的 root 口令不是 crypt 哈希：{script}");
     assert!(!script.contains(ROOT_PW), "固件脚本里出现了明文 root 口令");
     assert!(script.trim_end().ends_with("exit 0"), "脚本结尾必须 exit 0（否则 uci-defaults 不会自删）");
-    println!("  拆包确认：固件里有 zzz-webbuilder（LAN/PPPoE/WiFi/哈希段齐全，无明文口令）");
+    println!("  拆包确认：固件里有 zzz-webbuilder（LAN/PPPoE/禁 IPv6/哈希段齐全、无 wireless，无明文口令）");
 
     // 构建摘要（前端与排查都靠它）
     let summary: String = dbp.lock().await.query_row("SELECT summary FROM builds WHERE id=?1", params![id], |r| r.get(0)).unwrap();
@@ -285,21 +296,30 @@ dd if={bin} of={dir}/rootfs.bin bs=1024 skip=$((OFF/1024)) status=none
     assert!(s["artifacts"].as_array().unwrap().iter().any(|a| a["kind"] == "sysupgrade"));
     println!("  摘要：{}", serde_json::to_string(&s).unwrap());
 
-    // 第 6 步（镜像格式）的证据：摘要里存的必须是**回读 .config 后**的生效值，
+    // 第 7 步（镜像格式）的证据：摘要里存的必须是**回读 .config 后**的生效值，
     // 不是前端提交值 —— 两者此刻恰好一致（ath79 上开关照写），但真相来源只能是回读。
     let fmts = &s["image_formats"];
     assert_eq!(fmts["target_rootfs_ext4fs"], true, "摘要要能回答那次构建实际开了 ext4：{fmts}");
     assert_eq!(fmts["target_rootfs_targz"], true, "摘要要能回答那次构建实际开了 targz：{fmts}");
     assert_eq!(fmts["vdi_images"], false, "没勾的必须记 false：{fmts}");
+    // 根分区大小：本次默认是「开覆盖 + 300」，而 ath79 的 `.config` 原本没有这一行
+    // —— 日志与摘要必须同时说破“写了多少”与“机型原本没有”（不写日志的人会去翻机型定义，翻不到）。
+    let partsize_lines: Vec<&str> =
+        log.iter().filter(|e| e.line.contains("PARTSIZE") || e.line.contains("根分区大小")).map(|e| e.line.as_str()).collect();
+    assert!(
+        partsize_lines.iter().any(|l| l.contains("CONFIG_TARGET_ROOTFS_PARTSIZE") && l.contains("300 MiB")),
+        "日志必须说清本次写入的根分区大小（ath79 机型原本没有这一行）：{partsize_lines:?}"
+    );
+    assert_eq!(
+        fmts["target_rootfs_partsizes"].as_u64(),
+        Some(300),
+        "摘要里要记**回读到的生效尺寸**，历史页靠它回答“那次出的盘多大”：{fmts}"
+    );
     assert!(
         log.iter().any(|e| e.line.contains("镜像格式（本次生效）CONFIG_TARGET_ROOTFS_EXT4FS: 启用")),
         "日志里必须有 grep 回读那一行（日志是唯一真相的落点）"
     );
-    assert!(
-        log.iter().any(|e| e.line.contains("CONFIG_TARGET_ROOTFS_PARTSIZE") && e.line.contains("256")),
-        "ath79 缺 PARTSIZE 原值，日志必须说破补了 256 MB（不写日志的人下次会以为 ext4 坏了）"
-    );
-    println!("  镜像格式：ext4/targz 开、vdi 关，回读日志与补值都在");
+    println!("  镜像格式：ext4/targz 开、vdi 关，根分区大小 300 MiB（ath79 无原值），回读日志与摘要都在");
 
     // 远端本次构建目录已清理，工具链缓存保留
     let r = SshRunner::new(cfg.ssh.clone());
@@ -330,7 +350,7 @@ dd if={bin} of={dir}/rootfs.bin bs=1024 skip=$((OFF/1024)) status=none
     .unwrap();
     secrets.put(&id2, full.clone());
     let started2 = Instant::now();
-    let out2 = job.run(&id2).await;
+    let out2 = job.run_inner(&id2).await;
     let log2 = events::replay(&dbp, &id2, 0, 100_000).await.unwrap();
     assert_eq!(out2.status, "succeeded", "第二次构建失败：{:?}", out2.err_text);
     assert!(log2.iter().any(|e| e.line.contains("复用缓存")), "第二次应命中 ib/ 缓存：{log2:?}");
@@ -382,7 +402,7 @@ async fn pipeline_reports_make_image_failure_with_actionable_text() {
     };
     let _serial = builder_guard().await;
     let dbp = db::open_memory().unwrap();
-    let meta = Arc::new(MetaService::new(&cfg, dbp.clone()));
+    let meta = Arc::new(MetaService::new(Arc::new(iwrt_builder::settings::Runtime::with_cfg(cfg.clone())), dbp.clone()));
     seed_meta(&meta).await;
 
     let id = "it-bad-profile".to_string();
@@ -414,7 +434,7 @@ async fn pipeline_reports_make_image_failure_with_actionable_text() {
         buses: BusRegistry::new(),
         secrets,
     };
-    let out = job.run(&id).await;
+    let out = job.run_inner(&id).await;
     assert_eq!(out.status, "failed", "profile 不存在不该成功：{out:?}");
     let text = out.err_text.clone().unwrap_or_default();
     println!("错误文案：\n{text}");

@@ -22,7 +22,7 @@ import { isRunning } from '@/lib/builds'
 import { useApi } from '@/lib/useApi'
 
 /**
- * 第 9 步：产物下载。
+ * 第 10 步：产物下载。
  *
  * 三条来自 docs/api.md §14 的硬规矩：
  * 1. 下载地址**用后端给的 `artifacts[].url`**，不自己拼 —— 文件名来自官方 sha256sums，多一个字就 404；
@@ -57,7 +57,7 @@ export function ArtifactPanel({ buildId }: { buildId: string | null }) {
       <CardHeader>
         <div className="flex items-start justify-between gap-4">
           <div>
-            <CardTitle className="text-base">9. 产物下载</CardTitle>
+            <CardTitle className="text-base">10. 产物下载</CardTitle>
             <CardDescription>
               下载完请自己对一下：<span className="font-mono">sha256sum 文件名</span> 应与下面这列一致。
               日常升级用 sysupgrade，救砖才用 factory / initramfs。

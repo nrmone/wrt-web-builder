@@ -12,6 +12,7 @@ use crate::app::{app, ok_json};
 use crate::build::{envcheck, index_fresh};
 use crate::error::{ApiError, Code};
 use crate::meta::dirindex::is_safe_component;
+use crate::settings::make_runner;
 
 /// 体检进行中标记（放进 App，让别的模块也能看出"现在正在体检"）
 pub struct CheckGuard(Arc<std::sync::atomic::AtomicBool>);
@@ -42,8 +43,11 @@ pub async fn handle(req: &mut Request, res: &mut Response) {
         crate::app::query(req, "target").unwrap_or_default(),
         crate::app::query(req, "subtarget").unwrap_or_default(),
     );
+    // 每次体检现取配置快照 + 现造执行器：设置页刚切 ssh，下一次体检就打到新地址。
+    // 代价是每次多一次 SSH 握手（几十 ms），换来的是「体检打到旧连接」不存在。
+    let cfg = app.runtime.cfg();
     let fresh = if [v.as_str(), t.as_str(), s.as_str()].iter().all(|x| is_safe_component(x)) {
-        index_fresh::probe(&app.meta, &app.cfg, &v, &t, &s).await
+        index_fresh::probe(&app.meta, &cfg, &v, &t, &s).await
     } else {
         None
     };
@@ -52,7 +56,8 @@ pub async fn handle(req: &mut Request, res: &mut Response) {
         None => envcheck::IndexCheck::Skipped("本次没带机型坐标（?version=&target=&subtarget=），不知道要比哪个机型的索引"),
     };
 
-    let report = envcheck::run(&app.cfg, &*app.runner, idx).await;
+    let runner = make_runner(&cfg);
+    let report = envcheck::run(&cfg, &*runner, idx).await;
     // ok=false 时也返回 200：报告本身就是答案，前端按 items[].status 渲染
     ok_json(res, &report);
 }

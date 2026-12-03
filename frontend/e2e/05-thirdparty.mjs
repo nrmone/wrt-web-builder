@@ -3,7 +3,7 @@
  * 跑法：node e2e/05-thirdparty.mjs
  *
  * 为什么前端要"照抄"后端的 field/code：后端 POST /api/builds 的 400 里
- * detail.errors[] 用的就是 `thirdparty[0].url` + `invalid_url`（本脚本第 6 步现场抓来对一遍）。
+ * detail.errors[] 用的就是 `thirdparty[0].url` + `invalid_url`（本脚本第 7 步现场抓来对一遍）。
  * 前端只要自创一套 key，"前端错误"和"后端打回"就得写两套挂错误的代码，最后必然退化成"未知错误"。
  *
  * 注意分工：前端只拦"没必要发请求"的错（填了名没填地址、地址不是 http(s)）。
@@ -12,7 +12,7 @@
  */
 import { BASE, openPage, report, shot } from './helpers.mjs'
 
-// 第 6 步故意打一次 400，这条要让 helpers 放行
+// 第 7 步故意打一次 400，这条要让 helpers 放行
 const { browser, page, problems } = await openPage({ expectedFailures: [/api\/builds/ ] })
 let ok = true
 
@@ -24,6 +24,9 @@ await page.getByTestId('version-chip').filter({ hasText: '25.12.2' }).first().cl
 // ---------- 1. 初始态：没有第三方包 ----------
 ok &= (await page.getByTestId(/^thirdparty-row-/).count()) === 0 ? log('初始没有第三方包') : fail('初始就有行')
 ok &= (await page.getByTestId('thirdparty-gate').getAttribute('data-blocked')) === 'false' ? log('空列表不构成阻塞') : fail('空列表被当成阻塞')
+// 下载缓存总开关：没填来源时它无所指 → 置灰（不隐藏，否则用户以为页面缺东西）
+ok &= (await page.getByTestId('thirdparty-refresh').count()) === 1 ? log('卡片里有“本次全部重新下载”开关') : fail('没看到下载缓存开关')
+ok &= (await page.getByTestId('thirdparty-refresh').isDisabled()) ? log('没填来源时开关置灰') : fail('没填来源时开关竟然可用')
 
 // ---------- 2. 填了名字没填地址 → 前端拦住（对应后端 url_required） ----------
 await page.getByTestId('tp-add').click()
@@ -169,6 +172,45 @@ await page.waitForTimeout(600)
 const stillThere = (await page.getByTestId('tp-url-0').inputValue()) === 'https://repo.example.com/keep.apk'
 ok &= stillThere ? log('切版本保留第三方包（地址不绑机型 arch）') : fail('切版本把第三方包地址清掉了')
 ok &= before.length > 0 ? log('（对照：切版本前页面非空）') : fail('页面为空')
+
+// ---------- 10. 下载缓存总开关（位置 / 置灰 / 后端不拒这个字段） ----------
+// 为什么在卡片里、且必须在来源列表上方：它作用于整张卡片（本次全部重下），
+// 排在某一条来源里会被误读成“只这一条不缓存”。
+// 先清场：第 10 步留了一条（不清的话后面“删空后重新置灰”永远删不到 0 条）
+for (let guard = 0; guard < 10 && (await page.getByTestId(/^thirdparty-row-/).count()) > 0; guard += 1) {
+  await page.getByTestId('tp-remove-0').click()
+}
+await page.getByTestId('tp-add').click()
+await page.getByTestId('tp-name-0').fill('缓存开关对照包')
+await page.getByTestId('tp-url-0').fill('https://repo.example.com/cache-switch.apk')
+const refreshBox = await (await page.getByTestId('thirdparty-refresh')).boundingBox()
+const rowBox = await (await page.getByTestId('thirdparty-row-0')).boundingBox()
+ok &= refreshBox && rowBox && refreshBox.y < rowBox.y
+  ? log(`开关在来源列表上方（y ${Math.round(refreshBox.y)} < ${Math.round(rowBox.y)}）`)
+  : fail(`开关不在来源列表上方：${JSON.stringify({ refreshBox, rowBox })}`)
+ok &= !(await page.getByTestId('thirdparty-refresh').isDisabled()) ? log('有来源后开关可用') : fail('有来源时开关仍置灰')
+await page.getByTestId('thirdparty-refresh').click()
+ok &= (await page.getByTestId('thirdparty-refresh').getAttribute('aria-checked')) === 'true' ? log('点一下开关变成勾上') : fail('开关点不动（aria-checked 没变 true）')
+// 后端得认这个字段：拿同一份带 thirdparty_refresh 的坏地址打一发，400 必须是地址错而不是“不认这个字段”
+const respRefresh = await page.request.post(`${BASE}/api/builds`, {
+  data: {
+    version: '25.12.2',
+    target: 'ath79',
+    subtarget: 'generic',
+    profile_key: '8dev_carambola2',
+    packages: [],
+    thirdparty: [{ name: '缓存开关对照包', url: badUrl }],
+    thirdparty_refresh: true,
+  },
+  headers: { 'content-type': 'application/json' },
+})
+const refreshErr = (await respRefresh.json())?.error?.detail?.errors?.[0]
+ok &= respRefresh.status() === 400 && refreshErr?.code === 'invalid_url'
+  ? log(`后端接受 thirdparty_refresh 字段（仍按 ${refreshErr.code} 拒地址）`)
+  : fail(`后端对这个字段的反应不对：HTTP ${respRefresh.status()} ${JSON.stringify(refreshErr)}`)
+// 删空来源 → 开关重新置灰
+await page.getByTestId('tp-remove-0').click()
+ok &= (await page.getByTestId('thirdparty-refresh').isDisabled()) ? log('删空来源后开关重新置灰') : fail('删空来源后开关还可用')
 
 const file = await shot(page, '05-thirdparty.png')
 ok &= report('05 第三方包', problems)

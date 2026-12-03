@@ -1,13 +1,14 @@
 import { DEFAULT_IMAGE_FORMATS, DEFAULT_SPEC, type BuildSpec, type ImageFormatsSpec } from '@/api/types'
+import { PARTSIZE } from '@/lib/imageformats'
 
 /**
  * 本地草稿：填一半刷新页面不丢表单。
  *
- * 一条刻意的取舍：**草稿里不存三类口令**（PPPoE 口令、WiFi 密钥、root 明文口令）。
+ * 一条刻意的取舍：**草稿里不存两类口令**（PPPoE 口令、root 明文口令）。
  * 后端本来就不把它们落库（明文只活在进程内存里，见 docs/api.md §11），
  * 前端要是把它们写进 localStorage，就等于把后端刚清掉的东西又存回浏览器里，
  * 而且存的是比数据库更随手能读的地方（同机其他进程、别人登录你的浏览器、任何一段 XSS）。
- * 代价很明确：刷新后这三个框要重填 —— 页面上会把这句话写在旁边，不让人猜。
+ * 代价很明确：刷新后这两个框要重填 —— 页面上会把这句话写在旁边，不让人猜。
  */
 const KEY = 'iwrt.draft.v1'
 
@@ -20,7 +21,6 @@ function stripSecrets(spec: BuildSpec): BuildSpec {
   return {
     ...spec,
     pppoe: { ...spec.pppoe, password: '' },
-    wifi: { ...spec.wifi, key: '' },
     root_password: '',
   }
 }
@@ -31,7 +31,7 @@ export function draftWorthSaving(spec: BuildSpec): boolean {
   if (spec.packages.length > 0 || spec.thirdparty.some((t) => t.name || t.url || t.packages)) return true
   if (spec.pppoe.enabled || spec.pppoe.username) return true
   if (spec.lan_ip !== DEFAULT_SPEC.lan_ip || spec.hostname) return true
-  if (spec.wifi.ssid) return true
+  if (spec.image_formats[PARTSIZE.field] !== DEFAULT_IMAGE_FORMATS[PARTSIZE.field]) return true
   return spec.ipv6 !== DEFAULT_SPEC.ipv6
 }
 
@@ -41,19 +41,34 @@ function sane(raw: unknown): BuildSpec | null {
   const d = raw as Record<string, unknown>
   const str = (v: unknown, def = '') => (typeof v === 'string' ? v : def)
   const bool = (v: unknown, def: boolean) => (typeof v === 'boolean' ? v : def)
-  // 第 6 步之前的老草稿没有 image_formats：整组按默认值兜底（与后端 serde(default) 同一策略），
+  // 第 7 步之前的老草稿没有 image_formats：整组按默认值兜底（与后端 serde(default) 同一策略），
   // 单个字段类型不对也回默认，绝不拿老草稿里的怪值去猜
   const formats = (v: unknown): ImageFormatsSpec => {
     const f = (v && typeof v === 'object' ? v : {}) as Record<string, unknown>
     const out = { ...DEFAULT_IMAGE_FORMATS }
-    for (const k of Object.keys(out) as (keyof ImageFormatsSpec)[]) {
+    const boolKeys = (Object.keys(out) as (keyof ImageFormatsSpec)[]).filter(
+      (k) => k !== PARTSIZE.field,
+    ) as Exclude<keyof ImageFormatsSpec, typeof PARTSIZE.field>[]
+    for (const k of boolKeys) {
       out[k] = bool(f[k], DEFAULT_IMAGE_FORMATS[k])
     }
+    // 根分区大小是三态，不能按 bool 兜底：
+    // - `null`（关了滑块）必须原样回来，否则刷新后“跟随机型默认”会悄悄变回“覆盖 300”；
+    // - 数字原值保留（**哪怕越界**）：越界该由红字告诉用户，静默改回 300 会出现“我填的 20 怎么变回 300”；
+    // - 非数字/老草稿缺字段 → 默认 300。
+    const raw = f[PARTSIZE.field]
+    out[PARTSIZE.field] =
+      raw === null
+        ? null
+        : typeof raw === 'number' && Number.isFinite(raw)
+          ? Math.trunc(raw)
+          : DEFAULT_IMAGE_FORMATS[PARTSIZE.field]
     return out
   }
   const p = d.pppoe as Record<string, unknown> | undefined
-  const w = d.wifi as Record<string, unknown> | undefined
-  if (!p || !w) return null
+  // 老草稿里可能还留着 `wifi` 键（无线配置已下线）。下面逐字段构造、不展开 d，
+  // 所以它会被自然丢弃；草稿 key 不升版本，其余字段照常读回来。
+  if (!p) return null
   const thirdparty = Array.isArray(d.thirdparty)
     ? d.thirdparty
         .filter((t) => t && typeof t === 'object')
@@ -72,10 +87,11 @@ function sane(raw: unknown): BuildSpec | null {
     profile_key: str(d.profile_key),
     packages: Array.isArray(d.packages) ? d.packages.filter((x): x is string => typeof x === 'string') : [],
     thirdparty,
+    // 第三方包下载缓存开关：老草稿没这个字段 → false（与后端 serde default 一致）
+    thirdparty_refresh: bool(d.thirdparty_refresh, false),
     pppoe: { enabled: bool(p.enabled, false), username: str(p.username), password: '' },
     lan_ip: str(d.lan_ip, DEFAULT_SPEC.lan_ip),
     hostname: str(d.hostname),
-    wifi: { ssid: str(w.ssid), key: '' },
     root_password: '',
     ipv6: bool(d.ipv6, true),
     image_formats: formats(d.image_formats),

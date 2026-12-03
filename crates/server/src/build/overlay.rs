@@ -36,10 +36,6 @@ const HERE: &str = "IWRT_UCI";
 pub enum OverlayWarning {
     /// PPPoE + IPv6 同时开：`wan6` 默认绑 `@wan`，拨号后多半拿不到 IPv6 前缀
     PppoeKeepsIpv6,
-    /// 只填了 SSID 没填密码 → 开放网络
-    OpenWifi { ssid: String },
-    /// 填了密码没填 SSID：只改密钥，保留机型原 SSID
-    WifiKeyWithoutSsid,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -84,7 +80,7 @@ pub struct OverlayFile {
 ///
 /// 顺带两条从源码里读到的事实，写在这里省得下次再查：
 /// - 值里的 `=` 安全（uci 只按第一个 `=` 切）；
-/// - `uci_validate_text` 允许 ≥128 的字节，所以中文 SSID 没问题；
+/// - `uci_validate_text` 允许 ≥128 的字节，所以中文值（PPPoE 账号这类）没问题；
 ///   但它也允许 `\n`，而配置文件是行式的 —— 换行会被静默改写，所以 `spec::check()` 提前拒绝。
 fn is_here_doc_safe(v: &str) -> bool {
     !v.is_empty()
@@ -105,7 +101,7 @@ fn batch_line(path: &str, value: &str) -> String {
 /// 单条 `uci -q set` 命令，值按 shell 规矩引号包裹，**任意字节都保真**。
 ///
 /// 形状是 `uci -q set "network.wan.password"'=p$ss'\''w0rd'`：
-/// 前半段双引号里放路径（wifi 那段的 `$s` 需要展开，所以用双引号），
+/// 前半段双引号里放路径（枚举段的 `$i` / `$s` / `$d` 要靠 shell 展开，所以用双引号），
 /// 后半段单引号里放 `=值`；shell 会把相邻引号段拼成一个 argv，
 /// uci 收到的是 `network.wan.password=p$ss'w0rd` —— 里面没有任何引号可被二次解析。
 pub fn uci_set_line(path: &str, value: &str) -> String {
@@ -335,64 +331,85 @@ pub fn render(spec: &BuildSpec, root_pw_hash: Option<&str>) -> Overlay {
     }
 
     // ---- 关闭 IPv6 ----
-    // 用 proto='none' 停用 wan6，不 del：有些机型 firewall zone 引用 wan6，
-    // 删了 section 会让 firewall4 起不来（现象：刷完机 UI 能开但防火墙全瞎）
+    // 两层，缺一层都会出现"看着关了其实没关"（真机实测过只关掉那一档的形态）：
+    // 1) uci 语义层：删掉出厂的 ip6assign / ula_prefix。netifd 靠这两样在 br-lan 上配
+    //    ULA 地址并按 /60 往下发前缀（config_generate 给 lan 和 static 形态的 wan 都写
+    //    ip6assign='60'）—— 光关 odhcpd 的 ra/dhcpv6/ndp 拦不住这个，这就是"LAN 上仍有
+    //    前缀和地址"的来路。wan6 用 proto='none' 停用，section 不 del：有些机型 firewall
+    //    zone 引用 wan6，删了 section 会让 firewall4 起不来（现象：刷完机 UI 能开但防火墙全瞎）。
+    // 2) 设备层：每个 config device 段 option ipv6 '0'，netifd 据此把各网口的
+    //    /proc/sys/net/ipv6/conf/<if>/disable_ipv6 写成 1（system-linux.c: system_set_disable_ipv6），
+    //    连内核自动配的 link-local（fe80::…）都不会有。注意 ipv6 是 **device 段**的属性：
+    //    写到 interface 段上 uci 照收、返回 0，但 netifd 的 interface 属性表里没有这一项，
+    //    等于配置里躺一行没人读的东西（interface 段也没有 disabled，device 段那个叫 enabled）。
+    // 机型可能有第二个 dhcp 段（br-guest 之类）、static 形态的 wan6，所以三段都是运行时枚举，
+    // 不写死 lan/wan6。这套「`uci show` 回放 + `case` 匹配段类型名 + `case "$x" in *.*) continue`
+    // 防误伤」的骨架来自早期无线段那次实测（写法依据留在 内部设计记录 04，无线功能本身已下线），
+    // 这里的诱饵行回归用例见 tests/overlay_dash.rs。
+    // 为什么不在这里 service network restart / odhcpd restart：本脚本是 /etc/init.d/boot
+    // （START=10）里被 source 的，network（START=20）根本还没读配置 —— 重启只是白跑，
+    // 还会把正在启动的引导流程绕进去；脚本末尾固定的 commit + exit 0 已经把持久化和自删都办了。
+    // 「彻底」的边界：所有实际网口没有任何 IPv6 地址（含 link-local）、不收发 RA、不转发；
+    // 内核协议栈仍在（lo 上的 ::1 保留）。不走内核 ipv6.disable=1 / sysctl.d：ImageBuilder
+    // 改不了内核 .config，cmdline 写错机型直接起不来；sysctl.d 没人读且会被 netifd 复位。
     if !spec.ipv6 {
         push(
             "ipv6_off",
             format!(
-                "\n# 关闭 IPv6（保留 wan6 section，只把协议置 none）\n\
+                "\n# 禁用 IPv6（两层：uci 语义层 + 设备层；见 内部决策记录 05）\n\
+                 # 1) 语义层：删 ula_prefix、wan6 置 none；再枚举所有 interface 删 ip6assign、\n\
+                 #    置 delegate=0（不取上游前缀也不往下发），dhcpv6 形态的接口一律停用，\n\
+                 #    所有 dhcp 段关 ra/dhcpv6/ndp（odhcpd 不发 RA、不分配 v6）。\n\
+                 #    wan6 显式点名一行是防厂商把 wan6 写成 static；机型没有 wan6 时这行\n\
+                 #    返回非 0，-q 吞掉消息、末尾 exit 0 兜住退出码。\n\
                  uci -q batch <<'{HERE}'\n\
-                 set dhcp.lan.ra='disabled'\n\
-                 set dhcp.lan.dhcpv6='disabled'\n\
-                 set dhcp.lan.ndp='disabled'\n\
+                 delete network.globals.ula_prefix\n\
                  set network.wan6.proto='none'\n\
-                 {HERE}\n"
-            ),
-        );
-    }
-
-    // ---- WiFi ----
-    let ssid = spec.wifi.ssid.trim();
-    let key = &spec.wifi.key;
-    if !ssid.is_empty() || !key.is_empty() {
-        let mut body = Vec::new();
-        if !ssid.is_empty() {
-            body.push(format!("\t\t\t{}", uci_set_line("wireless.$s.ssid", ssid)));
-        }
-        if !key.is_empty() {
-            body.push(format!("\t\t\t{}", uci_set_line("wireless.$s.key", key)));
-            body.push(format!(
-                "\t\t\t{}",
-                uci_set_line("wireless.$s.encryption", "psk2")
-            ));
-        } else {
-            body.push(format!(
-                "\t\t\t{}",
-                uci_set_line("wireless.$s.encryption", "none")
-            ));
-            o.warnings.push(OverlayWarning::OpenWifi {
-                ssid: ssid.to_string(),
-            });
-        }
-        if ssid.is_empty() {
-            o.warnings.push(OverlayWarning::WifiKeyWithoutSsid);
-        }
-        push(
-            "wifi",
-            format!(
-                "\n# WiFi：机型无线 section 名不固定（default_radio0 / @wifi-iface[0] / wl0 …），\n\
-                 # 所以运行时枚举；机型没有无线接口时这个循环是空操作，不报错。\n\
-                 # 已知限制：2.4G 与 5G 用同一个 SSID/密码；只支持 WPA2-PSK（psk2）。\n\
-                 uci show wireless 2>/dev/null | while IFS= read -r l; do\n\
+                 {HERE}\n\
+                 uci -q show network 2>/dev/null | while IFS= read -r l; do\n\
                  \tcase \"$l\" in\n\
-                 \t\twireless.*=\\'wifi-iface\\')\n\
-                 \t\t\ts=${{l#wireless.}}; s=${{s%%=*}}\n\
-                 \t\t\tcase \"$s\" in *.*) continue ;; esac\n{}\n\
+                 \t\tnetwork.*=\\'interface\\')\n\
+                 \t\t\ti=${{l#network.}}; i=${{i%%=*}}\n\
+                 \t\t\tcase \"$i\" in *.*) continue ;; esac\n\
+                 \t\t\tuci -q delete \"network.$i.ip6assign\"\n\
+                 \t\t\t{}\n\
+                 \t\t\t;;\n\
+                 \t\tnetwork.*.proto=\\'dhcpv6\\')\n\
+                 \t\t\ti=${{l#network.}}; i=${{i%%.*}}\n\
+                 \t\t\tcase \"$i\" in *.*) continue ;; esac\n\
+                 \t\t\t{}\n\
+                 \t\t\t;;\n\
+                 \tesac\n\
+                 done\n\
+                 uci -q show dhcp 2>/dev/null | while IFS= read -r l; do\n\
+                 \tcase \"$l\" in\n\
+                 \t\tdhcp.*=\\'dhcp\\')\n\
+                 \t\t\ts=${{l#dhcp.}}; s=${{s%%=*}}\n\
+                 \t\t\tcase \"$s\" in *.*) continue ;; esac\n\
+                 \t\t\t{}\n\
+                 \t\t\t{}\n\
+                 \t\t\t{}\n\
+                 \t\t\t;;\n\
+                 \tesac\n\
+                 done\n\
+                 # 2) 设备层：option ipv6 '0' 是 device 段的属性（写到 interface 段没人读），\n\
+                 #    netifd 据此把每个网口的 disable_ipv6 写成 1，连 fe80:: 都不配；\n\
+                 #    桥设置会下发到成员口（bridge_apply_settings），只写 br-lan 段就够。\n\
+                 uci -q show network 2>/dev/null | while IFS= read -r l; do\n\
+                 \tcase \"$l\" in\n\
+                 \t\tnetwork.*=\\'device\\')\n\
+                 \t\t\td=${{l#network.}}; d=${{d%%=*}}\n\
+                 \t\t\tcase \"$d\" in *.*) continue ;; esac\n\
+                 \t\t\t{}\n\
                  \t\t\t;;\n\
                  \tesac\n\
                  done\n",
-                body.join("\n")
+                uci_set_line("network.$i.delegate", "0"),
+                uci_set_line("network.$i.proto", "none"),
+                uci_set_line("dhcp.$s.ra", "disabled"),
+                uci_set_line("dhcp.$s.dhcpv6", "disabled"),
+                uci_set_line("dhcp.$s.ndp", "disabled"),
+                uci_set_line("network.$d.ipv6", "0"),
             ),
         );
     }
@@ -414,13 +431,12 @@ pub fn render(spec: &BuildSpec, root_pw_hash: Option<&str>) -> Overlay {
 
 /// 需要打码的值清单（`2.6` 的日志/SSE 脱敏与"脚本自检"共用这一份，避免两处规则漂移）。
 ///
-/// 按长度降序返回：PPPoE 口令与 SSID 撞车时（有人真会这么填），长的先打码，
+/// 按长度降序返回：两条口令撞车时（有人真会这么填，比如 root 与拨号用同一个词），长的先打码，
 /// 否则 `***` 会打在短串上，把长串留一半在日志里。
 pub fn secrets(spec: &BuildSpec) -> Vec<String> {
     let mut v: Vec<String> = [
         spec.root_password.clone(),
         spec.pppoe.password.clone(),
-        spec.wifi.key.clone(),
     ]
     .into_iter()
     .filter(|x| !x.is_empty())
@@ -461,10 +477,6 @@ mod tests {
             },
             lan_ip: "192.168.1.50".into(),
             hostname: "wrt-node".into(),
-            wifi: crate::spec::Wifi {
-                ssid: "My AP's wifi".into(),
-                key: "s3cr3t$k1".into(),
-            },
             root_password: "Adm$in'Pw".into(),
             ipv6: false,
             ..Default::default()
@@ -473,9 +485,16 @@ mod tests {
 
     const HASH: &str = "$6$rounds=656000$abcdefgh$X1y2Z3aB4cD5eF6gH7iJ8kL9mN0oP1qR2sT3uV4wX5yZ6aB7cD8eF9gH0iJ1kL2mN3oP4qR5sT6uV7wX8yZ9aB0cD1eF2gH3";
 
-    /// here-doc 里允许出现的“无 =值”行：只有 PPPoE 清出厂 static wan 残留那三条。
+    /// here-doc 里允许出现的“无 =值”行：PPPoE 清出厂 static wan 残留那三条 + 禁 IPv6 删 ula_prefix。
     /// 列出来而不是“没值就放行”：否则将来误把一个拼错的行放进 here-doc 也会被放过。
-    const BARE_BATCH_LINES: [&str; 3] = [
+    const BARE_BATCH_LINES: [&str; 4] = [
+        "delete network.wan.ipaddr",
+        "delete network.wan.netmask",
+        "delete network.wan.gateway",
+        "delete network.globals.ula_prefix",
+    ];
+    /// PPPoE 段里必须跟 proto 同一个 batch 的清残留行（BARE_BATCH_LINES 里属于 pppoe 的子集）
+    const PPPOE_BARE_LINES: [&str; 3] = [
         "delete network.wan.ipaddr",
         "delete network.wan.netmask",
         "delete network.wan.gateway",
@@ -529,10 +548,28 @@ mod tests {
                 "lan_ip",
                 "pppoe",
                 "ipv6_off",
-                "wifi",
                 "root_password"
             ]
         );
+    }
+
+    /// 无线配置已下线：不管 spec 怎么填，脚本里**一个字都不能提到 wireless**。
+    /// 这条比"删掉那些用例"更有价值 —— 它是"后端确实不再注入无线"的可执行证据
+    /// （机型侧的 uci mock 在 tests/overlay_dash.rs 里仍然喂着两个 wifi-iface section）。
+    #[test]
+    fn script_never_touches_wireless_anymore() {
+        for spec in [
+            full_spec(),
+            BuildSpec::default(),
+            BuildSpec {
+                hostname: "ap-like-name".into(),
+                ..Default::default()
+            },
+        ] {
+            let s = render(&spec, Some(HASH)).script;
+            assert!(!s.contains("wireless"), "脚本里出现了 wireless 调用：{s}");
+            assert!(!s.to_lowercase().contains("wifi"), "脚本里出现了 wifi 字样：{s}");
+        }
     }
 
     #[test]
@@ -547,14 +584,14 @@ mod tests {
 
     #[test]
     fn user_secrets_go_through_shell_quoting_not_the_heredoc() {
-        // uci_set_line：路径段用双引号（wifi 要展开 $s），=值 用单引号，shell 会拼成一个 argv
+        // uci_set_line：路径段用双引号（枚举段要展开 $i/$s/$d），=值 用单引号，shell 会拼成一个 argv
         assert_eq!(
             uci_set_line("network.wan.password", "p$ss'w0rd`x"),
             r#"uci -q set "network.wan.password"'=p$ss'\''w0rd`x'"#
         );
         assert_eq!(
-            uci_set_line("wireless.$s.ssid", "a b#c;d"),
-            r#"uci -q set "wireless.$s.ssid"'=a b#c;d'"#
+            uci_set_line("network.$i.delegate", "0"),
+            r#"uci -q set "network.$i.delegate"'=0'"#
         );
         // 空值也合法（= 后为空），不会拼出半个引号
         assert_eq!(uci_set_line("x.y", ""), "uci -q set \"x.y\"'='");
@@ -577,7 +614,7 @@ mod tests {
 
     #[test]
     fn generated_heredocs_contain_no_raw_user_text() {
-        // golden 里三个 here-doc 只该有常量与已校验值；用户原文（PPPoE 账号口令、SSID、PSK）
+        // golden 里的 here-doc 只该有常量与已校验值；用户原文（PPPoE 账号与口令）
         // 必须出现在 here-doc 之外的 uci set 行上
         let spec = full_spec();
         let o = render(&spec, Some(HASH));
@@ -611,18 +648,16 @@ mod tests {
                 ),
             }
         }
-        for secret in [spec.pppoe.username.as_str(), "p$ss", "s3cr3t", "My AP"] {
+        for secret in [spec.pppoe.username.as_str(), "p$ss", "Adm$in"] {
             assert!(
                 inside.iter().all(|l| !l.contains(secret)),
                 "{secret} 不该出现在 here-doc 内"
             );
         }
-        // 用户名与口令、SSID 与密钥都各占一条 uci set
+        // 用户名与口令各占一条 uci set（不走 here-doc）
         for path in [
             "\"network.wan.username\"'=",
             "\"network.wan.password\"'=",
-            "\"wireless.$s.ssid\"'=",
-            "\"wireless.$s.key\"'=",
         ] {
             assert_eq!(o.script.matches(path).count(), 1, "应恰好一条 {path}");
         }
@@ -634,12 +669,14 @@ mod tests {
         let o = render(&BuildSpec::default(), None);
         for absent in [
             "pppoe",
-            "wifi",
             "sed -i",
             "hostname",
             "wan6",
             "ra=",
             "delete network.wan.ipaddr",
+            "ip6assign",
+            "ula_prefix",
+            "disable",
         ] {
             assert!(
                 !o.script.contains(absent),
@@ -650,8 +687,10 @@ mod tests {
         assert!(o.script.contains("set network.lan.ipaddr='192.168.1.1'"));
         assert_eq!(o.sections, vec!["lan_ip"]);
         assert!(o.warnings.is_empty());
-        // IPv6 勾上（默认）时不该出现任何 ipv6 语句
+        // 「保留 IPv6」是默认（ipv6: true）：不该出现任何禁 IPv6 语句 ——
+        // 「默认不碰官方配置」这条由这里守着
         assert!(!o.script.contains("dhcpv6"));
+        assert!(!o.sections.contains(&"ipv6_off"));
     }
 
     /// 真机 bug 回归（x86/64 刷完 ping 不通）：25.12 出厂 lan 是 `list ipaddr 'ip/24'`、
@@ -709,7 +748,7 @@ mod tests {
         let o = render(&full_spec(), Some(HASH));
         let body = here_doc_body(&o.script, "set network.wan.proto='pppoe'")
             .expect("PPPoE 那个 batch 段不见了");
-        for d in BARE_BATCH_LINES {
+        for d in PPPOE_BARE_LINES {
             assert!(body.contains(d), "{d} 应与 proto 同一个 batch：{body}");
         }
         // 只清点名的三项：dns 本次不动（没真测过写死 dns 的机型，不在本次范围）
@@ -717,20 +756,46 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_off_disables_proto_but_keeps_section() {
+    fn ipv6_off_keeps_wan6_section_and_writes_both_layers() {
         let s = BuildSpec {
             ipv6: false,
             ..Default::default()
         };
         let o = render(&s, None);
+        // 语义层：wan6 显式点名置 none（覆盖厂商把 wan6 写成 static 的机器），
+        // 出厂 ula_prefix 删掉（netifd 靠它在 br-lan 配 ULA 并按 /60 下发前缀）
         assert!(o.script.contains("set network.wan6.proto='none'"));
+        assert!(o.script.contains("delete network.globals.ula_prefix"));
         for forbidden in ["del network.wan6", "delete network.wan6"] {
             assert!(
                 !o.script.contains(forbidden),
                 "删 wan6 section 会让引用它的 firewall zone 报错：{forbidden}"
             );
         }
-        assert!(o.script.contains("set dhcp.lan.ra='disabled'"));
+        // interface 枚举：删 ip6assign、delegate=0；dhcpv6 形态的接口一律停用
+        assert!(o.script.contains(r#"uci -q delete "network.$i.ip6assign""#));
+        assert!(o.script.contains(r#"uci -q set "network.$i.delegate"'=0'"#));
+        assert!(o.script.contains(r#"uci -q set "network.$i.proto"'=none'"#));
+        // dhcp 枚举：机型可能有第二个段（br-guest 之类），不写死 lan
+        assert!(o.script.contains(r#"uci -q set "dhcp.$s.ra"'=disabled'"#));
+        assert!(o.script.contains(r#"uci -q set "dhcp.$s.dhcpv6"'=disabled'"#));
+        assert!(o.script.contains(r#"uci -q set "dhcp.$s.ndp"'=disabled'"#));
+        // 设备层：ipv6='0' 只有写在 device 段 netifd 才会把 disable_ipv6 写成 1；
+        // 连 link-local（fe80::）都不会有。interface 段上的 ipv6/disabled 是无效写法，不许回来。
+        assert!(o.script.contains(r#"uci -q set "network.$d.ipv6"'=0'"#));
+        for forbidden in ["network.lan.ipv6", "network.wan.ipv6", "network.wan6.disabled"] {
+            assert!(
+                !o.script.contains(forbidden),
+                "{forbidden} 是 interface 段上的无效写法（uci 收、netifd 不读）：\n{}",
+                o.script
+            );
+        }
+        // 不重启服务：脚本被 boot（START=10）source，network（START=20）还没读配置
+        assert!(
+            !o.script.contains("restart"),
+            "uci-defaults 里不该 restart 服务：\n{}",
+            o.script
+        );
     }
 
     #[test]
@@ -780,11 +845,10 @@ mod tests {
     fn secret_list_is_longest_first_and_skips_empty() {
         let mut s = full_spec();
         s.pppoe.password = "same".into();
-        s.wifi.key = "same-longer".into();
         let list = secrets(&s);
         assert_eq!(
             list,
-            vec!["same-longer", "Adm$in'Pw", "same"],
+            vec!["Adm$in'Pw", "same"],
             "长的必须排前面：{list:?}"
         );
         // 空值不进清单，否则脱敏会把整篇日志打花
@@ -803,44 +867,16 @@ mod tests {
         }
     }
 
+    /// PPPoE 且「保留 IPv6」要提醒一件事：wan6 默认绑 @wan，拨号后多半拿不到 IPv6 前缀。
+    /// （full_spec 关掉 IPv6，所以不报这一条 —— 只有 ipv6: true 时才有。）
     #[test]
-    fn wifi_warnings_and_encryption_shape() {
-        // 只 SSID → 开放网络 + encryption none
-        let s = BuildSpec {
-            wifi: crate::spec::Wifi {
-                ssid: "OpenNet".into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let o = render(&s, None);
-        assert!(
-            o.script.contains("\"wireless.$s.encryption\"'=none'"),
-            "开放网络要显式 encryption=none：{}",
-            o.script
-        );
-        assert!(
-            !o.script.contains("\"wireless.$s.key\""),
-            "没填密码就不该有设密钥的行：{}",
-            o.script
-        );
-        assert_eq!(
-            o.warnings,
-            vec![OverlayWarning::OpenWifi {
-                ssid: "OpenNet".into()
-            }]
-        );
+    fn pppoe_with_ipv6_is_the_only_overlay_warning_left() {
+        let base = full_spec();
+        assert_eq!(render(&base, Some(HASH)).warnings, Vec::<OverlayWarning>::new());
 
-        // SSID + 密码 → psk2；PPPoE + IPv6 同时开要有告警
         let mut s2 = full_spec();
         s2.ipv6 = true;
-        let o2 = render(&s2, Some(HASH));
-        assert!(
-            o2.script.contains("\"wireless.$s.encryption\"'=psk2'"),
-            "{}",
-            o2.script
-        );
-        assert_eq!(o2.warnings, vec![OverlayWarning::PppoeKeepsIpv6]);
+        assert_eq!(render(&s2, Some(HASH)).warnings, vec![OverlayWarning::PppoeKeepsIpv6]);
     }
 
     #[test]

@@ -192,7 +192,7 @@ pub fn from_repo_warnings(list: &[RepoWarning]) -> Vec<Warning> {
         .collect()
 }
 
-/// `overlay` 的告警映射（开放网络、PPPoE + IPv6 这类"配置层面"的提醒）。
+/// `overlay` 的告警映射（PPPoE + IPv6 这类"配置层面"的提醒）。
 pub fn from_overlay_warnings(list: &[crate::build::overlay::OverlayWarning]) -> Vec<Warning> {
     list.iter()
         .map(|w| match w {
@@ -203,18 +203,6 @@ pub fn from_overlay_warnings(list: &[crate::build::overlay::OverlayWarning]) -> 
                 "同时启用了 PPPoE 与 IPv6：wan6 默认绑在 @wan 上，拨号后很可能拿不到 IPv6 前缀（本期不做 IPv6 over PPPoE）".to_string(),
             )
             .with_hint("不打算折腾 IPv6 的话，取消勾选 IPv6 即可"),
-            crate::build::overlay::OverlayWarning::OpenWifi { ssid } => Warning::new(
-                "wifi_open_network",
-                Level::Warn,
-                "配置注入",
-                format!("SSID {ssid} 没填密码，将生成不加密的开放网络"),
-            ),
-            crate::build::overlay::OverlayWarning::WifiKeyWithoutSsid => Warning::new(
-                "wifi_key_without_ssid",
-                Level::Info,
-                "配置注入",
-                "只填了 WiFi 密码没填 SSID：只改密钥，保留机型原来的 SSID".to_string(),
-            ),
         })
         .collect()
 }
@@ -296,10 +284,8 @@ mod tests {
         assert!(mapped[1].message.contains("MB"), "{}", mapped[1].message);
         assert_eq!(mapped[3].level, Level::Info);
 
-        let o = from_overlay_warnings(&[OverlayWarning::PppoeKeepsIpv6, OverlayWarning::OpenWifi { ssid: "Cafe".into() }]);
+        let o = from_overlay_warnings(&[OverlayWarning::PppoeKeepsIpv6]);
         assert_eq!(o[0].code, "pppoe_with_ipv6");
-        assert_eq!(o[1].code, "wifi_open_network");
-        assert!(o[1].message.contains("Cafe"));
         // 空列表映射成空，不要凭空造一条
         assert!(from_repo_warnings(&[]).is_empty() && from_overlay_warnings(&[]).is_empty());
     }

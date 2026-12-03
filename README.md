@@ -1,11 +1,14 @@
 # ImmortalWrt 固件构建工具
 
 一个自托管的网页工具：选 ImmortalWrt 版本 → 定位机型 → 看出厂包 / 加官方包 / 加第三方预编译包 →
-填 PPPoE、LAN IP、root 口令、WiFi、主机名、IPv6 → 选**镜像格式**（引导 / ISO / 虚拟盘 / 文件系统，见「九」）→
+填 PPPoE、LAN IP、root 口令、主机名、保留/禁用 IPv6 → 选**镜像格式**（引导 / ISO / 虚拟盘 / 文件系统，见「九」）→
 一键构建固件 → 看进度与日志 → 按官方镜像清单下载产物。
 **默认一个容器搞定**：前端、后端、SQLite、构建引擎都在同一个镜像里，`make image` 就在**这个容器里**跑
-（`IWRT_BUILDER_MODE=local`，默认）。想让构建挪到另一台机器，设 `IWRT_BUILDER_MODE=ssh`，
-对端可以是另一台构建机的容器 —— 两条路都留着，见「二、构建环境」。
+（默认构建位置 =「本机」）。想让构建挪到另一台机器，打开页面右上角的**「设置」**，把构建位置切成
+「SSH 构建机」并填连接信息，对端可以是另一台构建机的容器 —— 两条路都留着，见「二、构建环境」。
+
+**可调项现在都在「设置」页**（并发、保留个数、缓存上限、自动刷新、SSH 连接），存在数据目录的 `app.db` 里，
+改完即时生效、重启不丢。`.env` 只剩三件事：下载源、监听地址、数据目录 —— 详见「一」。
 
 需求与决策的完整版在 [`docs/`](docs/)（`01` 需求、`02` 架构、`03` 数据源实测、`04` 注入方案、`05` 决策记录），
 接口契约在 [`docs/api.md`](docs/api.md)，施工与验收记录在 [`PLAN.md`](PLAN.md)。
@@ -16,10 +19,10 @@
 
 ```bash
 mkdir -p /mnt/user/appdata/iwrt-web-builder && chmod 777 /mnt/user/appdata/iwrt-web-builder
-docker compose up -d --build     # 默认 IWRT_BUILDER_MODE=local，一个变量都不用填也能构建
+docker compose up -d --build     # 默认构建位置=本机，一个变量都不用填也能构建
 ```
 
-`cp .env.example .env` 是可选的：本机模式下没有必填项（只有 `IWRT_BUILDER_MODE=ssh` 才需要填口令）。
+`cp .env.example .env` 是可选的：`.env` 里没有任何必填项（SSH 连接信息不在 `.env`，在「设置」页）。
 
 打开 <http://localhost:8080> 直接发起构建就行：每次构建的**第一个阶段就是构建环境体检**，
 它会查「能不能起命令、能不能出网、CA、架构、磁盘、`zstd`、`make`/`wget` 等工具、目录可写性、
@@ -33,7 +36,11 @@ curl -s localhost:8080/api/env-check | jq .   # 永远返回 200，没通过是 
 本机模式下缺工具**不会**在运行中的容器里现装（现装的东西重建容器就没了），
 而是报 `zstd_missing_in_image` 这类错误并让你重建镜像。
 
-改配置：只改 `.env`，然后 `docker compose up -d`（不用 `--build`）。
+改配置分两个地方：**可调项（并发、保留个数、缓存上限、自动刷新、SSH 连接）在页面右上角的「设置」**，
+保存即生效、不用重启也不用 `docker compose up`；`.env` 只剩"启动前才能定"的三件事
+（`IWRT_DOWNLOAD_BASE` 下载源、`IWRT_LISTEN` 监听、`IWRT_DATA_DIR` 数据目录）与两个 compose 变量，
+这些才需要改完 `docker compose up -d`（不用 `--build`）。
+`.env` 里写别的老键不会坏，但会被逐条 warn 后忽略（见「升级与回滚」）。
 
 ### 宿主机相关的两项放在 `.env`，不要改 compose
 
@@ -114,27 +121,34 @@ git pull && docker compose up -d --build    # data/ 不动
 数据库迁移在启动时自动向前跑，**没有自动回滚通道**。要回退版本，先备份 `data/` 再退
 （新版建的表不会删，旧版通常也能起，但别赌）。
 
-**0.1.0 → 0.2.0 这三处变化值得知道**：
+**0.1.0 → 0.2.0 这几处变化值得知道**：
 
-1. 默认构建位置从"另一台 SSH 构建机"变成"本容器"。要维持旧行为，在 `.env` 里写
-   `IWRT_BUILDER_MODE=ssh` 并填 `IWRT_SSH_PASSWORD`，其余照旧，远端构建机不用动。
-2. `IWRT_SSH_WORKDIR` 改名 `IWRT_WORKDIR`（本机/远程共用）。**旧名仍然认**，只是启动时打一条 warn；
-   不认旧名的话，升级后构建会默默换到一个空目录，第一反应会是"工具链缓存怎么没了"。
-3. compose 不再因为缺 `IWRT_SSH_PASSWORD` 拒绝启动（本机模式不需要它）。缺口令改由程序按模式判断：
-   `IWRT_BUILDER_MODE=ssh` 且口令为空时照常启动，但日志里有一条明确的 error。
+1. 默认构建位置从"另一台 SSH 构建机"变成"本容器"。要维持旧行为，打开「设置」把构建位置切成
+   「SSH 构建机」，填上构建机的地址、账号、口令，远端构建机本身不用动。
+2. **可调项整体搬家到「设置」页**（存在数据目录的 `app.db`）。`.env` 里这些键不再读取，启动时会逐个
+   warn 后忽略：`IWRT_BUILDER_MODE`、`IWRT_SSH_HOST/PORT/USER/PASSWORD/CONNECT_TIMEOUT`、
+   `IWRT_WORKDIR`、`IWRT_IB_CACHE_DIR`、`IWRT_SSH_WORKDIR`（旧名）、`IWRT_BUILD_JOBS`、`IWRT_AUTO_REFRESH`、
+   `IWRT_REFRESH_INTERVAL_HOURS`、`IWRT_SNAPSHOT_TTL_HOURS`、`IWRT_KEEP_BUILD_ARTIFACTS`、
+   `IWRT_IB_MAX_GB`、`IWRT_REPO_CACHE_MAX_GB`。**旧值不会自动搬进库**：升级后一律回到代码默认，
+   原来调过什么就去设置页重新填什么。工作目录与工具链缓存也不再指来指去，固定派生自数据目录：
+   `<IWRT_DATA_DIR>/builder` 与 `<IWRT_DATA_DIR>/ib_cache`。升级前把旧目录挪过去，缓存才不会"看起来没了"
+   （启动日志会提示旧缓存在哪、怎么挪）。
+3. SSH 口令**明文存在 `app.db`**（界面上写明了这一点），不再进 `.env`、进程环境或命令行；
+   compose 也彻底不再因为缺口令拒绝启动。备份 `data/` 从此等于备份构建机口令，见「五」。
+   升级后若还想要旧行为（构建在远端跑），到设置页填一次连接信息即可，之后用「测试连接」按钮验证。
 4. 数据目录会明显变大：工具链缓存与每次构建的工作区都在里面（见「五」）。
 5. compose 里默认打开了 `user: "99:100"`。原来以 1000:100 跑过的话，数据目录要 `chown -R 99:100`，
    否则构建会在体检阶段报 `workdir_not_writable`（见「一」末尾）。
 
 ## 二、构建环境（默认就是本容器）
 
-### 2.1 `IWRT_BUILDER_MODE=local`（默认）：`make image` 就在这个容器里跑
+### 2.1 构建位置 =「本机」（默认）：`make image` 就在这个容器里跑
 
 不额外起构建机、不需要口令、也没有 SSH。要求只有三条：
 
 | 要求 | 为什么，不满足时你会看到什么 |
 |---|---|
-| **宿主是 x86_64** | 官方只发 x86_64 的 ImageBuilder（里面的工具链是 x86_64 可执行文件）。ARM 机器 / ARM 版 Unraid 上跑不了本机模式：体检会报 `wrong_arch`，修法就是换 x86_64 机器或改用 `IWRT_BUILDER_MODE=ssh` 指到一台 x86_64 机器。注意这与**目标固件**的架构无关（给路由器编 arm64 固件照样在这台 x86_64 上跑） |
+| **宿主是 x86_64** | 官方只发 x86_64 的 ImageBuilder（里面的工具链是 x86_64 可执行文件）。ARM 机器 / ARM 版 Unraid 上跑不了本机模式：体检会报 `wrong_arch`，修法就是换 x86_64 机器，或在「设置」页把构建位置切到「SSH 构建机」指到一台 x86_64 机器。注意这与**目标固件**的架构无关（给路由器编 arm64 固件照样在这台 x86_64 上跑） |
 | **容器能出网**（访问 `IWRT_DOWNLOAD_BASE`） | 工具链与包索引都是在构建执行处下载的，本工具不中转。体检那一项叫「本容器能访问官方下载站」，失败时错误里带 curl 退出码：6 DNS、60 证书、28 超时 |
 | **磁盘可用 ≥ 10 GB**（数据目录所在分区） | 一个 ImageBuilder 组合解压后约 1.4 GB，`make image` 中途再吃约 1 GB。体检阈值：`<5 GB` 直接 error、`5~10 GB` 警告；真跑满的表现是构建中途 `No space left on device` 并留下半个产物 |
 
@@ -163,19 +177,24 @@ git pull && docker compose up -d --build    # data/ 不动
 > 有一条依赖风险现在还没被覆盖：**部分路由器机型**会在 ImageBuilder 里编 `.dts`，用到
 > `scripts/dtc/dtc`，而实测 x86/64 的包里没有 host `dtc`。撞上时会在 `make image` 里报
 > `dtc: command not found`，那时只需补一个 Debian 包 `device-tree-compiler`（约 200 KB），
-> 不需要整套 gcc；在补之前可以用 `IWRT_BUILDER_MODE=ssh` 走现成的构建机。见 `内部决策记录 05`「单镜像自带构建能力」第 3 条。
+> 不需要整套 gcc；在补之前可以在「设置」页切到「SSH 构建机」走现成的构建机。见 `内部决策记录 05`「单镜像自带构建能力」第 3 条。
 
-### 2.2 `IWRT_BUILDER_MODE=ssh`：想把构建挪到另一台机器时用
+### 2.2 「设置 → 构建位置 = SSH 构建机」：想把构建挪到另一台机器时用
 
-```bash
-# .env
-IWRT_BUILDER_MODE=ssh
-IWRT_SSH_HOST=builder.example
-IWRT_SSH_PORT=2223
-IWRT_SSH_USER=builder
-IWRT_SSH_PASSWORD=...        # 这一项在 ssh 模式下才必填
-IWRT_WORKDIR=/opt/wrtbuilder # 留空的话 ssh 模式默认就是它
-```
+打开页面右上角「设置」，在「构建位置」选「SSH 构建机」，填：
+
+| 字段 | 例子 | 说明 |
+|---|---|---|
+| 主机 / 端口 | `builder.example` : `2223` | 构建机的 SSH 地址（另一仓库 另一台构建机的容器的默认端口是 2223） |
+| 账号 / 口令 | `builder` / （你的口令） | 口令**明文存**在数据目录的 `app.db`（界面上写明了）；备份 `data/` 从此等于备份口令 |
+| 连接超时 | 15 s | 握手超过这个值就报 `ssh_timeout` 并给出排查建议 |
+
+填完先点**「测试连接」**：它拿表单里当前填的值（口令留空 = 用已存的）真连一次并分类报错，
+不用先保存、也不会发起构建。保存后所有后续构建走这台机器；切回「本机」即时生效。
+
+**ssh 模式下构建机会用到 `<数据目录>/builder` 与 `<数据目录>/ib_cache` 这两个路径 —— 但它们要在
+构建机上预先建好**（路径按构建机自己的文件系统解释）。没建的话体检会报
+`workdir_not_writable` / `ib_cache_not_writable`，错误里直接附可复制的 `mkdir -p ... && chown -R ...` 命令。
 
 对端可以是另一台构建机的容器（Ubuntu 22.04、SSH 2223、账号 `builder`
 UID 99/GID 100、`NOPASSWD:ALL`、`/opt` 持久化）。它故意不写进本仓库 compose 的 `depends_on`：
@@ -188,8 +207,22 @@ UID 99/GID 100、`NOPASSWD:ALL`、`/opt` 持久化）。它故意不写进本仓
 
 ### 2.3 `ib/` 缓存怎么回收（两种模式一样）
 
-`ib/` 按「版本+target+subtarget 组合」复用，总量超 `IWRT_IB_MAX_GB`（默认 20 GB ≈ 8 个组合）
+`ib/` 按「版本+target+subtarget 组合」复用，总量超设置页的「ImageBuilder 缓存上限」（默认 20 GB ≈ 8 个组合）
 按最近最少使用删**整个组合目录**（目录名就是组合，能一眼看出删了哪个）。
+
+这个组合缓存**不含机型（profile）**，所以同子目标下不机型共用一份工具链 —— 里面有四样东子会跳到下一次构建：
+
+| 东西 | 下一次构建怎么处理 |
+|---|---|
+| `.config`（镜像格式 10 个开关 + 根分区大小） | 不拿上一轮改过的当基线：解压时另存了一份**官方原件**（`ib/<组合>/.iwrt-ib-config.orig`），每次都从它重写。你手改过 `<IB>/.config` 会被丢弃，日志里报 `image_config_restored` |
+| `packages/`（ImageBuilder 自己的本地包源） | 第三方包只在这一轮存在；开头与收尾各清一次（按解压时存下的官方名单 `ib/<组合>/.iwrt-ib-packages` 比），所以上一轮被 kill 留下的包不会默默装进下一轮的固件 |
+| `build_dir/target-*/root-*`（半截 rootfs） | 开头删掉。不删的话，被 kill 那一轮留下的 `lib/apk/db` 会让下一次 `make image` 挂在 `rm: cannot remove ...: Directory not empty` |
+| `build_dir/target-*/linux-*` 与 `dl/` | **故意留着复用**（这就是热构建 40–50 s、冷构建 200 s+ 的差别），也是 libc/kernel 包文件所在地，清缓存时不碰 |
+
+第三方包的**下载**也复用：存在 `<数据目录>/builder/repo-cache/`（上限在设置页，默认 2 GB，
+按最久未用清）。默认不重下，构建日志会写出复用了哪一天、哪个 `sha256` 的文件；
+**后端不会发现源上内容换了**（不发 HEAD、不比 Last-Modified），要重下就在「5. 第三方包」卡片
+最上方勾一次「本次全部重新下载」（只影响本次，新文件仍写回缓存）。
 
 ## 三、换内网镜像源
 
@@ -231,10 +264,10 @@ IWRT_DOWNLOAD_BASE=https://mirror.example.internal/immortalwrt
 cd frontend && npm ci && npm run build && cd ..   # 必须先有 frontend/dist
 cargo build --release --locked
 ./target/release/iwrt-builder        # 默认监听 0.0.0.0:8080，数据 ./data，构建就在本机跑
-# 想让构建走另一台机器才需要：IWRT_BUILDER_MODE=ssh IWRT_SSH_PASSWORD='***' ./target/release/iwrt-builder
+# 想让构建走另一台机器：起服务后打开「设置」页切构建位置，没有任何 SSH 环境变量可设
 ```
 
-直接跑二进制时 `IWRT_WORKDIR` 默认是 `./data/builder`（跟着 `IWRT_DATA_DIR` 走），
+直接跑二进制时工作目录固定是 `./data/builder`（跟着 `IWRT_DATA_DIR` 走；工具链缓存在 `./data/ib_cache`），
 本机模式要求**这台机器**是 x86_64 并且装了上面那张表里的命令 —— 桌面 Ubuntu/Debian 通常已经有大半，
 缺什么体检会逐条列出来（本机模式不会替你 `apt-get`）。
 
@@ -243,7 +276,8 @@ cargo build --release --locked
 不拦的话你会得到一个构建成功、打开却全 404 的二进制。
 
 > **`.env` 只有 docker compose 读**，二进制自己不读它（没有 dotenv 那套机制）。
-> 直接跑二进制要么 `export` 这些变量，要么 `set -a; . ./.env; set +a` 再启动。
+> 直接跑二进制要么 `export` 那几个剩余的变量（`IWRT_LISTEN` / `IWRT_DATA_DIR` / `IWRT_DOWNLOAD_BASE`），
+> 要么 `set -a; . ./.env; set +a` 再启动。其余可调项不在环境变量里，在「设置」页（存 `app.db`）。
 > 疏忽了会看到两种现象：改了 `.env` 却"没生效"；或者照 `.env.example` 里的 `IWRT_DATA_DIR=/data`
 > 在宿主机上直接跑，程序启动就报数据库打不开（`/data` 是容器里的路径）。
 
@@ -254,18 +288,22 @@ cargo build --release --locked
 
 | 位置 | 内容 |
 |---|---|
-| `data/app.db` | 版本/机型/包索引缓存、配方、构建历史、日志事件 |
-| `data/builds/<id>/` | 该次构建的产物文件（只留最近 `IWRT_KEEP_BUILD_ARTIFACTS`=10 个有产物的构建；更早的记录、日志与 sha256 仍在） |
-| `IWRT_WORKDIR/ib/`（默认 `data/builder/ib`，容器里是 `/data/builder/ib`） | ImageBuilder 工具链缓存：每个「版本+target+subtarget」组合解压后约 **1.4 GB**。可删，下次重新下载；总量超 `IWRT_IB_MAX_GB` 会按最久未用删整组合 |
-| `IWRT_WORKDIR/builds/<id>/` | 构建中间目录（含 ImageBuilder 的 `build_dir`，再吃约 1 GB），**每次构建结束（成败都算）会自动删**；服务被杀时留下的残留会在下一次构建结束时清掉 |
+| `data/app.db` | 版本/机型/包索引缓存、配方、构建历史、日志事件，**以及「设置」页的全部内容（含 SSH 口令，明文）** |
+| `data/builds/<id>/` | 该次构建的产物文件（只留最近 10 个有产物的构建 —— 个数在设置页改；更早的记录、日志与 sha256 仍在） |
+| `data/ib_cache/`（容器里是 `/data/ib_cache`） | ImageBuilder 工具链缓存：每个「版本+target+subtarget」组合解压后约 **1.4 GB**。可删，下次重新下载；总量超设置页的上限（默认 20 GB）会按最久未用删整组合 |
+| `data/builder/builds/<id>/` | 构建中间目录（含 ImageBuilder 的 `build_dir`，再吃约 1 GB），**每次构建结束（成败都算）会自动删**；服务被杀时留下的残留会在下一次构建开始时清掉 |
+| `data/builder/repo-cache/` | 第三方包下载缓存（按 URL 存文件 + `.meta` 记 sha256/大小/时间）。超设置页的上限（默认 2 GB）按最久未用清；整目录可删，只是下次多下一次 |
 
 > **⚠ 本机模式下这个卷会长得很快**：默认落点 `/data` 是 bind mount 出去的宿主机目录，
 > 一次 x86/64 构建从下载到打包会产生几十万个小文件、峰值几个 GB。
-> 体检的磁盘项与 `IWRT_IB_MAX_GB` 就是为这个加的；如果那块盘小或慢，
-> 要么把 `IWRT_WORKDIR` 指到别的盘（`IWRT_WORKDIR=/mnt/fast/builder`），要么退回 `IWRT_BUILDER_MODE=ssh`。
+> 体检的磁盘项与设置页的缓存上限就是为这个加的；如果那块盘小或慢，
+> 只能换 `IWRT_DATA_DIR` 整搬家到别的盘（`.env` 改 + 卷挂载同步改，两者必须一起改，
+> 只改一边会看到程序在新路径建出一个全新空库），或者到设置页把构建位置切到「SSH 构建机」，让构建产物落在那台机器上。
 
-备份只需要 `data/`（想省事就整目录备；`builder/` 那部分删了只是下次重下工具链，不必备）。
-口令从来不入库（配方里也不存），所以备份里没有敏感口令。
+备份只需要 `data/`（想省事就整目录备；`builder/` 与 `ib_cache/` 那部分删了只是下次重下工具链，不必备）。
+**从本版本起备份 `app.db` 等于备份构建机口令**：SSH 口令按设计明文存在设置表里（换取的是
+"重启不丢、不经过 `.env` 与进程环境"，见 `内部决策记录 05`）。备份介质要按"里面有口令"的级别对待；
+配方里的 PPPoE/WiFi/root 口令依旧不入库（只在单次构建期间驻留内存）。
 
 ## 六、排障
 
@@ -287,21 +325,23 @@ cargo build --release --locked
 | up 报 `Bind for 0.0.0.0:8080 failed: port is already allocated` | 宿主机 8080 已被占（Unraid 自己的 Web UI 默认就是 8080） | `.env` 里 `IWRT_WEB_PORT=8081`，再 `docker compose up -d` |
 | 体检 `local_exec_failed`（本机模式） | 容器里连 `/bin/sh -c` 都起不来：镜像被换过、或进程数被限制 | `docker exec <容器> sh -c 'echo ok'` 先确认；再看 `docker stats` / 宿主机 dmesg |
 | 体检 `zstd_missing_in_image` / `tools` 一项报缺命令（本机模式） | 运行镜像少了构建依赖（不该在运行时 apt 装） | 按 `fix` 里那条 `apt-get install -y …` 改 Dockerfile 并重建镜像；重建后镜像自检会替你把关 |
-| 体检 `wrong_arch` | 这台机器不是 x86_64，而官方只有 x86_64 的 ImageBuilder | 换 x86_64 机器，或 `IWRT_BUILDER_MODE=ssh` 指到一台 x86_64 构建机 |
-| 构建中途整个容器消失、页面 502，重启后这条构建是 `interrupted` | `-j$(nproc)` 读的是**宿主机**核数，容器被打进 OOM | `.env` 里 `IWRT_BUILD_JOBS=2`（或 4）再 `docker compose up -d`；要给硬上限就放开 compose 里注释掉的 `mem_limit`/`cpus` |
+| 体检 `wrong_arch` | 这台机器不是 x86_64，而官方只有 x86_64 的 ImageBuilder | 换 x86_64 机器，或在「设置」页把构建位置切到「SSH 构建机」指到一台 x86_64 构建机 |
+| 构建中途整个容器消失、页面 502，重启后这条构建是 `interrupted` | `-j$(nproc)` 读的是**宿主机**核数，容器被打进 OOM | 「设置」页把「构建并发」从空（=按 nproc）改成 2（或 4）：保存即生效（从下一条构建起），不用 `docker compose up -d`；要给硬上限就放开 compose 里注释掉的 `mem_limit`/`cpus` |
 | `make image` 里出现 `WARNING: updating …packages.adb: unexpected end of file`，紧接着一大片 `(no such package)`（连机型出厂包 `uci`/`busybox`/`procd` 都在里面） | 先分清两种：**①** 上面还有 `wget: WGETRC points to … Permission denied` + `ERROR: wget: exited with error 1` → 是我们自己的 wgetrc 权限问题（0.2.0 已修：这个文件必须 0644，因为 IB 里 apk 的取包助手跑在 fakeroot 里，那个状态的 wget 读不动 0600）；**②** 没有 wget 那两句 → 才是链路/上游 | ①：看日志里 `wgetrc 就位：-rw-r--r--… | euid=…` 那行的权限位。②：日志里 `repo_probe` 那几行是分流依据 —— **200 + 正常大小** → 地址没问题（代理/透明网关/MTU/IPv6 方向）；**000 / 超时 / 大小不对** → 链路或上游，`docker exec <容器> curl -v <那个 .adb 地址>` 往下查。构建本身已会自动重试（10 s、必要时再 30 s） |
 | 体检 `ssh_connect_failed`（仅 ssh 模式） | 端口/防火墙/构建机没起 | 宿主机 `nc -vz builder.example 2223` |
-| 体检 `ssh_auth_failed`（仅 ssh 模式） | 口令不对；**构建机容器重建后口令会回到它 compose 的 `.env` 值** | 重填 `IWRT_SSH_PASSWORD` |
-| 启动日志有 warn「IWRT_SSH_WORKDIR 已改名 IWRT_WORKDIR」 | 0.2.0 改了名，旧名仍然认 | 在 `.env` 里改成 `IWRT_WORKDIR`，不改也能跑 |
-| 工具链阶段失败：`mkdir: cannot create directory '/opt/wrtbuilder/ib': Permission denied` | 旧 `.env` 里留着**远程构建机的路径**（`IWRT_IB_CACHE_DIR` / `IWRT_SSH_WORKDIR`），而本机模式的容器只把数据目录挂成 `/data` | 把 `.env` 里这几行注释掉或改到 `/data` 下面（默认 `<数据目录>/builder`、`<数据目录>/builder/ib`），再 `docker compose up -d`。体检现在会单独报 `ib_cache_not_writable`，不用等构建跑到工具链 |
+| 体检 `ssh_auth_failed`（仅 ssh 模式） | 口令不对；**构建机容器重建后口令会回到它 compose 的 `.env` 值** | 到「设置」页重填口令（填完点「测试连接」验证再保存）；页面「设置 → SSH 连接 → 测试连接」也能提前复现这个错 |
+| 启动日志一开头一串 warn「`IWRT_XXX` 不再是环境变量」 | 旧 `.env` 里还留着已搬家的键（构建位置 / SSH / 工作目录 / 并发 / 缓存上限等） | 这些键**现在一律不读取**（warn 后忽略），照日志提示从 `.env` 删掉即可；原来调过的值去「设置」页重填 |
+| 升级后"工具链缓存怎么没了"（每次构建都重新下载工具链） | 缓存目录改成了从数据目录派生的 `<数据目录>/ib_cache`，旧位置（例如 `.env` 曾指的 `/opt/wrtbuilder/ib`）还在原地成了孤儿 | 启动日志会打一条 info 说明旧缓存在哪；`mv 旧目录 <数据目录>/ib_cache` 一次即可（不挪也只是下次重下工具链，不影响正确性） |
 | 工具链阶段失败 | 构建执行处不能出网 / 证书 | 看错误里的 curl 退出码：6 DNS、60 证书、超时 网络 |
 | 工具链下载跑到一半报 `toolchain_failed`（curl 56 / 28） | 链路慢或被中断（实测过 47.9 MB 以 17 KB/s 爬、最后断在 17%） | 直接重跑：会从 `.part` 断点接着下，不会从 0 开始（一次构建内也会自动续传重试 3 轮） |
 | `packages_unresolvable` | 装包时 apk/opkg 解不出依赖。多数是官方 `snapshots` 两侧包索引不同期，**不是包名写错、也不是网络问题** | 见下面「构建失败怎么读」；重跑不会变好，等官方重建索引或改用一个正式版本 |
 | `packages_conflict` | 包**互斥**：日志里是 `ERROR: unable to select packages:` + `conflicts:` 行。典型是第三方归档里同时放了两个都提供同一虚拟包的实现（实测 nikki 归档里的 `mihomo-alpha` 与 `mihomo-meta`） | 在那条第三方包的「包名」里只留一个（多个用空格或逗号分隔）；没选中的包仍会留在本地仓库里，当依赖用时才会被挑走。重跑不会变好 |
 | 提交时 400：`bad_url_shape` / `unsupported_suffix` | 第三方包地址不是“一个文件”（填了目录页、GitHub 发布页，或后缀不支持） | 要文件直链：GitHub 在 Releases 的 Assets 里右键复制链接（带 `/releases/download/`） |
 | 提交时 400：`invalid_package_name` | 第三方包的「包名」里填了不是包名的东西（写了文件名 `nikki-2026.10.10-r1.apk`、中文、全角标点以外的怪字符） | 填包名而不是文件名（`nikki`）；多个用空格或逗号分隔。拦在提交时是为了不让你自跑一趟（下载几十 MB + 跑 make 才知道拼错） |
-| `make image` 失败，日志一行 `bash: line 1: *1024*1024: syntax error`，挂在 `root.ext4` | 勾了 ext4，但这个机型（典型是路由器机型）的 `.config` 没有分区大小符号 | 工具已在块内自动补 256 MB（日志有说明），正常不该再见到这条；真见到说明补值没生效，看日志里「ext4 需要分区大小」那行在不在，再把 `<IB>/.config` 里的 `CONFIG_TARGET_ROOTFS_PARTSIZE=` 行贴进 issue（机制见 `内部设计记录 04` §9.3） |
-| `image_format_tool_missing` | 第 6 步勾了 qcow2/vdi/vmdk/vhdx 或 ISO，但构建机缺 `qemu-img` / `mkisofs` 一族工具（系统 PATH 和 IB 包内 host/bin 都探过了） | 按报错里的修法装（`apt-get install qemu-utils genisoimage`）；或在第 6 步把对应格式关掉。这是**装包之前**的预检，不修就只能换选择 |
+| `make image` 失败，日志一行 `bash: line 1: *1024*1024: syntax error`，挂在 `root.ext4` | 勾了 ext4，但这个机型（典型是路由器机型）的 `.config` 没有分区大小符号 | 第 7 步「根分区大小」关了覆盖且机型又没这一行时，工具会补默认 300 MiB（日志写「补默认值 300 MiB」），正常不该再见到这条；真见到就把日志里那一行和 `<IB>/.config` 里的 `CONFIG_TARGET_ROOTFS_PARTSIZE=` 行贴进 issue（机制见 `内部设计记录 04` §9.3） |
+| 出的 ext4 / 虚拟盘里的可装包空间太小（`make_ext4fs … out of space?`），或反过来产物大得下载不动 | 第 7 步「根分区大小」填的值不合适 | 页面第 7 步下面那个数字框改一下（160–8192 MiB，默认 300）；想完全照官方尺寸就别动它并把「开覆盖」关掉。历史页「根分区大小」显示的是那次构建**回读 `.config` 后**的生效值，可直接核对（见 README §九） |
+| 提交被拒：`[rootfs_partsize_range] image_formats.target_rootfs_partsizes` | 根分区大小填到 160–8192 之外（含清空输入框 —— 清空按 0 处理） | 填回区间内的整数，或关掉「开覆盖」沿随机型默认；为什么必须有下限见 README §九 |
+| `image_format_tool_missing` | 第 7 步勾了 qcow2/vdi/vmdk/vhdx 或 ISO，但构建机缺 `qemu-img` / `mkisofs` 一族工具（系统 PATH 和 IB 包内 host/bin 都探过了） | 按报错里的修法装（`apt-get install qemu-utils genisoimage`）；或在第 7 步把对应格式关掉。这是**装包之前**的预检，不修就只能换选择 |
 | 第三方包阶段 `repo_package_not_found` | 「包名」里填的名字在这个归档里找不到 | `err_text` 会把**扫到的全部包名**列出来，照着拄（名字来自包自己的元数据或文件名，与文件名前缀未必一样） |
 | **刷完 LAN ping 不通、LuCI 打不开**（25.12.x 固件，本次修复前的构建） | 25.12 出厂 lan 是 `list ipaddr 'ip/24'`（没 `option netmask`），旧脚本一行 `uci set network.lan.ipaddr=…` 把 list 打平成单值 option，/24 跟着没，netifd 就按 **/32** 配 → br-lan 没有子网路由 | 先自查：`ip -4 addr show br-lan` 看是不是 `/32`（或是 `uci show network.lan` 里既没 `netmask` 也没 `/前缀`）。能串口/SSH 就手救：`uci set network.lan.netmask='255.255.255.0' && uci commit network && /etc/init.d/network restart`（LuCI 里子网掩码为空是同一原因）。根治：用现在的版本重新构建再刷 |
 | 填了 LAN IP，刷完设备上还是上级 DHCP 给的地址（本次修复前的构建） | 机型 lan 出厂是 `dhcp`，旧脚本只写地址没置 `proto='static'`，地址根本没生效 | 现在填了 LAN IP 会一并置 `static`（代价：这类机型刷完 LAN 口变成你填的静态网段，接 LAN 的设备要跟着改网段）；旧固件上手救：`uci set network.lan.proto='static' && uci commit network && /etc/init.d/network restart` |
@@ -379,36 +419,79 @@ ERROR: unable to select packages:
 
 - **单用户、没有登录**。任何人能访问 8080 就能下发构建、下载你的固件。只放在可信内网，
   不要映射到公网，也不要放到公司 VPN 之外的反代后面。
-- 构建机口令只从 `IWRT_SSH_PASSWORD` 进进程，且**只在 `IWRT_BUILDER_MODE=ssh` 时才需要**；
-  数据库、日志、SSE 里都会打码（实测三类口令在 `app.db`、事件表、日志与 SSE 落盘里命中 0）。
+- **SSH 构建机口令明文存在 `data/app.db` 的设置表里**（这是拍板的取舍：换来的是"重启不丢、
+  不进 `.env` / 进程环境 / 命令行 / git 历史"；界面与本文都写明了）。**接口、日志与 SSE 从不回显它**
+  （GET 只给"已设置 + 掩码"；实测哨兵口令在服务日志、SSE 与构建事件表里命中 0），
+  **但拿到 `app.db` 文件的人能直接读到口令** —— 备份介质要按含密码级别保管。
+- **⚠ 本工具走明文 HTTP（没有 TLS、没有登录）。"口令明文入库"+"明文传输"两条加在一起，
+  意味着「仅限可信内网」不是建议而是前提**：不要把 8080 映射到公网，也不要经公司 VPN 之外的反代暴露；
+  同网段的任何机器都能看到你的构建口令 —— 这是当前设计的边界，不是一个可以打开的开关。
 - **本机模式的 root 口令**：在构建执行处 `openssl passwd -6 -stdin` 算成 crypt 哈希再进固件，
   明文只短暂存在于构建目录下一个 `0600` 的临时文件里（`write_text` 直接落目标路径，
   **不经 `/tmp`**，也不进命令行），构建结束连目录一起删。
   实测：`kill -9` 打断构建后，哨兵串在服务日志、`app.db`、事件表与 `/tmp` 里命中都是 0
   （`MODE=local scripts/smoke-restart.sh` 就是复查这条的）。
-- 配方**不存任何口令**（PPPoE 口令 / WiFi 密钥 / root 明文），套用配方后需要重填，页面上会提示。
+  （ssh 模式同样：三类构建秘密零命中；设置里的 SSH 口令是**唯一**按设计落库的秘密 —— smoke 脚本里
+  两类哨兵是分开的两个变量，别合并回去，否则"app.db 命中 0"这条会永远红。）
+- 配方**不存任何口令**（PPPoE 口令 / root 明文），套用配方后需要重填，页面上会提示。
 - 明文口令也不写进本地草稿（浏览器 `localStorage`）。
 
 ## 八、测试与验收入口
 
 | 命令 | 覆盖 |
 |---|---|
-| `cargo test -p iwrt-builder` | 全部单测与本地集成测试；真机测试（`*_ssh`）在没设 `IWRT_SSH_PASSWORD` 时自动跳过 |
+| `cargo test -p iwrt-builder` | 全部单测与本地集成测试；真机测试（`*_ssh`）在没设 `IWRT_SSH_PASSWORD` 时自动跳过 —— 这套 `IWRT_SSH_*` 只是**测试脚手架**的输入，服务端已经完全不读它们（连接信息只认设置页） |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 静态检查（必须全绿） |
 | `scripts/smoke-static.sh [二进制路径]` | 静态托管、缓存策略、SPA fallback、`/api` 未被吞 |
-| `scripts/smoke-restart.sh` | 构建中途 `kill -9` 后重启：`running` → `interrupted`、历史/日志/配方仍在、三类秘密零命中（不碰真 `data/`，用的是副本）。默认 `MODE=ssh`（对端换成哑 TCP 服务，不需要联网也不需要构建机）；`MODE=local scripts/smoke-restart.sh` 是真在本机跑一次构建再杀，额外多查两处：**构建工作目录**与 **`/tmp`** 里没有明文口令（需要 x86_64 + 出网 + 依赖齐） |
+| `scripts/smoke-restart.sh` | 构建中途 `kill -9` 后重启：`running` → `interrupted`、历史/日志/配方仍在、两类秘密零命中（不碰真 `data/`，用的是副本）。默认 `MODE=ssh`（对端换成哑 TCP 服务，不需要联网也不需要构建机）；`MODE=local scripts/smoke-restart.sh` 是真在本机跑一次构建再杀，额外多查两处：**构建工作目录**与 **`/tmp`** 里没有明文口令（需要 x86_64 + 出网 + 依赖齐） |
 | `scripts/check-lan-netmask-offline.sh` | 把生成的 uci-defaults 脚本**用固件自带的真 `uci` 落盘跑一遍**：4 种出厂 LAN 形态（25.12 /24、/22、lan=dhcp、24.10 /16）都必须留住掩码 + 2 种 wan 形态的 PPPoE 残留清理 + 1 条反向对照（旧写法必须显示为丢掩码）。需要一个 rootfs tar（默认指 probe 产物，`IWRT_ROOTFS_TAR=…` 可换），不联网、不进 CI。为什么要它：单测能证明“uci 收到什么参数”，证不了“落盘后文件变成什么” —— 真机那次 ping 不通就在这一层 |
-| `NODE_PATH=$(npm root -g) node frontend/e2e/11-e2e.mjs` | 浏览器端到端：选机型 → 加包 → 存/套配方 → 构建 → 下载。playwright 不必全局装：`IWRT_PLAYWRIGHT_DIR` 指向任何装有 playwright 的 `node_modules` 即可；默认驱动 `./target/debug/iwrt-builder`，换 `IWRT_SERVER_CMD` 可指任何二进制（例如 release 那份）；`E2E_BASE=http://127.0.0.1:8080` 就是走"二进制内嵌的前端"，不设则走 vite dev |
-| `IWRT_PLAYWRIGHT_DIR=… node frontend/e2e/12-image-formats.mjs` | 第 6 步「镜像格式」的浏览器端到端（**不跑真构建**）：面板位置、两组各至少一个的前后端双向硬拦、默认值、路由器机型提示、提交前摘要、草稿 reload 往返、**老配方没有该字段自动按默认补**、x86 二级门提示 |
+| `NODE_PATH=$(npm root -g) node frontend/e2e/11-e2e.mjs` | 浏览器端到端：选机型 → 选包（拆成两张卡：「3. 出厂软件包」`factory-package-card` / 「4. 定制软件包」`custom-package-card`）→ 存/套配方 → 网络配置 → 构建 → 下载；网络卡底部不再有「配置摘要」，「口令只显示 `***`」的断言挂在提交卡片的 `build-summary`。playwright 不必全局装：`IWRT_PLAYWRIGHT_DIR` 指向任何装有 playwright 的 `node_modules` 即可；默认驱动 `./target/debug/iwrt-builder`，换 `IWRT_SERVER_CMD` 可指任何二进制（例如 release 那份）；`E2E_BASE=http://127.0.0.1:8080` 就是走"二进制内嵌的前端"，不设则走 vite dev |
+| `IWRT_PLAYWRIGHT_DIR=… node frontend/e2e/12-image-formats.mjs` | 第 7 步「镜像格式」的浏览器端到端（**不跑真构建**）：面板位置、两组各至少一个的前后端双向硬拦、默认值、路由器机型提示、提交前摘要、**根分区大小三态（默认开 + 300 / 关覆盖只置灰输入框 / 只勾 ISO 时滑块与输入框都置灰 / 填 100 前后端同一 field+code 打回 / 送 `null` 不得 500）**、草稿 reload 往返（含「不覆盖」这一态）、**老配方没有该字段自动按默认补**、x86 二级门提示、**引导开关按机型置灰 + 强制（x86 两个 / loongarch64 只留 UEFI / armsr 全置灰；置灰的开关强行点不动、reload 后原值仍在；只勾 BIOS 送后端得 400）**、**根文件系统那一档按机型官方清单讲（`data-device-fs` 分别是 ath79=`squashfs`、rockchip=`ext4+squashfs`、loongarch64=`ext4+targz`；对应三种文案，根分区大小的提示跟着换）** |
 
+| `IWRT_PLAYWRIGHT_DIR=… node frontend/e2e/13-settings.mjs` | 「设置」页的浏览器端到端（**不跑真构建**，自带后端与 `data/` 副本）：视图切换、代码默认值与 `data_dir` 不上设置页、派生缓存路径展示、改并发即时生效、**PATCH 语义（只改一个字段不会动已存口令，sqlite 直查复核）**、口令不回显（placeholder 写明"留空 = 不修改"）、越界输入前端红字 + 保存置灰（范围来自后端 `limits`）、**测试连接对着哑 TCP 分类失败（`ssh_timeout` + 可执行修法，顺带证明超时参数生效）**、**构建在跑时设置锁定：表单置灰 + 绕过 UI 直接 PUT 吃 409 `build_running`**、重启后设置仍在（持久化于 `app.db`） |
 ---
 
-## 九、第 6 步「镜像格式」：能做什么、做不到什么
+## 九、第 7 步「镜像格式」：能做什么、做不到什么
 
 10 个开关会真的改写构建机上那份 ImageBuilder `.config`（机制与两个真机坑见 `内部设计记录 04` §9）。要点：
 
-- **开关写进去 ≠ 一定出产物**。最终由机型定义决定：x86/armsr 认引导与虚拟盘开关，路由器机型（ath79 这类）基本只认 squashfs。勾了机型不认的格式不报错，也不会出对应文件（日志里每个开关都有一行「本次生效」可查）。
-- **别在路由器机型上关 squashfs**：机型拼 sysupgrade 就用它。实测关掉后 make 照样正常跑完（不报错），但产物目录里一个固件都没有，构建会被产物检查拦成 `artifact_missing`。前端会提示，但不硬拦（arm/新平台确有非 squashfs 的机型）。
+- **开关写进去 ≠ 一定出产物**。最终由机型定义决定：x86 认引导与虚拟盘开关，armsr 只认虚拟盘开关（它的整盘镜像是无条件产的）。
+  根文件系统那一档（squashfs / ext4）**界面按这个机型官方到底出不出它来讲**，判据就是产物对账用的那份官方清单
+  （`GET /api/device` 的 `images[].filesystem`，面板上把它原样贴在提示里）：Rockchip / 树莓派 / sunxi / mvebu 这类是 squashfs
+  与 ext4 **两条并列**（ext4 就是它们常用的可写根分区），loongarch64 / mxs / starfive / stm32 官方**不出 squashfs**，
+  而 ath79 / ramips 里还有一批机型官方只列 `…-initramfs-kernel.bin`（工具不猜哪档能刷，只看产物区）。
+  勾了机型不认的格式不报错，也不会出对应文件（日志里每个开关都有一行「本次生效」可查）。
+- **引导两项按机型分，不再是一句「至少选一个」**（源码依据与实测见 `内部设计记录 04` §9.8）：
+  - x86：BIOS / UEFI 都门控整盘镜像、ISO 与虚拟盘 → 两个都不选会被打回；
+  - **loongarch64：只有 UEFI 有效**，它是该机型唯一的整盘镜像（`*-combined-efi.img(.gz)`）。只勾 BIOS 会在**提交时**被打回（`image_format_group_empty`）——不拦的话 make 退出码 0、构建“成功”，但产物里只剩不能引导的裸 rootfs（25.12.2 真机实测过这个坑）；
+  - armsr / 路由器：这两个开关**不改变产物**（armsr 的 `combined-efi` 走 `IMAGES-y` 无条件；路由器上 Kconfig 里就没这两项）→ 界面上置灰 + 标「本机型无效」，也不再要求至少选一个。置灰只是禁交互，**不会改你已存的勾选**（老配方里的值原样保留）；勾了空操作在日志里会发 `image_format_boot_noop_on_target`。
+- **关 squashfs 的后果看机型官方清单**（界面按清单讲，不硬拦）：官方只出 squashfs 的机型（ath79、ramips 这类）关掉它，
+  实测 make 照样正常跑完（不报错），但产物目录里一个固件都没有，会被产物检查拦成 `artifact_missing`；
+  官方两条并列的机型（Rockchip、树莓派、sunxi…）只留 ext4 仍有能刷的固件（实测：NanoPi-R4S 只勾 ext4，
+  产出 `…-ext4-sysupgrade.img.gz` 17,112,503 B 可下载，squashfs 那一条标「按你的选择未生成」，构建 `b20261202-224905-cb97bc`）；
+  官方压根不出 squashfs 的机型（loongarch64、starfive、mxs…）关不关它都不影响有没有固件。
 - 官方清单里有、你关了对应开关的条目 → 产物区写「按你的选择未生成」并点名开关，**不算构建失败**；官方清单没有、按你选的格式多出来的文件（实测 ath79 勾 targz 会多出 `…-rootfs.tar.gz`）→ 可下载并标注「官方清单没有此文件，本次按你选的格式生成」。
 - **虚拟盘未压缩名 ≠ 缺产**：官方清单列的是未压缩名（`ext4-combined-efi.qcow2`/`.vmdk`/`.vhdx`），但 x86 与 armsr 的 ext4 底盘虚拟盘实测是 **gzip 后才落盘**（只有 `.qcow2.gz` 等）。产物区把未压缩名那行标成「IB 把它 gzip 后才存，去下载同名 `.gz`」，不会误报成「没产出」，也不会多出一个来路不明的 `.gz`（见 `docs/api.md` §14）。
 - ISO/虚拟盘需要构建机装了 `qemu-img`/`mkisofs` 一族工具，缺了会在**下载工具链之前**拦下（`image_format_tool_missing`），不会先跑 4 分钟再挂在组镜像那一步。
+
+**根分区大小（`CONFIG_TARGET_ROOTFS_PARTSIZE`，单位 MiB，默认 300）**
+
+同一页下面还有一个数字框加一个「开覆盖」滑块，控制根文件系统分区的大小（`qcow2`/`vdi`/`vmdk`/`vhdx`/`squashfs`/`ext4`
+这六种格式会用到它）。三态，界面和后端一一对应：
+
+- **滑块开着 + 一个 160–8192 的整数** → 这次按这个尺寸出盘（机型自带那一行会被换掉，日志写「机型原值 X → 本次 Y」）。
+- **滑块关掉** → 完全沿随机型官方 `.config` 里的尺寸，那一行一个字节都不动（日志写「沿随机型默认」）。官方 ImageBuilder
+  这个值实测都是 300（25.12.2 的 x86-64 与 armsr/armv8 都是），但**源码自己 `make menuconfig` 编出来的 IB 是 160**，
+  被人手改过的 `ib/` 缓存也可能是别的值 —— 想照抄那份值就关掉滑块。
+- **只勾 ISO 和/或 tar.gz 归档** → 滑块与数字框都置灰：这两个格式压根不使用该参数（ISO 只有 `mkisofs -R -b …`，
+  归档是 `tar | gzip`），填了也无效，所以不让填。
+
+区间外（例如 100 或 20000）在**提交时**就被打回（`rootfs_partsize_range`），不会起构建。为什么必须有下限：填 0 会在
+构建期报 `ptgen: Invalid size in partition 1!`，报错完全不指向「填小了」；填负数更糟 —— 构建会**成功**，
+尺寸回绕成天文数字，要到虚拟机里才发现。上限之上不硬拦方向，只按上游区间拦：真机跑过 2048 MiB，产物尺寸完全按填的值长。
+另外它是**根分区**，跟内核分区 `CONFIG_TARGET_KERNEL_PARTSIZE`（`Disk full` 那类问题）是两个参数，本页不碰后者。
+
+这个值**谁真的去读**，界面分两句说（源码依据见 `内部设计记录 04` §9.9）：本次勾了 ext4 或虚拟盘 → 一定被读（通用脚本里
+`mkfs/ext4 -l $(ROOTFS_PARTSIZE)` 就用它，实测 ath79 缺这个符号又勾 ext4 会直接算术报错，工具会补 300）；
+只勾 squashfs 这类 → 看机型所在 target 的 image 规则引不引用它（Rockchip / 树莓派 / sunxi / mvebu / loongarch64 都引用，
+ath79 / ramips 不引用）。以前写成“非 x86/armsr 都没有这个符号”，会把 Rockchip、树莓派说反。

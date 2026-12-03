@@ -31,14 +31,21 @@ trap cleanup EXIT
 
 if [ -n "$BIN" ]; then
   note "启动 $BIN（端口 $PORT）"
-  # IWRT_AUTO_REFRESH=0：冒烟不碰外网，测的是托管本身
-  IWRT_AUTO_REFRESH=0 IWRT_LISTEN="127.0.0.1:$PORT" IWRT_DATA_DIR="$DATA_DIR" \
+  # 可调项已搬进设置页：env 里只剩监听与数据目录，auto_refresh 靠起服务后立刻播种
+  IWRT_LISTEN="127.0.0.1:$PORT" IWRT_DATA_DIR="$DATA_DIR" \
     nohup "$BIN" >"$TMP/server.log" 2>&1 &
   PID=$!
   for _ in $(seq 1 40); do
     curl -fsS -o /dev/null "$BASE/api/health" 2>/dev/null && break
     sleep 0.25
   done
+  # 冒烟不碰外网：关掉自动刷新（0.2.0 起它是 app.db 里的设置，不再是 env）。
+  # 常驻刷新循环每 60 s 现读一次这个开关，所以这里播种后 ≤60 s 起效；
+  # 启动头一瞬间的第一轮抓取可能已经开始，失败只留一条 warn，不影响托管测试的结论。
+  curl -s -X PUT "$BASE/api/settings" -H 'Content-Type: application/json' -d '{"auto_refresh": false}' \
+    | grep -q '"auto_refresh":false' \
+    && ok "已播种设置（auto_refresh=off，冒烟不会持续打官方站）" \
+    || bad "PUT /api/settings 播种失败：冒烟可能持续访问外网"
   grep -q "前端静态资源已就绪" "$TMP/server.log" \
     && ok "启动日志报告了内嵌前端：$(grep -o 'assets=[0-9]*' "$TMP/server.log" | head -1)" \
     || bad "启动日志里没有「前端静态资源已就绪」这一行"

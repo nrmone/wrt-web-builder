@@ -1,4 +1,4 @@
-import type { BuildsResponse } from '@/api/types'
+import type { BuildSummary, BuildsResponse } from '@/api/types'
 
 /**
  * 构建历史列表的显示规则（docs/api.md §12）。
@@ -29,16 +29,53 @@ export const WARNING_LABEL: Record<string, string> = {
   transient_retry: 'make image 撞到网络类报错，整条命令重跑了一次',
   residue_left: '收尾有残留（远端构建目录或上传的包）',
   first_boot_install: '第三方包走"首次开机安装"，构建期没验证过能装上',
-  wifi_open_network: 'WiFi 是开放网络（填了 SSID 但没密钥）',
-  // 第 6 步（镜像格式）新增的三种（docs/api.md §15）
+  // 第 7 步（镜像格式）新增的三种（docs/api.md §15）
   artifact_disabled_by_choice: '官方清单里的这个文件按你勾的镜像格式没生成 —— 预期结果，不是失败',
   artifact_not_in_official_list: '官方清单没有这个文件，是按你选的格式生成的，已放开下载（标注过来源）',
   artifact_compressed_variant: '官方清单列的是未压缩名，这次实际落盘的是同名 .gz —— 去产物列表找那一条下载，不算缺产',
   image_format_unexpected_value: 'ImageBuilder 的 .config 里这个开关的值不是 y（多半是缓存被手改过），按启用对待',
+  image_format_boot_noop_on_target: '这个引导开关在本机型上不门控产物（机型 Makefile 不读它或 Kconfig 里没这一项），勾了不会多产任何文件 —— 界面上已置灰',
+  // 缓存与残留（见 内部设计记录 04 §9.2）
+  image_config_restored: '那份 ImageBuilder 的 .config 与上次写回的不一致（手改或被别的工具改过），已按官方原件恢复，那份改动已丢弃',
+  ib_packages_not_purged: '缺官方包清单（老缓存），本次没清 <IB>/packages/ 里的残留包',
+  ib_purge_failed: '共享 ImageBuilder 缓存没清成（下一次可能看到上一轮残留的包或半截 rootfs）',
+  repo_cache_note: '第三方包下载缓存的一句话提醒（命中情况、写回失败、条目不可信等）',
+  repo_cache_pruned: '第三方包下载缓存超了上限，按 LRU 删了几个条目',
+  repo_cache_prune_failed: '第三方包缓存体积检查没跑成（磁盘可能继续涨）',
+  repo_cache_failed: '第三方包下载缓存目录不可用',
 }
 
 export function warningLabel(code: string): string {
+  // 老构建里的 `wifi_open_network` / `wifi_key_without_ssid` 已不在表里（无线配置下线）：
+  // badge 仍在、文案退化成下面这句，原文没丢 —— 它就在构建日志那一行里。
   return WARNING_LABEL[code] ?? '见构建日志里的这条告警'
+}
+
+/** 那次构建的第三方包下载缓存情况（缓存默认复用，不勾开关时后端不比对上游内容） */
+export function thirdpartyCacheText(s: BuildSummary | null | undefined, sources: number): string {
+  if (sources === 0) return '无第三方包'
+  if (!s || s.thirdparty_from_cache === undefined) return '—（该构建没有记录）'
+  if (s.thirdparty_refresh) return '本次按要求全部重新下载（新文件已写回缓存）'
+  const n = s.thirdparty_from_cache.length
+  if (n === 0) return `${sources} 条全部新下载（缓存没命中）`
+  if (n === sources) return `${sources} 条全部复用上次下载（没走网络，日志里有 sha 与缓存时间）`
+  return `${n}/${sources} 条复用上次下载，其余新下载`
+}
+
+/** 共享 ImageBuilder 缓存的残留清理结果（老构建没这几个字段 → 显示“没记录”，不猜） */
+export function ibPurgeText(s: BuildSummary | null | undefined): string {
+  if (!s || (s.ib_packages_purged === undefined && s.ib_rootfs_purged === undefined)) {
+    return '—（该构建没有记录）'
+  }
+  const pkgs = s.ib_packages_purged ?? 0
+  const roots = s.ib_rootfs_purged ?? 0
+  const idx = s.ib_index_refreshed ?? 0
+  const bits = [`残留包 ${pkgs} 个`, `半截 rootfs ${roots} 个`, `刷掉索引 ${idx} 个`]
+  if (s.ib_purge_detail?.before_packages?.length) {
+    bits.push(`开头清掉：${s.ib_purge_detail.before_packages.join('、')}`)
+  }
+  if (s.ib_purge_detail?.allowlist_missing) bits.push('缺官方包清单（老缓存）')
+  return bits.join('；')
 }
 
 /** 页头那句"正在构建 X，后面还排着 N 个"（来自队列快照，不是扫列表算的） */

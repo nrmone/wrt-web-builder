@@ -8,13 +8,18 @@
  * 3) 候选严格绑 (version, arch)，且后端剔掉的出厂包要说清楚为什么"命中了却没得选"；
  * 4) kmod 类包有警告；"首次建索引"这条路径的提示会出现也会撤走。
  *
+ * 另外锁住拆卡这件事本身：**3. 出厂软件包**（`factory-package-card`）与 **4. 定制软件包**
+ * （`custom-package-card`）是两张独立卡片 —— 出厂卡里没有搜索框、索引预热提示只挂在定制卡上。
+ * 为什么要机器守住：两张卡共用一份"可选包"心智，一旦哪天又把它们塞回一张卡，
+ * 半栏里那点滚动高度会让上百个出厂 chip 和带版本的已选 chips 全都读不清，而页面不会报错。
+ *
  * 关于 4）的取舍：真·首次建索引要下该 arch 全部 feed（实测 25.12.2/mips_24kc：5 个 feed、
  * 10045 个包、约 40 s），而两个版本的 mips_24kc 都已建过，每次回归都下一遍不现实。
  * 所以这里用路由拦截造出"meta-status 说没建过 + 预热请求还在飞"的状态，验 UI 状态机
  * （提示出现 → 预热回来 → 提示撤走）。真跑的证据：
  *   POST /api/packages/index?version=25.12.2&arch=mips_24kc → 201 {"cached":false,"count":10045}
  */
-import { BASE, openPage, report, shot } from './helpers.mjs'
+import { BASE, focusShot, openPage, report, shot } from './helpers.mjs'
 
 const V_A = '25.12.2'
 const V_B = '24.10.7'
@@ -33,6 +38,24 @@ await page.getByTestId('version-chip').first().waitFor()
 ok &= (await page.getByTestId('package-combo').isDisabled().catch(() => true))
   ? log('未选机型时可选包下拉不可用')
   : fail('未选机型时可选包下拉竟然可用')
+
+// ---------- 0b. 拆卡：两张独立卡片，职责不串 ----------
+{
+  const factoryCards = await page.getByTestId('factory-package-card').count()
+  const customCards = await page.getByTestId('custom-package-card').count()
+  ok &= factoryCards === 1 && customCards === 1
+    ? log('选包区是两张独立卡片：factory-package-card + custom-package-card')
+    : fail(`两张卡片没到位（出厂 ${factoryCards} / 定制 ${customCards}）`)
+  ok &= (await page.getByTestId('package-card').count()) === 0
+    ? log('旧的合并卡片 package-card 已不存在')
+    : fail('页面上还有旧的 package-card')
+  // CardTitle 是 <div data-slot="card-title">，不是 heading —— 按 slot 取标题
+  const factoryTitle = await page.getByTestId('factory-package-card').locator('[data-slot="card-title"]').innerText()
+  const customTitle = await page.getByTestId('custom-package-card').locator('[data-slot="card-title"]').innerText()
+  ok &= factoryTitle.includes('3. 出厂软件包') && customTitle.includes('4. 定制软件包')
+    ? log(`标题与步骤号对得上：「${factoryTitle}」/「${customTitle}」`)
+    : fail(`标题不对：${factoryTitle} / ${customTitle}`)
+}
 
 // ---------- 1. 出厂包：数量与分组必须和 /api/device 对上 ----------
 // 预热的响应比 pickDevice 的等待条件还快，监听器得先挂上，不然只能等到下一次换版本才响
@@ -57,6 +80,24 @@ await pickDevice(V_A)
 const apiDevice = await (
   await page.request.get(`${BASE}/api/device?version=${V_A}&target=ath79&subtarget=generic&profile=${DEVICE}`)
 ).json()
+
+{
+  // 出厂卡是只读清单：搜索框、索引提示、已选区都属于定制卡，出厂卡里一个都不该有
+  const factoryCard = page.getByTestId('factory-package-card')
+  const customCard = page.getByTestId('custom-package-card')
+  ok &= (await factoryCard.getByTestId('package-combo').count()) === 0
+    ? log('出厂卡里没有搜索框（搜索只属于定制卡）')
+    : fail('出厂卡里出现了搜索框')
+  ok &= (await factoryCard.getByTestId('package-index-note').count()) === 0
+    ? log('索引预热提示不挂在出厂卡上')
+    : fail('出厂卡上出现了索引预热提示')
+  ok &= (await customCard.getByTestId('package-index-note').count()) <= 1
+    ? log('索引预热提示最多一处，且在定制卡上')
+    : fail('索引预热提示出现在多处')
+  // 留一张出厂卡的图：拆卡后"整幅宽度列上百个 chip"是这次改动的目的，光有断言没法用眼睛确认
+  await focusShot(page, 'factory-package-card', '04-factory-card.png')
+}
+
 const shownTotal = Number(await page.getByTestId('factory-count').innerText())
 ok &= shownTotal === apiDevice.factory_package_count
   ? log(`出厂包总数一致：页面 ${shownTotal} = 接口 ${apiDevice.factory_package_count}`)
@@ -100,6 +141,9 @@ ok &= expandedCount === apiDevice.factory_packages.length
 // ---------- 2. 加 curl：出现在已选列表并带版本 ----------
 await addPackage('curl')
 const chipText = (await page.getByTestId('pkg-chip-curl').innerText()).replace(/\s+/g, ' ')
+ok &= (await page.getByTestId('custom-package-card').getByTestId('selected-packages').count()) === 1
+  ? log('已选包区（selected-packages）在定制卡里')
+  : fail('已选包区不在定制卡里（或不在卡片上）')
 const apiCurlVersion = (await apiSearch('curl')).packages.find((p) => p.name === 'curl')?.version ?? ''
 ok &= apiCurlVersion && chipText.includes(apiCurlVersion)
   ? log(`已选区 curl 带版本：${chipText}（与 /api/packages/search 一致）`)

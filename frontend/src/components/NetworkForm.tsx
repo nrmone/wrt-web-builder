@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { Eye, EyeOff, TriangleAlert } from 'lucide-react'
+import { Eye, EyeOff } from 'lucide-react'
 
 import type { SpecProblem } from '@/api/types'
 import { Badge } from '@/components/ui/badge'
@@ -7,23 +7,26 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
-import { fieldTestId, networkErrors, networkWarnings, SECRET_MASK } from '@/lib/network'
+import { fieldTestId, networkErrors, SECRET_MASK } from '@/lib/network'
 import { useApplyResult } from '@/state/applyResult'
 import { useSpec } from '@/state/spec'
 
 /**
- * 第 5 步：网络配置。
+ * 第 7 步：网络配置。
  *
  * 这一屏的规则全部照抄后端 `spec.rs::check()`（见 `lib/network.ts`）：前端先拦一遍是为了省一趟
  * 往返和让用户知道"改哪个框"，但**真正的判据在后端** —— 前端漏了某条也只是变成"提交后才报错"，
  * 不会出现前端放行、后端却按另一套标准放行/拒绝的情况。
+ *
+ * 卡片里就三行（无线配置已下线，卡片底部的「配置摘要」也删了 ——
+ * 那份"口令只显示 `***`"的展示合并到第 10 步提交卡片的 `build-summary`，一处就够）：
+ * ① WAN：PPPoE 拨号 ② LAN IP + 主机名 ③ root 口令 + 保留 IPv6。
  */
 export function NetworkForm({ backendIssues = [] }: { backendIssues?: SpecProblem[] }) {
   const { spec, patch } = useSpec()
   const { apply, secretsFromRecipe } = useApplyResult()
 
   const errors = useMemo(() => networkErrors(spec), [spec])
-  const warnings = useMemo(() => networkWarnings(spec), [spec])
 
   // 后端打回的网络字段（field 与前端同名，所以能直接挂到同一个框下面）
   const merged = useMemo(() => {
@@ -43,7 +46,7 @@ export function NetworkForm({ backendIssues = [] }: { backendIssues?: SpecProble
       <CardHeader>
         <div className="flex items-start justify-between gap-4">
           <div>
-            <CardTitle className="text-base">5. 网络配置</CardTitle>
+            <CardTitle className="text-base">6. 网络配置</CardTitle>
             <CardDescription>
               这些值会写进固件的 uci-defaults 脚本，刷机后第一次开机就生效。留空的项不写，固件保持出厂默认。
             </CardDescription>
@@ -60,7 +63,7 @@ export function NetworkForm({ backendIssues = [] }: { backendIssues?: SpecProble
         </div>
       </CardHeader>
 
-      <CardContent className="space-y-5">
+      <CardContent className="space-y-4">
         {/* ---------- WAN ---------- */}
         <div className="rounded-md border p-3">
           <div className="flex items-center justify-between gap-4">
@@ -109,8 +112,8 @@ export function NetworkForm({ backendIssues = [] }: { backendIssues?: SpecProble
           )}
         </div>
 
-        {/* ---------- 局域网 / 主机名 / IPv6 ---------- */}
-        <div className="grid gap-3 sm:grid-cols-3">
+        {/* ---------- 局域网 IP / 主机名 ---------- */}
+        <div className="grid gap-3 sm:grid-cols-2">
           <Field
             label="LAN IPv4 地址"
             id="net-lan-ip"
@@ -129,68 +132,43 @@ export function NetworkForm({ backendIssues = [] }: { backendIssues?: SpecProble
             placeholder="留空则用固件默认"
             problem={merged.get('hostname')}
           />
+        </div>
+
+        {/* ---------- root 口令 / 保留 IPv6 ---------- */}
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="space-y-1">
+            <Field
+              label="root 登录口令"
+              id="net-root-password"
+              testid="net-root-password"
+              value={spec.root_password}
+              onChange={(v) => set({ root_password: v })}
+              secret
+              problem={merged.get('root_password')}
+              refill={Boolean(apply && secretsFromRecipe?.root_password)}
+            />
+            <p className="text-xs text-muted-foreground">
+              口令只做哈希后写进固件（<code className="font-mono">shadow</code> 里的 <code className="font-mono">$6$…</code>），
+              服务端不落明文，构建日志里一律显示为 <code className="font-mono">{SECRET_MASK}</code>。
+            </p>
+          </div>
+
           <div className="flex flex-col justify-center gap-1 rounded-md border p-3">
             <div className="flex items-center justify-between gap-2">
               <Label htmlFor="net-ipv6" className="text-sm font-medium">
-                启用 IPv6
+                保留 IPv6
               </Label>
               <Switch id="net-ipv6" checked={spec.ipv6} onCheckedChange={(v) => set({ ipv6: v })} data-testid="net-ipv6" />
             </div>
-            <p className="text-xs text-muted-foreground">{spec.ipv6 ? '下发 IPv6（默认）' : '关闭 IPv6'}</p>
-          </div>
-        </div>
-
-        {/* ---------- 无线 ---------- */}
-        <div className="rounded-md border p-3">
-          <p className="text-sm font-medium">无线（2.4G）</p>
-          <div className="mt-2 grid gap-3 sm:grid-cols-2">
-            <Field
-              label="SSID"
-              id="net-wifi-ssid"
-              testid="net-wifi-ssid"
-              value={spec.wifi.ssid}
-              onChange={(v) => set({ wifi: { ...spec.wifi, ssid: v } })}
-              placeholder="留空则不改无线配置"
-              problem={merged.get('wifi.ssid')}
-            />
-            <Field
-              label="WiFi 密码（PSK）"
-              id="net-wifi-key"
-              testid="net-wifi-key"
-              value={spec.wifi.key}
-              onChange={(v) => set({ wifi: { ...spec.wifi, key: v } })}
-              secret
-              problem={merged.get('wifi.key')}
-              refill={Boolean(apply && secretsFromRecipe?.wifi_key)}
-            />
-          </div>
-          {warnings.map((w) => (
-            <p key={w.code} className="mt-2 flex items-center gap-1.5 text-xs text-warn" data-testid={`net-warning-${w.code}`}>
-              <TriangleAlert className="size-3.5 shrink-0" />
-              {w.message}
+            {/* 两态注释：开 = 什么都不动；关 = 两层彻底禁用，并把「彻底」的边界写在人话里
+                （uci 语义层 + 设备层 disable_ipv6，内核仍编译 IPv6、回环 ::1 保留），不吹成内核级禁用 */}
+            <p className="text-xs text-muted-foreground">
+              {spec.ipv6
+                ? '保留 IPv6（默认）：不改官方默认配置，IPv6 照常下发'
+                : '会彻底禁用 IPv6：LAN 不再拿到 IPv6 前缀/地址，wan6 停用，每个网口连 link-local（fe80::）都清掉；内核里 IPv6 仍编译在里面（回环 ::1 保留），需要 IPv6 的功能（6in4 隧道、DDNS v6、odhcpd）会失效'}
             </p>
-          ))}
+          </div>
         </div>
-
-        {/* ---------- root 口令 ---------- */}
-        <div className="grid gap-3 sm:grid-cols-2">
-          <Field
-            label="root 登录口令"
-            id="net-root-password"
-            testid="net-root-password"
-            value={spec.root_password}
-            onChange={(v) => set({ root_password: v })}
-            secret
-            problem={merged.get('root_password')}
-            refill={Boolean(apply && secretsFromRecipe?.root_password)}
-          />
-          <p className="self-end pb-2 text-xs text-muted-foreground">
-            口令只做哈希后写进固件（<code className="font-mono">shadow</code> 里的 <code className="font-mono">$6$…</code>），
-            服务端不落明文，构建日志里一律显示为 <code className="font-mono">{SECRET_MASK}</code>。
-          </p>
-        </div>
-
-        <Summary />
       </CardContent>
     </Card>
   )
@@ -254,44 +232,6 @@ function Field(props: {
           [{props.problem.code}] {props.problem.message}
         </p>
       ) : null}
-    </div>
-  )
-}
-
-// ------------------------------------------------------------------ 配置摘要
-
-/**
- * 口令在这里只出现 `***`，绝不出现明文 —— 页面上任何"给人看一眼确认配置"的地方都该走这条路，
- * 而不是把 spec 里的值直接 dump 出来。
- */
-function Summary() {
-  const { spec } = useSpec()
-
-  const rows: [string, string][] = [
-    ['上网方式', spec.pppoe.enabled ? `PPPoE（账号 ${spec.pppoe.username || '未填'}）` : 'DHCP（默认）'],
-    ['LAN IPv4', spec.lan_ip || '未填'],
-    ['主机名', spec.hostname || '（用固件默认）'],
-    [
-      '无线',
-      spec.wifi.ssid
-        ? `SSID ${spec.wifi.ssid} · ${spec.wifi.key ? `加密（密码 ${SECRET_MASK}）` : '开放网络（无加密）'}`
-        : '（不改无线）',
-    ],
-    ['root 口令', spec.root_password ? SECRET_MASK : '（未设置，用固件默认）'],
-    ['IPv6', spec.ipv6 ? '启用' : '关闭'],
-  ]
-
-  return (
-    <div className="rounded-md bg-muted/60 p-3" data-testid="net-summary">
-      <p className="text-xs font-medium text-muted-foreground">配置摘要（口令只显示 {SECRET_MASK}）</p>
-      <dl className="mt-2 grid gap-x-6 gap-y-1 text-xs sm:grid-cols-2">
-        {rows.map(([k, v]) => (
-          <div key={k} className="flex gap-2">
-            <dt className="w-20 shrink-0 text-muted-foreground">{k}</dt>
-            <dd className="font-mono">{v}</dd>
-          </div>
-        ))}
-      </dl>
     </div>
   )
 }

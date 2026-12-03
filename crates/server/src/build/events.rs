@@ -61,8 +61,8 @@ pub struct Event {
 
 /// 口令打码器。
 ///
-/// 为什么按长度降序替换：PPPoE 口令与 SSID、或者"口令正好是 WiFi 密钥的前缀"这种撞车是真会发生的
-/// （同一个人在路由器上设一样的）。短的先替换会把长的打碎成 `***4`，既泄露了一半又难看。
+/// 为什么按长度降序替换：两条口令互为前缀（root 口令与拨号口令设成同一个词的人真不少）
+/// 是真会发生的。短的先替换会把长的打碎成 `***4`，既泄露了一半又难看。
 #[derive(Debug, Default, Clone)]
 pub struct Redactor {
     secrets: Vec<String>,
@@ -73,7 +73,7 @@ impl Redactor {
         Self::default()
     }
 
-    /// 从 spec 收集三类口令（root、PPPoE、WiFi 密钥）。
+    /// 从 spec 收集两类口令（root 口令、PPPoE 口令）。
     pub fn from_spec(spec: &BuildSpec) -> Self {
         let mut r = Self::new();
         for s in crate::build::overlay::secrets(spec) {
@@ -573,7 +573,7 @@ mod tests {
     use crate::build::Progress;
     use futures::StreamExt;
     use crate::db;
-    use crate::spec::{Pppoe, Wifi};
+    use crate::spec::Pppoe;
 
     fn bus() -> (EventBus, Db) {
         let db = db::open_memory().unwrap();
@@ -592,12 +592,11 @@ mod tests {
         rows.map(|x| x.unwrap()).collect()
     }
 
-    /// 契约点名的 5 类口令变体
+    /// 契约点名的口令变体（$、单引号、反引号都齐全）
     fn tricky_spec() -> BuildSpec {
         BuildSpec {
             root_password: "Adm$in'Pw".into(),
             pppoe: Pppoe { enabled: true, username: "u".into(), password: "p`ss`word".into() },
-            wifi: Wifi { ssid: "MyAP".into(), key: "wifiK3y!".into() },
             ..Default::default()
         }
     }
@@ -672,14 +671,12 @@ mod tests {
         let bus = EventBus::new("b-secret", dbp.clone(), Redactor::from_spec(&spec));
         // 覆盖成功标准 7：日志、SSE、build_events 里 grep 明文密码只见 ***
         bus.info("配置注入", format!("写入 PPPoE 账号口令 pppoe:u:{} ", spec.pppoe.password));
-        bus.info("配置注入", format!("WiFi 密钥 {}", spec.wifi.key));
         bus.info("root", format!("openssl passwd -6 <<< {}", spec.root_password));
         bus.info("第三方包", format!("https://u:{}@mirror/pkg.ipk", spec.root_password));
         let plain_lines = vec![
             spec.root_password.to_string(),
             format!("前缀{}后缀", spec.root_password),
             spec.pppoe.password.clone(),
-            spec.wifi.key.clone(),
         ];
         for l in &plain_lines {
             bus.line(Level::Info, l);
@@ -687,7 +684,7 @@ mod tests {
         bus.flush().await;
 
         let joined = all_lines(&dbp, "b-secret").await.iter().map(|(_, _, _, l)| l.as_str()).collect::<Vec<_>>().join("\n");
-        for secret in [&spec.root_password, &spec.pppoe.password, &spec.wifi.key] {
+        for secret in [&spec.root_password, &spec.pppoe.password] {
             assert!(!joined.contains(secret.as_str()), "DB 里还有明文口令：{secret}\n{joined}");
         }
         assert!(joined.contains("***"), "全被吞了？应该留下 *** 痕迹");

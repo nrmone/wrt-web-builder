@@ -32,6 +32,7 @@ fn runner() -> Option<(Config, SshRunner)> {
         snapshots_ttl_hours: 24,
         keep_build_artifacts: 10,
         ib_max_gb: 20,
+        repo_cache_max_gb: 2,
         builder_mode: iwrt_builder::config::BuilderMode::Ssh,
         workdir: "/opt/wrtbuilder".into(),
         ib_cache_dir: "/opt/wrtbuilder/ib".into(),
@@ -107,7 +108,7 @@ async fn root_password_is_hashed_on_the_builder_and_leaves_no_plaintext() {
     // 配方脱敏这条路径也不该留下明文
     let (clean, flags) = spec.sanitized_for_recipe();
     assert!(
-        flags.root_password && !flags.pppoe_password && !flags.wifi_key,
+        flags.root_password && !flags.pppoe_password,
         "脱敏标记不对：{flags:?}"
     );
     assert!(clean.root_password.is_empty());

@@ -7,6 +7,7 @@ pub mod builds;
 pub mod envcheck;
 pub mod meta;
 pub mod recipes;
+pub mod settings;
 
 /// 组装整个 HTTP 路由表：`/api/*` 全部业务接口，其余路径交给内嵌的前端。
 ///
@@ -20,9 +21,10 @@ pub fn router() -> Router {
         .push(meta::api_router())
         .push(Router::with_path("api").push(recipes::router()))
         .push(Router::with_path("api").push(builds::router()))
+        // 设置页接口（必须在 `{**rest}` JSON 404 兜底之前，见上面注释）
+        .push(Router::with_path("api").push(settings::router()))
         .push(Router::with_path("api").push(Router::with_path("{**rest}").get(meta::not_found)))
         // 前端（P4）：`{**rest}` 连根路径 `/` 也吃（rest 为空），所以不用为 `/` 单挂一条。
         // 这条挂在最后，`/api/…` 已经在上面被截住了，不会被它吞成 HTML。
         .push(Router::with_path("{**rest}").get(crate::web::spa))
 }
-

@@ -40,7 +40,7 @@ export function artifactView(a: Artifact, artifactsKept: boolean): ArtifactView 
   if (!artifactsKept) {
     return { canDownload: false, official, note: '文件已按保留策略清理，记录与日志还在；需要文件请重新构建一次' }
   }
-  // 第 6 步（镜像格式）带来的两种 note（迁移 005，机器可读，按它出文案）：
+  // 第 7 步（镜像格式）带来的两种 note（迁移 005，机器可读，按它出文案）：
   // 这两种行以前都不存在 —— 放开下载是为了能用，标注是为了别让用户以为官网也有这种文件
   if (a.note === 'not_in_official_list') {
     return {
@@ -53,7 +53,7 @@ export function artifactView(a: Artifact, artifactsKept: boolean): ArtifactView 
     return {
       canDownload: false,
       official,
-      note: '按你的镜像格式选择未生成（对应格式没勾）—— 预期结果，不是构建失败；想要它就在第 6 步勾上再构建一次',
+      note: '按你的镜像格式选择未生成（对应格式没勾）—— 预期结果，不是构建失败；想要它就在第 7 步勾上再构建一次',
     }
   }
   // 官方清单写的是未压缩名（ext4-combined-efi.qcow2），但 IB 对 ext4 底盘虚拟盘

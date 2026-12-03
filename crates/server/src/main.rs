@@ -4,16 +4,18 @@ use salvo::prelude::*;
 
 use iwrt_builder::api;
 use iwrt_builder::app::{set_app, App};
-use iwrt_builder::config::Config;
+use iwrt_builder::config::{BuilderMode, Config};
 use iwrt_builder::db;
 use iwrt_builder::meta::MetaService;
-use iwrt_builder::config::BuilderMode;
-use iwrt_builder::runner::local::LocalRunner;
-use iwrt_builder::runner::ssh::SshRunner;
-use iwrt_builder::runner::Runner;
+use iwrt_builder::settings::{make_runner, Runtime};
 
-/// 定时刷新间隔的下限，避免把 IWRT_REFRESH_HOURS 写成 0 变成死循环打官方站
+/// 定时刷新间隔的下限，避免把间隔写成 0 变成死循环打官方站
 const MIN_REFRESH_HOURS: u64 = 1;
+
+/// 自动刷新关掉后，常驻循环回查设置的间隔（秒）。
+/// 为什么不是「关掉就退出线程」：页面上再打开要 ≤60 s 内生效，
+/// 线程退出就得让设置保存去重新 spawn —— 多一份状态，多一份「忘了 spawn」的 bug。
+const REFRESH_POLL_IDLE_SECS: u64 = 60;
 
 #[tokio::main]
 async fn main() {
@@ -25,12 +27,30 @@ async fn main() {
         .with_target(true)
         .init();
 
-    let cfg = Config::from_env();
-    // 执行器按模式选：local 就在本容器里跑 make image，ssh 走另一台构建机（内部决策记录 05 Q1）
-    let runner: Arc<dyn Runner> = match cfg.builder_mode {
-        BuilderMode::Local => Arc::new(LocalRunner::new()),
-        BuilderMode::Ssh => Arc::new(SshRunner::new(cfg.ssh.clone())),
+    // 环境只负责「装在哪」：listen / data_dir / download_base。其余可调项在 app.db 的 settings 表。
+    let env_cfg = Config::from_env();
+    iwrt_builder::config::warn_retired_env();
+
+    // 先开 DB 再读设置：app.db 就住在 data_dir 里，先有鸡先有蛋 —— 这也是
+    // IWRT_DATA_DIR 不能上设置页的原因（见 config.rs 的注释）。
+    let db = match db::open_shared(&env_cfg.db_path()).await {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::error!(error = %e, path = %env_cfg.db_path().display(), "数据库初始化失败，退出");
+            std::process::exit(1);
+        }
     };
+    let runtime = Arc::new(match Runtime::load(&db).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(error = %e, "读取设置失败，退出");
+            std::process::exit(1);
+        }
+    });
+    let cfg = runtime.cfg();
+    let runner = make_runner(&cfg);
+    cfg.note_legacy_ib_cache();
+
     tracing::info!(
         listen = %cfg.listen,
         data_dir = %cfg.data_dir.display(),
@@ -40,13 +60,13 @@ async fn main() {
         workdir = %cfg.workdir,
         ib_cache_dir = %cfg.ib_cache_dir,
         build_jobs = cfg.build_jobs.map(|n| n.to_string()).unwrap_or_else(|| "nproc".into()),
-        "启动 ImmortalWrt 固件构建工具（元数据 + 构建引擎 + 内嵌前端）"
+        "启动 ImmortalWrt 固件构建工具（元数据 + 构建引擎 + 内嵌前端；可调项来自「设置」页）"
     );
     if cfg.builder_mode == BuilderMode::Ssh && cfg.ssh.password.is_empty() {
         // 本机模式不需要口令；只有 ssh 模式缺口令才是"构建一定失败"，所以用 error 级别，
         // 而不是等用户点"开始构建"才在日志里看到 ssh_auth_failed。
         tracing::error!(
-            "IWRT_BUILDER_MODE=ssh 但 IWRT_SSH_PASSWORD 为空：构建会全部失败（体检会报 ssh_auth_failed）。要么填口令，要么改用 IWRT_BUILDER_MODE=local 让构建就在本容器里跑",
+            "当前是 ssh 模式但没存 SSH 口令：构建会全部失败（体检会报 ssh_auth_failed）。到页面「设置 → SSH 连接」填口令，或把构建位置切回 local",
         );
     }
 
@@ -60,21 +80,13 @@ async fn main() {
         tracing::info!(assets, "前端静态资源已就绪（release=已内嵌进二进制，debug=运行时读磁盘上的 dist）");
     }
 
-    let db = match db::open_shared(&cfg.db_path()).await {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::error!(error = %e, path = %cfg.db_path().display(), "数据库初始化失败，退出");
-            std::process::exit(1);
-        }
-    };
-    let meta = Arc::new(MetaService::new(&cfg, db.clone()));
+    let meta = Arc::new(MetaService::new(runtime.clone(), db.clone()));
     let app = Arc::new(App {
-        cfg: cfg.clone(),
+        runtime: runtime.clone(),
         db,
         meta,
         refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         prefetching: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        runner,
         envchecking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         buses: iwrt_builder::build::events::BusRegistry::new(),
         secrets: Arc::new(iwrt_builder::build::pipeline::SecretVault::new()),
@@ -82,11 +94,9 @@ async fn main() {
     });
     set_app(app.clone());
 
-    if cfg.auto_refresh {
-        spawn_refresh_job(app.clone());
-    } else {
-        tracing::info!("IWRT_AUTO_REFRESH=0：跳过启动抓取，版本列表要手动 POST /api/refresh?scope=versions");
-    }
+    // 刷新循环**常驻**：以前按启动时的 auto_refresh 决定要不要 spawn、间隔在启动时算死，
+    // 页面上「关掉自动刷新」就变成「后台照样每 6 h 打官方站」。现在每轮现读设置。
+    spawn_refresh_job(app.clone());
 
     // 上次进程退出时还在跑的构建：先标 interrupted，否则页面会永远显示"构建中"
     match iwrt_builder::build::queue::recover_interrupted(&app.db).await {
@@ -98,10 +108,10 @@ async fn main() {
     // 启动时也跑一遍保留策略：进程可能停了好几天，期间 data/builds 里可能堆了几十个固件，
     // 等人点"开始构建"才清就晚了（磁盘写满的现象是 make 随机失败，很难联想到产物没清）。
     {
-        let cfg2 = cfg.clone();
+        let runtime2 = runtime.clone();
         let db2 = app.db.clone();
-        let runner2 = app.runner.clone();
         tokio::spawn(async move {
+            let cfg2 = runtime2.cfg();
             match iwrt_builder::build::retention::prune_local(&cfg2, &db2, cfg2.keep_build_artifacts).await {
                 Ok(p) if p.deleted.is_empty() && p.failed.is_empty() => {}
                 Ok(p) => tracing::info!(
@@ -113,23 +123,25 @@ async fn main() {
                 Err(e) => tracing::warn!("启动清理本地产物失败：{}", e.message()),
             }
             let limit = cfg2.ib_max_gb.saturating_mul(1024 * 1024 * 1024);
+            let runner2 = make_runner(&cfg2);
             match iwrt_builder::build::retention::evict_ib(&*runner2, &cfg2.ib_cache_dir, limit).await {
                 Ok((deleted, freed)) if !deleted.is_empty() => {
                     tracing::info!(deleted = ?deleted, freed = iwrt_builder::runner::human_bytes(freed), "{}",
                         iwrt_builder::build::retention::describe_ib(&deleted, freed, freed));
                 }
                 Ok(_) => {}
-                Err(e) => tracing::warn!("启动检查 ib/ 缓存上限失败（不影响服务，构建时还会再试）：{e}"),
+                Err(e) => tracing::warn!("启动检查 ib 缓存上限失败（不影响服务，构建时还会再试）：{e}"),
             }
         });
     }
 
-    // 串行构建 worker（同一时刻最多一个构建在跑，见 build/queue.rs）
-    let job = Arc::new(iwrt_builder::build::pipeline::BuildJob {
-        cfg: cfg.clone(),
+    // 串行构建 worker（同一时刻最多一个构建在跑，见 build/queue.rs）。
+    // 薄壳 BuildRunner 在**每条构建开跑那一刻**取配置快照并现造执行器：
+    // 正在跑的构建行为固定，改设置从下一条起效。
+    let job = Arc::new(iwrt_builder::build::pipeline::BuildRunner {
         db: app.db.clone(),
         meta: app.meta.clone(),
-        runner: app.runner.clone(),
+        runtime: runtime.clone(),
         buses: app.buses.clone(),
         secrets: app.secrets.clone(),
     });
@@ -145,14 +157,27 @@ async fn main() {
     tracing::info!("HTTP 服务已退出");
 }
 
-/// 启动抓一次版本 + targets，然后按小时循环
+/// 常驻刷新循环。每轮现读 `auto_refresh` / `refresh_interval_hours`：
+/// 关掉自动刷新后 ≤60 s 内不再打官方站；改间隔下一轮就按新值。
 fn spawn_refresh_job(app: Arc<App>) {
     tokio::spawn(async move {
-        refresh_once(&app).await;
-        let every = std::time::Duration::from_secs(app.cfg.refresh_interval_hours.max(MIN_REFRESH_HOURS) * 3600);
+        // 上一次实际抓取的时刻（0 = 从没抓过 → 启动就抓一次，与旧行为一致）
+        let mut last_refresh = 0i64;
         loop {
-            tokio::time::sleep(every).await;
-            refresh_once(&app).await;
+            let cfg = app.runtime.cfg();
+            if !cfg.auto_refresh {
+                tokio::time::sleep(std::time::Duration::from_secs(REFRESH_POLL_IDLE_SECS)).await;
+                continue;
+            }
+            let every_secs = cfg.refresh_interval_hours.max(MIN_REFRESH_HOURS) * 3600;
+            let now = iwrt_builder::db::now_ts();
+            if now - last_refresh >= every_secs as i64 {
+                last_refresh = now;
+                refresh_once(&app).await;
+            }
+            // 睡一小段再回查：间隔改小 / 开关翻转都能在 ≤60 s 内生效，
+            // 而不是死睡几小时后才发现（代价是每 60 s 一次内存读，可忽略）。
+            tokio::time::sleep(std::time::Duration::from_secs(REFRESH_POLL_IDLE_SECS)).await;
         }
     });
 }

@@ -17,9 +17,10 @@ const MIGRATION_002: &str = include_str!("migrations/002_build_summary.sql");
 const MIGRATION_003: &str = include_str!("migrations/003_build_secret_flags.sql");
 const MIGRATION_004: &str = include_str!("migrations/004_artifact_origin.sql");
 const MIGRATION_005: &str = include_str!("migrations/005_artifact_note.sql");
+const MIGRATION_006: &str = include_str!("migrations/006_settings.sql");
 /// 当前 schema 版本；以后加迁移就追加常量 + 一条 `if current < N` 分支。
 /// 注意分支要**逐级**跑（不能一次跳到最新版），否则从 v1 升上来会漏掉中间的 ALTER。
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 
 pub async fn open_shared(path: &Path) -> Result<Db, ApiError> {
     if let Some(parent) = path.parent() {
@@ -68,6 +69,7 @@ fn migrate(conn: &Connection) -> Result<(), ApiError> {
         (3, "003_build_secret_flags.sql", MIGRATION_003),
         (4, "004_artifact_origin.sql", MIGRATION_004),
         (5, "005_artifact_note.sql", MIGRATION_005),
+        (6, "006_settings.sql", MIGRATION_006),
     ] {
         if current < target {
             conn.execute_batch("BEGIN;")
@@ -117,10 +119,26 @@ mod tests {
             "meta_targets",
             "meta_versions",
             "recipes",
+            "settings",
             "thirdparty_packages",
         ] {
             assert!(tables.iter().any(|t| t == want), "缺少表 {want}，实际：{tables:?}");
         }
+    }
+
+    #[test]
+    fn old_database_upgrades_to_settings_table() {
+        // 模拟一个停在 v5 的旧库：user_version 写 5，settings 表不存在。
+        // 升级必须只补 006，且不报「库比程序新」。
+        let conn = Connection::open_in_memory().unwrap();
+        init_conn(&conn).unwrap();
+        migrate(&conn).unwrap();
+        conn.pragma_update(None, "user_version", 5).unwrap();
+        conn.execute_batch("DROP TABLE settings;").unwrap();
+        assert!(conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name='settings'", [], |r| r.get::<_, i64>(0)).unwrap() == 0);
+        migrate(&conn).unwrap();
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0)).unwrap(), SCHEMA_VERSION);
+        assert!(conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name='settings'", [], |r| r.get::<_, i64>(0)).unwrap() == 1);
     }
 
     #[test]

@@ -36,7 +36,8 @@ pub struct NewBuild {
     pub profile_key: String,
     /// 只存 crypt 哈希，**绝不含明文**
     pub root_pw_hash: Option<String>,
-    /// `{pppoe_password,wifi_key,root_password}`：口令本身不存，只记"当时填过哪些"
+    /// `{pppoe_password,root_password}`：口令本身不存，只记"当时填过哪些"。
+    /// 老行里可能还带 `wifi_key`（无线配置已下线），serde 忽略未知键，不用迁移
     pub secret_flags: String,
 }
 

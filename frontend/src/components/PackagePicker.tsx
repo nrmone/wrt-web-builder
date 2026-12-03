@@ -20,7 +20,12 @@ import { useDeviceDetail } from '@/state/device'
 import { useSpec } from '@/state/spec'
 
 /**
- * 3.4 出厂包灰显 + 官方可选包。
+ * 3.4 出厂包灰显 + 官方可选包，**两张独立卡片**：
+ * - 3. 出厂软件包（`factory-package-card`）
+ * - 4. 定制软件包（`custom-package-card`）
+ *
+ * 拆卡的原因很实际：两边信息量都很大（出厂包上百个 chip、已选包带版本与告警），
+ * 挤在半栏里滚动区很浅，谁都读不清。拆开后每张卡整幅宽度都归自己用。
  *
  * 两块数据来自不同接口，作用不同，别混：
  * - 出厂包：`GET /api/device` 的 `factory_packages`（灰显、不可取消）。固件里本来就有，
@@ -30,8 +35,57 @@ import { useSpec } from '@/state/spec'
  * 包索引按 (version, arch) 一份，首次建索引要下载该 arch 全部 feed（实测 25.12.2/mips_24kc 是
  * 5 个 feed、10045 个包、约 40 s）。所以选完机型就后台 `POST /api/packages/index` 预热，
  * 用户在搜索框看到的现象由这次预热的结果决定，而不是让他干等一次不知所谓的转圈。
+ * 预热只由「定制软件包」这张卡发起（出厂卡不需要索引，也不该跟着转）。
  */
 export function PackagePicker() {
+  return (
+    <>
+      <FactoryPackageCard />
+      <CustomPackageCard />
+    </>
+  )
+}
+
+// ------------------------------------------------------------------ 3. 出厂软件包
+
+function FactoryPackageCard() {
+  const { ready, device } = useDeviceDetail()
+  const factory = device.data?.factory_packages ?? []
+
+  if (!ready) {
+    return (
+      <Card data-testid="factory-package-card">
+        <CardHeader>
+          <CardTitle>3. 出厂软件包</CardTitle>
+          <CardDescription>先选机型：出厂包清单按该机型的 arch 与子目标取。</CardDescription>
+        </CardHeader>
+      </Card>
+    )
+  }
+
+  return (
+    <Card data-testid="factory-package-card">
+      <CardHeader>
+        <CardTitle>3. 出厂软件包</CardTitle>
+        <CardDescription>
+          这一张卡只读：灰底的是固件自带的包，不能取消，也不用重复添加。分两组是因为来源不同 ——
+          「镜像默认」来自 default_packages（同子目标机型都一样），「机型专属」来自 profiles.json 的 device_packages。
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        <FactoryPackages
+          total={device.data?.factory_package_count ?? factory.length}
+          factory={factory}
+          loading={device.loading || !device.data}
+        />
+      </CardContent>
+    </Card>
+  )
+}
+
+// ------------------------------------------------------------------ 4. 定制软件包
+
+function CustomPackageCard() {
   const { spec, patch } = useSpec()
   const { ready, device } = useDeviceDetail()
   // 套用配方时被告知“这个包现在官方没了”——不自动剔，但必须标出来（后端 apply 不替用户做决定）
@@ -65,21 +119,22 @@ export function PackagePicker() {
 
   if (!ready) {
     return (
-      <Card data-testid="package-card">
+      <Card data-testid="custom-package-card">
         <CardHeader>
-          <CardTitle>3. 选装软件包</CardTitle>
-          <CardDescription>先选机型：出厂包清单和可选包候选集都按该机型的 arch 取。</CardDescription>
+          <CardTitle>4. 定制软件包</CardTitle>
+          <CardDescription>先选机型：可选包候选集按该机型的 arch 取。</CardDescription>
         </CardHeader>
       </Card>
     )
   }
 
   return (
-    <Card data-testid="package-card">
+    <Card data-testid="custom-package-card">
       <CardHeader>
-        <CardTitle>3. 选装软件包</CardTitle>
+        <CardTitle>4. 定制软件包</CardTitle>
         <CardDescription>
-          候选包限定 arch <span className="font-mono">{arch || '—'}</span>；灰显的是固件出厂就带的，不用也不能重复添加。
+          这里加的包会写进构建命令的 <span className="font-mono">PACKAGES=</span>；候选范围限定 arch{' '}
+          <span className="font-mono">{arch || '—'}</span>，已自动排除出厂包。
         </CardDescription>
         <CardAction>
           {index.note ? (
@@ -90,96 +145,88 @@ export function PackagePicker() {
         </CardAction>
       </CardHeader>
 
-      <CardContent className="grid gap-4 lg:grid-cols-2">
-        <FactoryPackages
-          total={device.data?.factory_package_count ?? factory.length}
-          factory={factory}
-          loading={device.loading || !device.data}
-        />
-
-        <div className="space-y-3">
-          <div className="space-y-1.5">
-            <p className="text-sm font-medium">添加到固件的包</p>
-            <PackageCombobox
-              version={spec.version}
-              target={spec.target}
-              subtarget={spec.subtarget}
-              arch={arch}
-              selected={selected}
-              indexing={index.running}
-              firstTime={index.firstTime}
-              onPick={add}
-            />
-            <p className="text-xs text-muted-foreground">
-              搜索范围是当前版本 + 该机型 arch 的包索引，已自动排除出厂包；这里只显示包名和版本，没有描述。
-            </p>
-          </div>
-
-          {selected.length > 0 ? (
-            <div className="space-y-2" data-testid="selected-packages">
-              <p className="text-xs text-muted-foreground">已选 {selected.length} 个</p>
-              <ul className="flex flex-wrap gap-1.5">
-                {selected.map((name) => {
-                  const gone = isMissingPackage(name)
-                  // 名字本身不合法（-htop / 带空格）：这种值会让构建"成功但结果不对"，标红说清为什么
-                  const bad = packageRuleErrors([name])[0]
-                  const danger = gone || Boolean(bad)
-                  return (
-                    <li key={name}>
-                      <span
-                        className={
-                          danger
-                            ? 'inline-flex items-center gap-1.5 rounded-md border border-destructive bg-destructive/10 py-1 pr-1 pl-2 font-mono text-xs'
-                            : 'inline-flex items-center gap-1.5 rounded-md border bg-muted/50 py-1 pr-1 pl-2 font-mono text-xs'
-                        }
-                        data-testid={`pkg-chip-${name}`}
-                        data-missing={gone}
-                        data-rule={bad?.code ?? ''}
-                      >
-                        <span>{name}</span>
-                        {versions[name] ? <span className="text-muted-foreground">{versions[name]}</span> : null}
-                        {gone ? <span className="text-destructive">官方已无此包</span> : null}
-                        {bad ? (
-                          <span className="text-destructive" data-testid={`pkg-rule-${name}`}>
-                            [{bad.code}] {bad.message.slice(bad.message.indexOf('：') + 1) || '名字不合法'}
-                          </span>
-                        ) : null}
-                        <button
-                          type="button"
-                          onClick={() => remove(name)}
-                          aria-label={`移除 ${name}`}
-                          className="rounded-sm p-0.5 hover:bg-muted-foreground/15"
-                          data-testid={`pkg-remove-${name}`}
-                        >
-                          <X className="size-3" />
-                        </button>
-                      </span>
-                    </li>
-                  )
-                })}
-              </ul>
-              {kmodSelected.length > 0 ? (
-                <p className="flex items-start gap-1.5 rounded-md border border-[var(--warn)]/40 bg-[var(--warn)]/10 px-2 py-1.5 text-xs" data-testid="package-kmod-warn">
-                  <TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-[var(--warn)]" />
-                  <span>
-                    含 {kmodSelected.length} 个内核模块包（{kmodSelected.join('、')}）。{KMOD_HINT}
-                  </span>
-                </p>
-              ) : null}
-              {selected.some((n) => factoryNames.has(n)) ? (
-                <p className="text-xs text-muted-foreground" data-testid="package-factory-overlap">
-                  其中 {selected.filter((n) => factoryNames.has(n)).join('、')} 其实已在出厂包里，加不加都一样。
-                </p>
-              ) : null}
-            </div>
-          ) : null}
+      <CardContent className="space-y-3">
+        <div className="space-y-1.5">
+          <p className="text-sm font-medium">添加到固件的包</p>
+          <PackageCombobox
+            version={spec.version}
+            target={spec.target}
+            subtarget={spec.subtarget}
+            arch={arch}
+            selected={selected}
+            indexing={index.running}
+            firstTime={index.firstTime}
+            onPick={add}
+          />
+          <p className="text-xs text-muted-foreground">
+            搜索范围是当前版本 + 该机型 arch 的包索引，已自动排除出厂包；这里只显示包名和版本，没有描述。
+          </p>
         </div>
+
+        {selected.length > 0 ? (
+          <div className="space-y-2" data-testid="selected-packages">
+            <p className="text-xs text-muted-foreground">已选 {selected.length} 个</p>
+            <ul className="flex flex-wrap gap-1.5">
+              {selected.map((name) => {
+                const gone = isMissingPackage(name)
+                // 名字本身不合法（-htop / 带空格）：这种值会让构建"成功但结果不对"，标红说清为什么
+                const bad = packageRuleErrors([name])[0]
+                const danger = gone || Boolean(bad)
+                return (
+                  <li key={name}>
+                    <span
+                      className={
+                        danger
+                          ? 'inline-flex items-center gap-1.5 rounded-md border border-destructive bg-destructive/10 py-1 pr-1 pl-2 font-mono text-xs'
+                          : 'inline-flex items-center gap-1.5 rounded-md border bg-muted/50 py-1 pr-1 pl-2 font-mono text-xs'
+                      }
+                      data-testid={`pkg-chip-${name}`}
+                      data-missing={gone}
+                      data-rule={bad?.code ?? ''}
+                    >
+                      <span>{name}</span>
+                      {versions[name] ? <span className="text-muted-foreground">{versions[name]}</span> : null}
+                      {gone ? <span className="text-destructive">官方已无此包</span> : null}
+                      {bad ? (
+                        <span className="text-destructive" data-testid={`pkg-rule-${name}`}>
+                          [{bad.code}] {bad.message.slice(bad.message.indexOf('：') + 1) || '名字不合法'}
+                        </span>
+                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => remove(name)}
+                        aria-label={`移除 ${name}`}
+                        className="rounded-sm p-0.5 hover:bg-muted-foreground/15"
+                        data-testid={`pkg-remove-${name}`}
+                      >
+                        <X className="size-3" />
+                      </button>
+                    </span>
+                  </li>
+                )
+              })}
+            </ul>
+            {kmodSelected.length > 0 ? (
+              <p className="flex items-start gap-1.5 rounded-md border border-[var(--warn)]/40 bg-[var(--warn)]/10 px-2 py-1.5 text-xs" data-testid="package-kmod-warn">
+                <TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-[var(--warn)]" />
+                <span>
+                  含 {kmodSelected.length} 个内核模块包（{kmodSelected.join('、')}）。{KMOD_HINT}
+                </span>
+              </p>
+            ) : null}
+            {selected.some((n) => factoryNames.has(n)) ? (
+              <p className="text-xs text-muted-foreground" data-testid="package-factory-overlap">
+                其中 {selected.filter((n) => factoryNames.has(n)).join('、')} 其实已在出厂包里，加不加都一样。
+              </p>
+            ) : null}
+          </div>
+        ) : null}
       </CardContent>
     </Card>
   )
 }
 
-// ------------------------------------------------------------------ 出厂包（灰显）
+// ------------------------------------------------------------------ 出厂包列表（只读）
 
 function FactoryPackages({
   total,
@@ -210,8 +257,6 @@ function FactoryPackages({
         </Badge>
       </div>
 
-      <p className="text-xs text-muted-foreground">灰底是固件自带的，不能取消。分两组是因为来源不同：「镜像默认」所有同子目标机型都一样，「机型专属」来自 profiles.json 的 device_packages。</p>
-
       {deviceOwn.length > 0 ? (
         <div className="space-y-1">
           <p className="text-xs font-medium text-muted-foreground">机型专属（{deviceOwn.length}）</p>
@@ -227,7 +272,8 @@ function FactoryPackages({
 
       <div className="space-y-1">
         <p className="text-xs font-medium text-muted-foreground">镜像默认（{imageDefault.length}）</p>
-        <ul className="flex max-h-40 flex-wrap gap-1 overflow-y-auto" data-testid="factory-group-list-image">
+        {/* 整卡变宽了，滚动区跟着放宽；默认仍只列 12 个，其余靠「展开全部」 */}
+        <ul className="flex max-h-56 flex-wrap gap-1 overflow-y-auto" data-testid="factory-group-list-image">
           {shownImage.map((p) => (
             <li key={`${p.source}:${p.name}`}>
               <FactoryChip name={p.name} title="镜像默认包" />

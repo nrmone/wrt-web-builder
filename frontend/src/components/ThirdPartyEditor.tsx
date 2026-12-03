@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Switch } from '@/components/ui/switch'
 import { SUPPORTED_SUFFIXES, formatMismatch, issuesForField, parseNameFilter, validateThirdParty, type Issue } from '@/lib/thirdparty'
 import { useSpec } from '@/state/spec'
 
@@ -23,6 +24,9 @@ import { useSpec } from '@/state/spec'
  * 装上的包名会进 `summary.thirdparty_packages`，构建详情里会逐个和固件 manifest 对，
  * 对不上直接判失败（`thirdparty_not_in_manifest`）—— 因为“做出了固件但不是用户要的固件”
  * 比“构建失败”更糟。
+ * 3. 卡片最上方那个开关是**整个卡片**的（不是某一条来源的）：默认复用上次下载的文件。
+ *    后端不比对上游内容（不发 HEAD、不比 Last-Modified），所以这里必须写清“要重下就勾”，
+ *    而日志与摘要会给出命中文件的 sha256 与缓存时间，比对由用户看一眼完成。
  */
 export function ThirdPartyEditor({ backendIssues = [] }: { backendIssues?: Issue[] }) {
   const { spec, patch } = useSpec()
@@ -48,7 +52,7 @@ export function ThirdPartyEditor({ backendIssues = [] }: { backendIssues?: Issue
   return (
     <Card data-testid="thirdparty-card">
       <CardHeader>
-        <CardTitle>4. 第三方包（可选）</CardTitle>
+        <CardTitle>5. 第三方包（可选）</CardTitle>
         <CardDescription>
           填包的显示名和下载地址（只支持 {SUPPORTED_SUFFIXES.join(' / ')}）。地址要直接指到文件本身（带文件名与后缀），
           不填目录页或 GitHub 发布页 —— 这类地址在提交前就会被拦住，不用等构建。能过形状检查的，
@@ -64,6 +68,30 @@ export function ThirdPartyEditor({ backendIssues = [] }: { backendIssues?: Issue
       </CardHeader>
 
       <CardContent className="space-y-3">
+        {/* 下载缓存总开关：放在来源列表**之前**，它作用于整个卡片而不是某一条来源，
+            排在列表里会被误读成“这一条不缓存”。没填来源时置灰（开关无所指）。 */}
+        <div className="flex items-start justify-between gap-3 rounded-md border p-3" data-testid="thirdparty-refresh-row">
+          <div className="min-w-0">
+            <Label htmlFor="thirdparty-refresh" className="text-sm">
+              第三方包：本次全部重新下载
+            </Label>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              默认不勾：同一条地址上次下过就直接复用（存在构建机的{' '}
+              <span className="font-mono">repo-cache/</span> 里，超上限自动按最久没用的清）。
+              后端<b>不会</b>发现源上的文件换了内容 —— 不确定就比对构建日志里的{' '}
+              <span className="font-mono">sha256</span> 与缓存时间，或者直接勾一下：
+              勾上则本次全部重下，新文件仍会写回缓存供下次复用。没填来源时这项没作用。
+            </p>
+          </div>
+          <Switch
+            id="thirdparty-refresh"
+            checked={spec.thirdparty_refresh ?? false}
+            disabled={list.length === 0}
+            onCheckedChange={(on) => patch({ thirdparty_refresh: on })}
+            data-testid="thirdparty-refresh"
+          />
+        </div>
+
         {list.length === 0 ? <p className="text-sm text-muted-foreground">没有第三方包。只用官方仓库的包就不用填这里。</p> : null}
 
         {list.map((tp, i) => {
@@ -180,7 +208,8 @@ export function ThirdPartyEditor({ backendIssues = [] }: { backendIssues?: Issue
           <p className="text-xs text-muted-foreground">
             构建期实际烘进固件的第三方包名会写进构建详情的 <span className="font-mono">summary.thirdparty_packages</span>，
             并逐个和固件 manifest 核对，对不上会以 <span className="font-mono">thirdparty_not_in_manifest</span> 判失败；
-            只进了仓库、没要求装的另有 <span className="font-mono">summary.thirdparty_in_repo</span>。
+            只进了仓库、没要求装的另有 <span className="font-mono">summary.thirdparty_in_repo</span>；
+            本次哪些地址是直接从缓存拿的写在 <span className="font-mono">summary.thirdparty_from_cache</span>。
           </p>
         </div>
       </CardContent>

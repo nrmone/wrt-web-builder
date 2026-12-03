@@ -19,7 +19,7 @@ const TS = Date.now()
 const NAME = `e2e-配方-${TS}`
 const RENAMED = `${NAME}-改名`
 const DRIFT = `e2e-漂移配方-${TS}`
-const PW = { root: 'RootPass-测试-123', wifi: 'WifiKey-测试-4567', pppoe: 'PppPass-测试-789' }
+const PW = { root: 'RootPass-测试-123', pppoe: 'PppPass-测试-789' }
 const GONE_PKG = 'no-such-pkg-zz'
 
 /** 允许出现的失败请求：故意的 409 / 404 / 注入用的 400 */
@@ -82,7 +82,6 @@ try {
       pppoe: { enabled: true, username: 'user@isp.example', password: PW.pppoe },
       lan_ip: '192.168.100.1',
       hostname: 'drift-router',
-      wifi: { ssid: 'e2e-ssid', key: PW.wifi },
       root_password: PW.root,
       ipv6: true,
     },
@@ -238,7 +237,7 @@ async function expectMsg(re) {
 }
 
 function noSecrets(text, where) {
-  const leaked = [PW.root, PW.wifi, PW.pppoe].filter((s) => text.includes(s))
+  const leaked = [PW.root, PW.pppoe].filter((s) => text.includes(s))
   ok &= leaked.length === 0 ? log(`${where} 里搜不到任何口令明文`) : fail(`${where} 出现口令明文：${leaked.join(', ')}`)
   // 顺手把"配方不存密码"这条硬约束做实：脱敏后的字段名也不能带着值出现
   const withValue = /"(root_password|key|password)"\s*:\s*"[^"]+"/.test(text)

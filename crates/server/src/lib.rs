@@ -19,5 +19,6 @@ pub mod db;
 pub mod error;
 pub mod meta;
 pub mod runner;
+pub mod settings;
 pub mod spec;
 pub mod web;

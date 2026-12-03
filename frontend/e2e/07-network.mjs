@@ -3,10 +3,11 @@
  * 跑法：node e2e/07-network.mjs
  *
  * 要验的四件事：
- * 1. 错 IPv4 / PSK 只 7 位 / 开了 PPPoE 但账号空 —— 三种都给字段级提示，卡片 gate=blocked；
+ * 1. 错 IPv4 / 开了 PPPoE 但账号空 / 主机名不合法 —— 三种都给字段级提示，卡片 gate=blocked；
  * 2. 关掉 PPPoE 时账号留空**不报错**（保持 DHCP 是正常配置，跟着后端条件走，别自己多加严）；
  * 3. 含 $ 和 ' 的 root 口令能正常通过校验（前端不拦 + 后端也不挑这个字段）；
- * 4. 提交前摘要里口令是 ***，明文只待在输入框自己的 value 里。
+ * 4. 第 9 步提交卡片的摘要（`build-summary`）里口令是 ***，明文只待在输入框自己的 value 里
+ *    —— 网络卡底部那份「配置摘要」已删，"口令不外泄"这件事现在只有这一个 UI 落点，所以挂在这里。
  *
  * 关于"阻止提交"：真正的"开始构建"按钮在 3.8。这里用两个落点断言：
  *   a) 卡片上的 data-gate（3.8 的提交按钮 disabled 条件就会并上它）；
@@ -68,23 +69,12 @@ try {
   ok &= (await page.getByTestId('net-pppoe-off-hint').isVisible()) ? log('关着时页面说明"留空是正常的"') : fail('关闭 PPPoE 时没有解释文案')
   await expectBackendIgnores({ pppoe: { enabled: false, username: '', password: '' } }, 'pppoe.username')
 
-  // ---------- 4. WiFi PSK 位数 ----------
-  await setField('net-wifi-ssid', 'e2e-ssid')
-  // 提示里说的是"当前 7 位"而不是密码本身 —— 后端就是这么写的，前端照抄：
-  // 把用户刚输入的口令回显到错误提示里，等于把它多复制一份到可能被截图/录屏的地方。
-  await setField('net-wifi-key', '1234567')
-  await expectError('net-wifi-key', 'psk_too_short', '当前 7 位')
-  const pskMsg = await page.getByTestId('net-error-net-wifi-key').innerText()
-  ok &= !pskMsg.includes('1234567') ? log('报错信息里不回显密码本身') : fail(`报错回显了口令：${pskMsg}`)
-  await expectBackendAgrees({ wifi: { ssid: 'e2e-ssid', key: '1234567' } }, 'wifi.key', 'psk_too_short')
-  await setField('net-wifi-key', '')
-  ok &= (await page.getByTestId('net-warning-open_network').isVisible()) && (await gate()) === 'ok'
-    ? log('PSK 留空：只是警告"将生成无加密的开放网络"，不拦提交（后端 check() 也只做 warning）')
-    : fail('PSK 留空时的开放网络警告不对')
-  await setField('net-wifi-key', '12345678')
-  ok &= (await page.getByTestId('net-error-net-wifi-key').count()) === 0 && (await page.getByTestId('net-warning-open_network').count()) === 0
-    ? log('PSK 正好 8 位：报错与警告都撤走')
-    : fail('PSK 8 位时仍有报错或警告')
+  // ---------- 4. 网络卡只剩三行：无线块与底部摘要都没了 ----------
+  for (const gone of ['net-wifi-ssid', 'net-wifi-key', 'net-summary']) {
+    ok &= (await page.getByTestId(gone).count()) === 0
+      ? log(`${gone} 不存在（无线配置已下线 / 摘要改挂到提交卡片）`)
+      : fail(`${gone} 还在页面上`)
+  }
 
   // ---------- 5. 主机名 / 换行 ----------
   await setField('net-hostname', '-bad-name-')
@@ -95,21 +85,23 @@ try {
   // <input> 有 HTML 的"值清洗"规则：赋进去的 \r\n 会被直接去掉（粘贴多行也一样）。
   // 所以 newline_in_value 在这套表单里点不出来 —— 配方那条路也拦（后端存配方前跑 check()）。
   // 前端 lib/network.ts 仍然留着这条规则：它是 spec 校验的一部分，哪天换了 textarea 或从别处灌进 spec 就生效。
-  await setField('net-wifi-ssid', 'bad\nssid')
-  const ssidAfter = await page.getByTestId('net-wifi-ssid').inputValue()
-  ok &= !/[\r\n]/.test(ssidAfter) && (await page.getByTestId('net-error-net-wifi-ssid').count()) === 0 && (await gate()) === 'ok'
-    ? log(`单行输入框把换行吃掉了（框里变成 ${JSON.stringify(ssidAfter)}），所以不会拿一个"看不见但非法"的值去提交`)
-    : fail(`输入框竟然收下了换行：${JSON.stringify(ssidAfter)}`)
-  await expectBackendAgrees({ wifi: { ssid: 'bad\nssid', key: '12345678' } }, 'wifi.ssid', 'newline_in_value')
+  // 无线字段下线后，这条挂在**拨号账号**上（后端 newline_in_value 对它仍然生效）。
+  await setToggle('net-pppoe-enabled', true)
+  await setField('net-pppoe-username', 'bad\nuser')
+  const userAfter = await page.getByTestId('net-pppoe-username').inputValue()
+  ok &= !/[\r\n]/.test(userAfter) && (await page.getByTestId('net-error-net-pppoe-username').count()) === 0 && (await gate()) === 'ok'
+    ? log(`单行输入框把换行吃掉了（框里变成 ${JSON.stringify(userAfter)}），所以不会拿一个"看不见但非法"的值去提交`)
+    : fail(`输入框竟然收下了换行：${JSON.stringify(userAfter)}`)
+  await expectBackendAgrees({ pppoe: { enabled: true, username: 'bad\nuser', password: '' } }, 'pppoe.username', 'newline_in_value')
   const nlRec = await page.request.post(`${BASE}/api/recipes`, {
-    data: { name: `e2e-换行-${TS}`, spec: { version: '25.12.2', target: 'ath79', subtarget: 'generic', profile_key: '8dev_carambola2', wifi: { ssid: 'bad\nssid', key: '12345678' } } },
+    data: { name: `e2e-换行-${TS}`, spec: { version: '25.12.2', target: 'ath79', subtarget: 'generic', profile_key: '8dev_carambola2', pppoe: { enabled: true, username: 'bad\nuser', password: 'whatever' } } },
     headers: { 'content-type': 'application/json' },
   })
   const nlBody = await nlRec.json()
-  ok &= nlRec.status() === 400 && (nlBody?.error?.detail?.errors ?? []).some((e) => e.code === 'newline_in_value' && e.field === 'wifi.ssid')
+  ok &= nlRec.status() === 400 && (nlBody?.error?.detail?.errors ?? []).some((e) => e.code === 'newline_in_value' && e.field === 'pppoe.username')
     ? log('配方这条路也拦得住换行（存之前就 400），不会攒下一条刷上去才炸的配置')
     : fail(`配方没收换行？HTTP ${nlRec.status()} ${JSON.stringify(nlBody).slice(0, 160)}`)
-  await setField('net-wifi-ssid', 'e2e-ssid')
+  await setField('net-pppoe-username', 'user@isp.example')
 
   // ---------- 6. 含 $ 和 ' 的 root 口令：前端不拦，后端也不挑这个字段 ----------
   await setField('net-root-password', PW)
@@ -123,7 +115,7 @@ try {
 
   // 后端也认这份口令：故意塞一个 "-htop" 让请求必然 400，
   // 如果 400 里只提 packages、不提 root_password，就说明口令这关过了（不会真起构建）
-  const resp = await postBuild({ packages: ['-htop'], root_password: PW, pppoe: { enabled: false, username: '', password: '' }, wifi: { ssid: 'e2e-ssid', key: '12345678' }, lan_ip: '192.168.100.1', hostname: 'gw-home' })
+  const resp = await postBuild({ packages: ['-htop'], root_password: PW, pppoe: { enabled: false, username: '', password: '' }, lan_ip: '192.168.100.1', hostname: 'gw-home' })
   const errs = resp?.error?.detail?.errors ?? []
   const pwErr = errs.filter((e) => /root_password/.test(e.field))
   const dashErr = errs.find((e) => e.field === 'packages')
@@ -133,7 +125,7 @@ try {
 
   // 配方这条路也要收得下这份口令（存进去会被脱敏，但 201 说明它没被判非法）
   const rec = await page.request.post(`${BASE}/api/recipes`, {
-    data: { name: `e2e-口令配方-${TS}`, spec: { version: '25.12.2', target: 'ath79', subtarget: 'generic', profile_key: '8dev_carambola2', root_password: PW, pppoe: { enabled: true, username: 'user@isp', password: PW }, wifi: { ssid: 'e2e', key: PW } } },
+    data: { name: `e2e-口令配方-${TS}`, spec: { version: '25.12.2', target: 'ath79', subtarget: 'generic', profile_key: '8dev_carambola2', root_password: PW, pppoe: { enabled: true, username: 'user@isp', password: PW } } },
     headers: { 'content-type': 'application/json' },
   })
   const recBody = await rec.json()
@@ -143,9 +135,12 @@ try {
   await page.request.delete(`${BASE}/api/recipes/${recBody.id}`)
 
   // ---------- 7. 摘要里只有 *** ----------
-  const summary = await page.getByTestId('net-summary').innerText()
+  // 网络卡底部不再有摘要，口令不外泄这件事挂在第 9 步提交卡片的 build-summary 上
+  const buildCard = page.getByTestId('build-panel')
+  ok &= (await buildCard.getByTestId('build-summary').count()) === 1 ? log('提交卡片里有摘要块（build-summary），网络卡底部不再有摘要') : fail('提交卡片里没有 build-summary')
+  const summary = await page.getByTestId('build-summary').innerText()
   ok &= summary.includes('***') && !summary.includes(PW)
-    ? log(`配置摘要里口令是 ***：${summary.replace(/\s+/g, ' ').match(/root 口令 [^\n]*/)?.[0] ?? ''}`)
+    ? log(`提交摘要里口令是 ***：${summary.replace(/\s+/g, ' ').match(/root 口令 [^\n]*/)?.[0] ?? ''}`)
     : fail(`摘要泄露口令或没有 ***：${summary.replace(/\s+/g, ' ').slice(0, 200)}`)
   const bodyText = await page.locator('body').innerText()
   ok &= !bodyText.includes(PW) ? log('整页可见文本里搜不到口令明文') : fail('页面上出现了口令明文')
@@ -156,7 +151,7 @@ try {
   const driftId = await page.request.post(`${BASE}/api/recipes`, {
     data: {
       name: `e2e-需重填-${TS}`,
-      spec: { version: '25.12.2', target: 'ath79', subtarget: 'generic', profile_key: '8dev_carambola2', root_password: PW, pppoe: { enabled: true, username: 'user@isp', password: PW }, wifi: { ssid: 'e2e', key: PW } },
+      spec: { version: '25.12.2', target: 'ath79', subtarget: 'generic', profile_key: '8dev_carambola2', root_password: PW, pppoe: { enabled: true, username: 'user@isp', password: PW } },
     },
     headers: { 'content-type': 'application/json' },
   })
@@ -165,7 +160,7 @@ try {
   await page.getByTestId(`recipe-apply-${drift.id}`).click()
   await page.getByTestId('recipe-apply-result').waitFor({ timeout: 20000 })
 
-  for (const t of ['net-refill-net-root-password', 'net-refill-net-pppoe-password', 'net-refill-net-wifi-key']) {
+  for (const t of ['net-refill-net-root-password', 'net-refill-net-pppoe-password']) {
     const el = page.getByTestId(t)
     ok &= (await el.isVisible().catch(() => false)) ? log(`${t} 提示"配方里原本填过、需重填"`) : fail(`${t} 没出现`)
   }

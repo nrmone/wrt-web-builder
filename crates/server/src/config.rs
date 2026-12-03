@@ -10,20 +10,13 @@ pub enum BuilderMode {
 }
 
 impl BuilderMode {
-    /// 认 `local` / `ssh`（大小写无关）。认不出回 `Local` 并打一条 warn：
-    /// 写错一个字母就回退到旧行为（去连一台根本没起的构建机）更难查。
-    fn parse(raw: &str) -> Self {
+    /// 认 `local` / `ssh`（大小写无关），认不出回 `None`。
+    /// 设置页保存走这个：写错要回 400 字段错误，而不是悄悄按 local 存库。
+    pub fn parse_strict(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "ssh" | "remote" => Self::Ssh,
-            "" | "local" => Self::Local,
-            other => {
-                tracing::warn!(
-                    env = "IWRT_BUILDER_MODE",
-                    value = other,
-                    "不认这个值，按 local 跑（可选：local | ssh）"
-                );
-                Self::Local
-            }
+            "ssh" => Some(Self::Ssh),
+            "local" => Some(Self::Local),
+            _ => None,
         }
     }
 
@@ -44,38 +37,56 @@ impl BuilderMode {
     }
 }
 
-/// 运行期配置，全部来自环境变量（见 README / .env.example）。
-/// 设计原则：每一项都有可用默认值，单用户场景下开箱即跑；密码只从环境读，绝不写进代码或仓库。
+/// 运行期配置。
+///
+/// **只有这些还来自环境变量**（见 README / .env.example）：
+/// `IWRT_LISTEN`、`IWRT_DATA_DIR`、`IWRT_DOWNLOAD_BASE`。
+/// 其余可调项（并发、缓存上限、保留个数、自动刷新、SSH…）已搬到 Web「设置」页，
+/// 落在 app.db 的 `settings` 表里，由 [`crate::settings::Runtime`] 在启动时读出来覆盖这里的默认值。
+/// 为什么必须能运行期改：`Config` 是启动快照，改库不改内存的话，
+/// 页面保存了、下一次构建却还用旧值 —— 现象是「改了没反应」，且没有任何报错。
 #[derive(Debug, Clone)]
 pub struct Config {
     /// 监听地址，默认 0.0.0.0:8080
     pub listen: String,
-    /// 数据目录（app.db / cache / thirdparty / builds）
+    /// 数据目录（app.db / cache / thirdparty / builds）。
+    /// **不上设置页**：app.db 就住在它里面，读设置表得先打开 app.db。
     pub data_dir: PathBuf,
     /// ImmortalWrt 下载站根地址，末尾不带斜杠。换内网镜像只改这一项
     pub download_base: String,
-    /// 启动时是否自动抓取版本列表与 target 列表
+    /// 启动时是否自动抓取版本列表与 target 列表（现由设置页改）
     pub auto_refresh: bool,
-    /// 后台定时刷新间隔（小时）
+    /// 后台定时刷新间隔（小时）（现由设置页改）
     pub refresh_interval_hours: u64,
-    /// snapshots 元数据超过多少小时视为过期（正式版不过期）
+    /// snapshots 元数据超过多少小时视为过期（正式版不过期）（现由设置页改）
     pub snapshots_ttl_hours: i64,
-    /// 保留最近多少个构建的产物，更早的只留日志
+    /// 保留最近多少个构建的产物，更早的只留日志（现由设置页改）
     pub keep_build_artifacts: usize,
-    /// ImageBuilder `ib/` 缓存总量上限（GB）。超了按 LRU 删整个组合目录（见 `build::retention`）
+    /// ImageBuilder 缓存总量上限（GB）。超了按 LRU 删整个组合目录（见 `build::retention`）
+    /// （现由设置页改）
     pub ib_max_gb: u64,
-    /// 构建在本机跑还是 SSH 到远端跑
-    pub builder_mode: BuilderMode,
-    /// 构建工作根目录：`builds/<id>/` 放每次构建的临时目录，`ib/` 放工具链缓存。
+    /// 第三方包下载缓存 `repo-cache/` 总量上限（GB）。超了按 LRU 删整个条目目录
+    /// （一个条目 = 一条 URL 的下载结果，见 `build::repo` 的下载缓存一节）。
     ///
-    /// 以前它在 `SshConfig` 里（叫 `ssh.workdir`），但那等于假设“工作目录在另一台机器”。
-    /// 本机模式下它就是 `/data/builder`，`build/` 里那些阶段不该关心这点。
+    /// 为什么要有上限：第三方包单个可到 200 MB（`repo::MAX_PACKAGE_BYTES`），几条来源留几个月
+    /// 就是几个 GB。不设上限的现象是构建机磁盘满 → 下一次 `make image` 中途挂；
+    /// 定得太小的现象是每次构建都在重下（缓存白做）。默认 2 GB 大致是“十几条常见 GitHub Release 包”。
+    /// （现由设置页改）
+    pub repo_cache_max_gb: u64,
+    /// 构建在本机跑还是 SSH 到远端跑（现由设置页改）
+    pub builder_mode: BuilderMode,
+    /// 构建工作根目录：`builds/<id>/` 放每次构建的临时目录。
+    ///
+    /// **不再可配**：固定由数据目录派生（`derive_paths()`）。
+    /// ssh 模式下它是**构建机上**的同名路径，需要用户自己在构建机上建好。
     pub workdir: String,
-    /// ImageBuilder 下载与解压的缓存目录（按 版本+target+subtarget 组合复用）
+    /// ImageBuilder 下载与解压的缓存目录（按 版本+target+subtarget 组合复用）。
+    /// **不再可配**：固定派生为 `<data_dir>/ib_cache`。
     pub ib_cache_dir: String,
     /// `make image -j<N>` 的 N。`None` = 跑 `nproc`。
-    /// 容器加了 CPU/内存限制时要把这个压下来：默认读的宿主机核数。
+    /// 容器加了 CPU/内存限制时要把这个压下来：默认读的宿主机核数。（现由设置页改）
     pub build_jobs: Option<usize>,
+    /// SSH 连接参数（现由设置页改，口令明文存 app.db —— README §五/§七）
     pub ssh: SshConfig,
 }
 
@@ -96,24 +107,55 @@ fn env_str(key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
-fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
-    match std::env::var(key).ok().filter(|v| !v.trim().is_empty()) {
-        Some(raw) => match raw.trim().parse::<T>() {
-            Ok(v) => v,
-            Err(_) => {
-                tracing::warn!(env = key, value = %raw, "该环境变量不是合法数值，已回退默认值");
-                default
-            }
-        },
-        None => default,
-    }
+/// 代码默认值（`from_env` 与设置页「显式 null = 回到默认」共用一处定义）。
+pub mod defaults {
+    pub const AUTO_REFRESH: bool = true;
+    pub const REFRESH_INTERVAL_HOURS: u64 = 6;
+    pub const SNAPSHOT_TTL_HOURS: i64 = 24;
+    pub const KEEP_BUILD_ARTIFACTS: usize = 10;
+    pub const IB_MAX_GB: u64 = 20;
+    pub const REPO_CACHE_MAX_GB: u64 = 2;
+    pub const SSH_PORT: u16 = 22;
+    pub const SSH_CONNECT_TIMEOUT_SECS: u64 = 15;
 }
 
-fn env_bool(key: &str, default: bool) -> bool {
-    match std::env::var(key).ok().filter(|v| !v.trim().is_empty()) {
-        Some(raw) => matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
-        None => default,
+/// 已从「环境变量」搬到设置页或彻底删除的键。仍然出现在环境里时启动打一条 warn
+/// 并列出它们（`warn_retired_env`）。不加这条的后果：`.env` 里还留着
+/// `IWRT_BUILD_JOBS=16` 或 `IWRT_WORKDIR=/mnt/fast`，改了没反应，日志里也没有任何指向原因的行。
+pub const RETIRED_ENV_KEYS: &[&str] = &[
+    "IWRT_IB_MAX_GB",
+    "IWRT_REPO_CACHE_MAX_GB",
+    "IWRT_KEEP_BUILD_ARTIFACTS",
+    "IWRT_BUILD_JOBS",
+    "IWRT_AUTO_REFRESH",
+    "IWRT_REFRESH_HOURS",
+    "IWRT_SNAPSHOT_TTL_HOURS",
+    "IWRT_BUILDER_MODE",
+    "IWRT_SSH_HOST",
+    "IWRT_SSH_PORT",
+    "IWRT_SSH_USER",
+    "IWRT_SSH_PASSWORD",
+    "IWRT_SSH_CONNECT_TIMEOUT",
+    "IWRT_WORKDIR",
+    "IWRT_IB_CACHE_DIR",
+    "IWRT_SSH_WORKDIR",
+];
+
+/// 环境里还留着已作废的键 → 一条 warn 列出全部。
+pub fn warn_retired_env() {
+    let found: Vec<&str> = RETIRED_ENV_KEYS
+        .iter()
+        .copied()
+        .filter(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()).is_some())
+        .collect();
+    if found.is_empty() {
+        return;
     }
+    tracing::warn!(
+        keys = %found.join(", "),
+        "这些环境变量已移到 Web「设置」页或已删除，此处的值被忽略：可调项请在页面「设置」里改；\
+         IWRT_WORKDIR / IWRT_IB_CACHE_DIR（含旧名 IWRT_SSH_WORKDIR）已固定为 <IWRT_DATA_DIR>/builder 与 <IWRT_DATA_DIR>/ib_cache"
+    );
 }
 
 impl Config {
@@ -122,63 +164,72 @@ impl Config {
             .trim_end_matches('/')
             .to_string();
         let data_dir = PathBuf::from(env_str("IWRT_DATA_DIR", "data"));
-        let builder_mode = BuilderMode::parse(&env_str("IWRT_BUILDER_MODE", "local"));
 
-        // 工作根目录的默认值按模式给：
-        //   local → 数据目录下的 builder/（跟着 /data 卷走，重建容器不丢工具链缓存）
-        //   ssh   → /opt/wrtbuilder（现网 另一台构建机 一直用的那个）
-        // 不这样分开写的代价：本机模式默认去写 /opt/wrtbuilder，那里在容器里通常不存盘，
-        // 重建容器就重新下 100+ MB 工具链，而且缓存上限那个卷保护也管不到它。
-        let workdir_default = match builder_mode {
-            BuilderMode::Local => format!("{}/builder", data_dir.display()),
-            BuilderMode::Ssh => "/opt/wrtbuilder".to_string(),
-        };
-        // 旧名 IWRT_SSH_WORKDIR 继续认（现网 .env 里就是它），但打一条 warn 说明改名了：
-        // 不认旧名的代价是升级后构建默默换到一个空目录，第一反应会是"缓存没了/工具链坏了"。
-        let workdir_raw = {
-            let new = std::env::var("IWRT_WORKDIR").ok().filter(|v| !v.trim().is_empty());
-            let old = std::env::var("IWRT_SSH_WORKDIR").ok().filter(|v| !v.trim().is_empty());
-            match (new, old) {
-                (Some(v), _) => v,
-                (None, Some(v)) => {
-                    tracing::warn!("IWRT_SSH_WORKDIR 已改名 IWRT_WORKDIR（本机/远程都用它），请在 .env 里改过来");
-                    v
-                }
-                (None, None) => workdir_default.clone(),
-            }
-        };
-        let workdir = workdir_raw.trim().trim_end_matches('/').to_string();
-
-        Self {
+        // 下面这些是**代码默认值**，不再从环境读；启动后会被 app.db settings 表里的值覆盖
+        // （见 `crate::settings::Runtime::load`）。NULL（没存过）就保持这里的默认。
+        let mut cfg = Self {
             listen: env_str("IWRT_LISTEN", "0.0.0.0:8080"),
             data_dir,
             download_base: base,
-            auto_refresh: env_bool("IWRT_AUTO_REFRESH", true),
-            refresh_interval_hours: env_parse("IWRT_REFRESH_HOURS", 6),
-            snapshots_ttl_hours: env_parse("IWRT_SNAPSHOT_TTL_HOURS", 24),
-            keep_build_artifacts: env_parse("IWRT_KEEP_BUILD_ARTIFACTS", 10),
-            ib_max_gb: env_parse("IWRT_IB_MAX_GB", 20),
-            builder_mode,
-            workdir: workdir.clone(),
-            ib_cache_dir: env_str("IWRT_IB_CACHE_DIR", &format!("{workdir}/ib"))
-                .trim_end_matches('/')
-                .to_string(),
-            // 不写 = 按 nproc；写成 0 或非法值也当没设（见 env_parse 的回退）
-            build_jobs: std::env::var("IWRT_BUILD_JOBS")
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .and_then(|v| v.parse::<usize>().ok())
-                .filter(|n| *n > 0),
+            auto_refresh: defaults::AUTO_REFRESH,
+            refresh_interval_hours: defaults::REFRESH_INTERVAL_HOURS,
+            snapshots_ttl_hours: defaults::SNAPSHOT_TTL_HOURS,
+            keep_build_artifacts: defaults::KEEP_BUILD_ARTIFACTS,
+            ib_max_gb: defaults::IB_MAX_GB,
+            repo_cache_max_gb: defaults::REPO_CACHE_MAX_GB,
+            builder_mode: BuilderMode::Local,
+            workdir: String::new(),
+            ib_cache_dir: String::new(),
+            build_jobs: None,
             ssh: SshConfig {
-                host: env_str("IWRT_SSH_HOST", "builder.example"),
-                port: env_parse("IWRT_SSH_PORT", 2223u16),
-                user: env_str("IWRT_SSH_USER", "builder"),
-                // 口令只从环境读；日志里必须经 redact() 打码后才输出。
-                // local 模式不需要它（启动日志会说明）。
-                password: std::env::var("IWRT_SSH_PASSWORD").unwrap_or_default(),
-                connect_timeout_secs: env_parse("IWRT_SSH_CONNECT_TIMEOUT", 15u64),
+                host: String::new(),
+                // 通用默认端口；以前代码里抄的是现网的 2223，那属于部署细节不该进默认值
+                port: defaults::SSH_PORT,
+                user: String::new(),
+                // 口令由设置页写入（明文存 app.db）。日志里必须经 redact() 打码后才输出。
+                password: String::new(),
+                connect_timeout_secs: defaults::SSH_CONNECT_TIMEOUT_SECS,
             },
+        };
+        cfg.derive_paths();
+        cfg
+    }
+
+    /// `workdir` / `ib_cache_dir` 固定由数据目录派生（这是**唯一**算这两个路径的地方）：
+    ///   `<data_dir>/builder` 与 `<data_dir>/ib_cache`。
+    ///
+    /// 为什么不再可配：这两个路径以前按模式分叉默认值（local=/data/builder、ssh=/opt/wrtbuilder），
+    /// 升级时旧 `.env` 里的远程路径会被带进本机模式容器，工具链阶段炸在一个容器里根本不存在、
+    /// 也不可写的目录上。派生死掉这一类配置错误；代价是 ssh 模式下构建机上必须预建
+    /// `/data/builder`、`/data/ib_cache`（体检的 `workdir_not_writable` / `ib_cache_not_writable`
+    /// 会给出可直接抄的 mkdir/chown 命令）。
+    pub fn derive_paths(&mut self) {
+        let d = self.data_dir.display().to_string();
+        let d = d.trim_end_matches('/');
+        self.workdir = format!("{d}/builder");
+        self.ib_cache_dir = format!("{d}/ib_cache");
+    }
+
+    /// 升级留下的孤儿缓存：旧布局把工具链缓存在 `<data_dir>/builder/ib`，新布局是 `<data_dir>/ib_cache`。
+    /// 旧目录还在、新目录还是空的 → 打一条 info 说明可以 mv / 可删。
+    /// 不做的后果：`/data` 里同时留着旧 `builder/ib`（约 1.4 GB）和新 `ib_cache`，
+    /// 磁盘看着翻倍，而且没人知道那份旧缓存已经没人用了。
+    pub fn note_legacy_ib_cache(&self) {
+        let old = self.data_dir.join("builder").join("ib");
+        if !old.is_dir() {
+            return;
+        }
+        let new_empty = match std::fs::read_dir(&self.ib_cache_dir) {
+            Err(_) => true,
+            Ok(mut it) => it.next().is_none(),
+        };
+        if new_empty {
+            let old_s = old.display().to_string();
+            let new_s = &self.ib_cache_dir;
+            tracing::info!(
+                "检测到旧工具链缓存位置：新布局用 {new_s}，旧 {old_s} 已不再被读取（约 1.4 GB 孤儿）。\
+                 想省一次重新下载：mv {old_s} {new_s}；不想要就直接删掉旧目录"
+            );
         }
     }
 
@@ -198,110 +249,77 @@ mod tests {
         ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// 把全部已作废的键清干净（compose 用 `${VAR:-}` 传空串也算“设了”）
+    fn clear_retired_env() {
+        for k in RETIRED_ENV_KEYS {
+            std::env::remove_var(k);
+        }
+    }
+
     #[test]
     fn defaults_are_usable_without_env() {
         let _guard = env_guard();
-        for k in ["IWRT_WORKDIR", "IWRT_SSH_WORKDIR", "IWRT_IB_CACHE_DIR", "IWRT_DATA_DIR"] {
-            std::env::remove_var(k);
-        }
+        clear_retired_env();
+        std::env::remove_var("IWRT_DATA_DIR");
         let c = Config::from_env();
         assert_eq!(c.listen, "0.0.0.0:8080");
         assert_eq!(c.download_base, "https://downloads.immortalwrt.org");
-        assert_eq!(c.ssh.port, 2223);
         // 末尾斜杠必须被削掉，否则拼出来的 URL 会出现 //
         assert!(!c.download_base.ends_with('/'));
+        assert_eq!(c.builder_mode, BuilderMode::Local);
+        assert_eq!(c.ssh.port, 22);
+        assert_eq!(c.ssh.host, "");
+        assert!(c.build_jobs.is_none());
     }
 
     #[test]
-    fn bad_number_falls_back_instead_of_panicking() {
+    fn retired_env_keys_are_ignored_not_panned_on() {
+        // 「环境变量不再被读」的钉子：就算 .env 里还留着旧键，也绝不能影响 Config。
+        // 不加这条断言，将来有人把 IWRT_BUILD_JOBS 悄悄接回来，页面与 env 就又开始打架。
         let _guard = env_guard();
-        std::env::set_var("IWRT_KEEP_BUILD_ARTIFACTS", "abc");
+        clear_retired_env();
+        std::env::set_var("IWRT_KEEP_BUILD_ARTIFACTS", "99");
+        std::env::set_var("IWRT_BUILD_JOBS", "16");
+        std::env::set_var("IWRT_BUILDER_MODE", "ssh");
+        std::env::set_var("IWRT_SSH_HOST", "10.0.0.9");
+        std::env::set_var("IWRT_WORKDIR", "/mnt/fast");
+        std::env::set_var("IWRT_IB_CACHE_DIR", "/mnt/ib");
         let c = Config::from_env();
-        assert_eq!(c.keep_build_artifacts, 10);
-        std::env::remove_var("IWRT_KEEP_BUILD_ARTIFACTS");
+        assert_eq!(c.keep_build_artifacts, 10, "IWRT_KEEP_BUILD_ARTIFACTS 已归设置页");
+        assert_eq!(c.build_jobs, None, "IWRT_BUILD_JOBS 已归设置页");
+        assert_eq!(c.builder_mode, BuilderMode::Local, "IWRT_BUILDER_MODE 已归设置页");
+        assert_eq!(c.ssh.host, "", "IWRT_SSH_HOST 已归设置页");
+        clear_retired_env();
     }
 
     #[test]
-    fn builder_mode_defaults_to_local_and_parses_ssh() {
+    fn paths_derive_from_data_dir_only() {
         let _guard = env_guard();
-        std::env::remove_var("IWRT_BUILDER_MODE");
-        assert_eq!(Config::from_env().builder_mode, BuilderMode::Local);
-        std::env::set_var("IWRT_BUILDER_MODE", "SSH");
-        assert_eq!(Config::from_env().builder_mode, BuilderMode::Ssh);
-        // 写错不致于挂：回 local，但日志里有 warn
-        std::env::set_var("IWRT_BUILDER_MODE", "shh");
-        assert_eq!(Config::from_env().builder_mode, BuilderMode::Local);
-        std::env::remove_var("IWRT_BUILDER_MODE");
-    }
-
-    #[test]
-    fn workdir_defaults_follow_the_mode_and_ib_cache_follows_workdir() {
-        let _guard = env_guard();
-        // local：跟着数据目录走（重建容器不丢工具链缓存）
-        std::env::set_var("IWRT_BUILDER_MODE", "local");
+        clear_retired_env();
         std::env::set_var("IWRT_DATA_DIR", "/data");
-        std::env::remove_var("IWRT_WORKDIR");
-        std::env::remove_var("IWRT_IB_CACHE_DIR");
         let c = Config::from_env();
         assert_eq!(c.workdir, "/data/builder");
-        assert_eq!(c.ib_cache_dir, "/data/builder/ib");
+        assert_eq!(c.ib_cache_dir, "/data/ib_cache", "缓存不再是 builder/ib（旧布局）");
 
-        // ssh：保持现网的 /opt/wrtbuilder，升级不会把别人的构建机目录换掉
-        std::env::set_var("IWRT_BUILDER_MODE", "ssh");
+        // 末尾斜杠会被削掉，不出现 //
+        std::env::set_var("IWRT_DATA_DIR", "/srv/wrt/");
         let c = Config::from_env();
-        assert_eq!(c.workdir, "/opt/wrtbuilder");
-        assert_eq!(c.ib_cache_dir, "/opt/wrtbuilder/ib");
+        assert_eq!(c.workdir, "/srv/wrt/builder");
+        assert_eq!(c.ib_cache_dir, "/srv/wrt/ib_cache");
 
-        // compose 里写 ${IWRT_IB_CACHE_DIR:-} 会传**空串**：空串必须回默认，
-        // 否则 ib_cache_dir 变成 ""，工具链阶段会去操作一个没有路径的目录
-        std::env::set_var("IWRT_WORKDIR", "");
-        std::env::set_var("IWRT_IB_CACHE_DIR", "");
-        let c = Config::from_env();
-        assert_eq!(c.workdir, "/opt/wrtbuilder");
-        assert_eq!(c.ib_cache_dir, "/opt/wrtbuilder/ib");
-
-        // 显式覆盖优先于默认，且末尾斜杠会被削掉
-        std::env::set_var("IWRT_WORKDIR", "/mnt/fast/build/ ");
-        let c = Config::from_env();
-        assert_eq!(c.workdir, "/mnt/fast/build");
-        assert_eq!(c.ib_cache_dir, "/mnt/fast/build/ib");
-
-        std::env::remove_var("IWRT_BUILDER_MODE");
+        // 不设 IWRT_DATA_DIR：默认仍是相对的 data（容器外直接跑二进制的行为不变）
         std::env::remove_var("IWRT_DATA_DIR");
-        std::env::remove_var("IWRT_WORKDIR");
-        std::env::remove_var("IWRT_IB_CACHE_DIR");
-    }
-
-    #[test]
-    fn legacy_ssh_workdir_still_works_but_ib_cache_follows_it() {
-        let _guard = env_guard();
-        std::env::set_var("IWRT_BUILDER_MODE", "ssh");
-        std::env::remove_var("IWRT_WORKDIR");
-        std::env::remove_var("IWRT_IB_CACHE_DIR");
-        std::env::set_var("IWRT_SSH_WORKDIR", "/srv/builder");
         let c = Config::from_env();
-        assert_eq!(c.workdir, "/srv/builder");
-        assert_eq!(c.ib_cache_dir, "/srv/builder/ib");
-        // 新名优先，避免两边都设时行为不透明
-        std::env::set_var("IWRT_WORKDIR", "/srv/new");
-        assert_eq!(Config::from_env().workdir, "/srv/new");
-        std::env::remove_var("IWRT_SSH_WORKDIR");
-        std::env::remove_var("IWRT_WORKDIR");
-        std::env::remove_var("IWRT_BUILDER_MODE");
+        assert_eq!(c.workdir, "data/builder");
+        assert_eq!(c.ib_cache_dir, "data/ib_cache");
     }
 
     #[test]
-    fn build_jobs_only_set_when_positive() {
-        let _guard = env_guard();
-        std::env::remove_var("IWRT_BUILD_JOBS");
-        assert_eq!(Config::from_env().build_jobs, None);
-        std::env::set_var("IWRT_BUILD_JOBS", "4");
-        assert_eq!(Config::from_env().build_jobs, Some(4));
-        // 0 与非法值都当没设：`-j0` 会被 make 当成“无限并发”
-        std::env::set_var("IWRT_BUILD_JOBS", "0");
-        assert_eq!(Config::from_env().build_jobs, None);
-        std::env::set_var("IWRT_BUILD_JOBS", "abc");
-        assert_eq!(Config::from_env().build_jobs, None);
-        std::env::remove_var("IWRT_BUILD_JOBS");
+    fn parse_strict_rejects_typo() {
+        assert_eq!(BuilderMode::parse_strict("SSH"), Some(BuilderMode::Ssh));
+        assert_eq!(BuilderMode::parse_strict(" local "), Some(BuilderMode::Local));
+        // 写错要能被 API 层变成字段错误，而不是悄悄吞掉
+        assert_eq!(BuilderMode::parse_strict("shh"), None);
+        assert_eq!(BuilderMode::parse_strict(""), None);
     }
 }

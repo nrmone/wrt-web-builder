@@ -17,7 +17,7 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { fromNow } from '@/lib/format'
-import { formatSummaryList } from '@/lib/imageformats'
+import { formatSummaryList, partsizeSummary } from '@/lib/imageformats'
 import { validateThirdParty } from '@/lib/thirdparty'
 import { useApi } from '@/lib/useApi'
 import { useApplyResult } from '@/state/applyResult'
@@ -27,9 +27,9 @@ import { useSpec } from '@/state/spec'
  * 3.6 配方。
  *
  * 两条硬规矩在 UI 上的落点：
- * 1. 配方里**不存密码**（后端存的时候就把 pppoe.password / wifi.key / root_password 清空，
- *    只留 secret_flags 记"原来填过哪些"）。所以套用后必须明确告诉用户"这三处要重填"，
- *    否则会拿到一份能联网但 WiFi 没密码的固件。
+ * 1. 配方里**不存密码**（后端存的时候就把 pppoe.password / root_password 清空，
+ *    只留 secret_flags 记"原来填过哪些"）。所以套用后必须明确告诉用户"这两处要重填"，
+ *    否则会拿到一份能联网但 root 进不去的固件。
  * 2. 套用时后端逐项复核，但**不会**替用户删掉已经不存在的东西 —— 它把 missing 交回来，
  *    由页面上对应控件标红，删不删是用户的决定。
  */
@@ -150,9 +150,9 @@ export function RecipePanel({ onBackendIssues }: { onBackendIssues?: (issues: Sp
   return (
     <Card data-testid="recipe-panel">
       <CardHeader>
-        <CardTitle>7. 配方</CardTitle>
+        <CardTitle>8. 配方</CardTitle>
         <CardDescription>
-          把当前这份配置存起来下次直接用。配方里不保存任何密码，套用后 PPPoE 口令 / WiFi 密码 / root 密码都要重填。
+          把当前这份配置存起来下次直接用。配方里不保存任何密码，套用后 PPPoE 口令 / root 口令都要重填。
         </CardDescription>
         <CardAction>
           <Button variant="ghost" size="sm" onClick={() => recipes.refresh()} data-testid="recipe-refresh">
@@ -262,9 +262,13 @@ export function RecipePanel({ onBackendIssues }: { onBackendIssues?: (issues: Sp
                         </span>
                         <span>{(r.spec.packages?.length ?? 0) > 0 ? `可选包 ${(r.spec.packages ?? []).length} 个` : '无可选包'}</span>
                         <span>{(r.spec.thirdparty?.length ?? 0) > 0 ? `第三方 ${(r.spec.thirdparty ?? []).length} 条` : '无第三方包'}</span>
-                        {/* 第 6 步之前的老配方没有这个字段：后端按默认值补过再回传，所以这里恒有值；
+                        {/* 配方里存了“本次全部重新下载”就要看出来：套用后开关会是勾上的（不隐藏），
+                            否则用户会奇怪“为什么这条配方每次都重下” */}
+                        {r.spec.thirdparty_refresh ? <span>第三方包：存了“强制重下”</span> : null}
+                        {/* 第 7 步之前的老配方没有这个字段：后端按默认值补过再回传，所以这里恒有值；
                             没有 image_formats 只可能是后端没升级，显示"未记录"而不是拿默认值冒充 */}
-                        <span>格式：{r.spec.image_formats ? formatSummaryList(r.spec.image_formats) : '未记录（按默认）'}</span>
+                        <span>格式：{r.spec.image_formats ? formatSummaryList(r.spec.image_formats, r.spec.target) : '未记录（按默认）'}</span>
+                        <span>根分区大小：{r.spec.image_formats ? partsizeSummary(r.spec.image_formats) : '未记录（按默认）'}</span>
                         <span>改于 {fromNow(r.updated_at)}</span>
                         <span>用过 {fromNow(r.last_used_at)}</span>
                       </p>

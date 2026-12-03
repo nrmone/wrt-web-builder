@@ -361,9 +361,6 @@ pub async fn apply_recipe(meta: &MetaService, db: &Db, id: &str) -> Result<Value
     if flags.pppoe_password {
         need_fill.push("pppoe.password");
     }
-    if flags.wifi_key {
-        need_fill.push("wifi.key");
-    }
     if flags.root_password {
         need_fill.push("root_password");
     }

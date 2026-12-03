@@ -8,6 +8,13 @@
 //! 标记文件记下"当时用的是哪个包、sha256 是什么"，并现场校验 `Makefile/scripts/
 //! staging_dir/target` 四样都在。任一条不满足就重下，**不猜**。
 //!
+//! **官方原件（`内部设计记录 04` §9.2、本文件 §官方原件）**：解压当场还要在 `<key>/` 下（IB 根目录**外**，
+//! 不参与 make）另存两份元数据 —— `.iwrt-ib-config.orig`（官方 `.config` 原件）与
+//! `.iwrt-ib-packages`（官方自带的 `<IB>/packages/` 文件名清单）。它们是这个工具"每次构建先把
+//! ImageBuilder 恢复到官方状态、再注入本次配置"的地基：没有原件就无从判断"机型自带的根分区大小
+//! 是多少"，没有清单就不敢清 `packages/`（清错会把官方预置的 libc/kernel 删掉）。
+//! 缺了就先从保留下来的 `.tar.zst` 里补（不重下 100 MB），补不出来才判不可复用。
+//!
 //! snapshots 的包名官方不带版本号（例如
 //! `immortalwrt-imagebuilder-ath79-generic.Linux-x86_64.tar.zst`），所以文件名一律从同目录
 //! `sha256sums` 里抽，绝不自己拼名字 —— 拼错的现象是工具链阶段 404，用户完全看不出为什么。
@@ -48,6 +55,41 @@ const IB_KERNEL_GLOB: &str = "build_dir/target-*/linux-*";
 const IB_KERNEL_LABEL: &str = "build_dir/*/linux-*（预置的 libc/kernel 包）";
 /// 缓存有效性标记文件（放在 `<ib_cache_dir>/<key>/` 里）
 const READY_MARKER: &str = ".iwrt-ib";
+/// 官方 `.config` 原件（解压当场另存；`build::imagefmt` 每次以它为基线重写）
+pub const CONFIG_ORIG: &str = ".iwrt-ib-config.orig";
+/// 上一次我们写回 `<IB>/.config` 的内容（用来识别"这份缓存被外部改过"）
+pub const CONFIG_LAST: &str = ".iwrt-ib-config.last";
+/// 官方自带的 `<IB>/packages/` 文件名清单（一行一个；`purge_shared_ib_state` 按它决定该留什么）
+pub const PACKAGES_ALLOWLIST: &str = ".iwrt-ib-packages";
+/// `<IB>/packages/` 里 make 自己生成的索引文件（为什么照删见下面 [`purge_ib_packages`]）
+pub const IB_INDEX_FILES: [&str; 5] = [
+    "Packages",
+    "Packages.gz",
+    "Packages.sig",
+    "Packages.bin",
+    "packages.adb",
+];
+
+/// `<ib_cache_dir>/<key>/<name>`：三份元数据都放这里 —— IB 根目录之外，
+/// 既不会被 make 读到，也不会被 ImageBuilder 自己的 `clean` 牵连。
+pub fn sidecar_path(ib_dir: &str, name: &str) -> String {
+    format!("{}/{}", ib_dir.trim_end_matches('/'), name)
+}
+
+/// 官方 `.config` 原件的路径（`imagefmt::apply` 的基线）
+pub fn config_orig_path(ib_dir: &str) -> String {
+    sidecar_path(ib_dir, CONFIG_ORIG)
+}
+
+/// 上次写回的 `.config` 快照路径（手改探测用）
+pub fn config_last_path(ib_dir: &str) -> String {
+    sidecar_path(ib_dir, CONFIG_LAST)
+}
+
+/// 官方包清单路径（`packages/` 清理的白名单）
+pub fn packages_allowlist_path(ib_dir: &str) -> String {
+    sidecar_path(ib_dir, PACKAGES_ALLOWLIST)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
@@ -74,6 +116,13 @@ pub enum ToolError {
 
     #[error("命令执行失败：{0}")]
     Runner(#[from] RunError),
+
+    #[error(
+        "没能从 ImageBuilder 里取出官方原件（{detail}）。\n\
+         这些是每次构建「先恢复官方状态再注入」的地基，缺了不敢接着用这份缓存。\n\
+         修法：删掉 ib/ 缓存里这个组合的目录重新构建（会自动重下载）"
+    )]
+    OfficialCopies { detail: String },
 }
 
 impl From<FetchError> for ToolError {
@@ -198,9 +247,21 @@ pub async fn prepare(
     let url = format!("{}{file}", http.url(&rel_dir));
     let size = http.head_len(&format!("{rel_dir}{file}")).await;
 
-    // 2. 缓存判定：标记文件说"当时就是这套"，且解压结果四样都在
+    // 2. 缓存判定：标记文件说"当时就是这套"，解压结果四样都在，官方原件也在（缺了先补）
     if let Some(m) = read_ready(runner, &dir).await? {
-        if m.file == file && m.sha256 == sha256 && root_ok(runner, &m.root).await? {
+        let stale_pkg = m.file != file || m.sha256 != sha256;
+        let root_good = !stale_pkg && root_ok(runner, &m.root).await?;
+        let has_official = root_good && ensure_official_copies(runner, &dir, &tar, sink).await?;
+        if stale_pkg || !root_good || !has_official {
+            let why = if stale_pkg {
+                "缓存里记的是另一个包（官方换过文件或版本）"
+            } else if !root_good {
+                "上次解压的目录不完整"
+            } else {
+                "缺官方 .config 原件与 packages/ 清单，而且从包体里补不出来"
+            };
+            sink.line(Level::Warn, &format!("ib/{key} 不能复用：{why}，重新下载"));
+        } else {
             sink.line(
                 Level::Info,
                 &format!("复用 ib/{key}（已就绪，跳过下载与解压）：{}", m.root),
@@ -222,12 +283,6 @@ pub async fn prepare(
                 size,
             });
         }
-        let why = if m.file != file || m.sha256 != sha256 {
-            "缓存里记的是另一个包（官方换过文件或版本）"
-        } else {
-            "上次解压的目录不完整"
-        };
-        sink.line(Level::Warn, &format!("ib/{key} 不能复用：{why}，重新下载"));
     }
 
     // 3. 下载（在构建机上 curl，本工具只轮询进度）
@@ -235,6 +290,10 @@ pub async fn prepare(
 
     // 4. 解压
     let root = extract(runner, &dir, &tar, &file, sink, &key).await?;
+
+    // 4b. 钉下"官方状态长什么样"：只有刚解压完的这一刻，`<root>/.config` 与
+    //     `<root>/packages/` 一定是官方原样（之后 `.config` 会被我们改、`packages/` 会被构建污染）。
+    save_official_copies(runner, &dir, &root).await?;
 
     // 5. 写复用标记
     let marker = format!(
@@ -642,6 +701,363 @@ async fn extract(
     Ok(root)
 }
 
+// ---------------------------------------------------------- 官方原件（恢复的地基）----
+
+/// 解压当场把两份官方原件存进 `<ib_cache_dir>/<key>/`：官方 `.config` 与官方自带的
+/// `packages/` 文件名清单。
+///
+/// 为什么必须在解压完这一刻做：这份缓存是跨构建共享的，之后 `<IB>/.config` 会被我们每轮重写
+/// （开「根分区大小」覆盖时还会删掉机型自带那一行，删了就没有回头路），`packages/` 可能被
+/// 上一条构建残留的第三方包污染（见 `内部设计记录 04` §4.6）。不先把"官方原样"钉下来，
+/// 下一次构建就无从判断"机型自带的值到底是多少"、也不敢清 `packages/`（清错会把预置的
+/// libc/kernel 删掉，现象是 `make image` 里报一句与真因毫不相干的 opkg 用法错误）。
+pub async fn save_official_copies(
+    runner: &dyn Runner,
+    dir: &str,
+    root: &str,
+) -> Result<(), ToolError> {
+    let orig = config_orig_path(dir);
+    let cp = runner
+        .exec(&format!(
+            "cp -f {} {}",
+            sh_quote(&format!("{root}/.config")),
+            sh_quote(&orig)
+        ))
+        .await?;
+    if !cp.ok() {
+        return Err(ToolError::OfficialCopies {
+            detail: format!("复制 {root}/.config 失败：{}", cp.first_problem_line()),
+        });
+    }
+    let listing = runner
+        .exec(&format!(
+            "find {} -maxdepth 1 -type f -printf '%f\\n' 2>/dev/null",
+            sh_quote(&format!("{root}/packages"))
+        ))
+        .await?;
+    // `find` 报错（目录不在、没权限）不能当成"官方就是没带包"：写进白名单就是空的，
+    // 下次清理会把 packages/ 里的东西全删掉。宁可在这一关就报出来。
+    if !listing.ok() {
+        return Err(ToolError::OfficialCopies {
+            detail: format!(
+                "列 {root}/packages 失败：{}",
+                listing.first_problem_line()
+            ),
+        });
+    }
+    runner
+        .write_text(&packages_allowlist_path(dir), &join_allowlist(&split_names(&listing.stdout)))
+        .await?;
+    Ok(())
+}
+
+/// 命中缓存但缺官方原件（本次改动上线前建的缓存）：从保留下来的 `.tar.zst` 里补。
+///
+/// 返回 `false` = 补不出来，调用方会判这份缓存不可复用；但走下载路径时
+/// `download()` 开头会先校已存在包体的 sha256，对上就只重跑解压，不会白下 100 MB。
+/// 补的成本只有两次读包体（实测 x86 54 MB / ath79 105 MB，几秒）。
+async fn ensure_official_copies(
+    runner: &dyn Runner,
+    dir: &str,
+    tar: &str,
+    sink: &dyn Progress,
+) -> Result<bool, RunError> {
+    if runner.remote_exists(&config_orig_path(dir)).await?
+        && runner.remote_exists(&packages_allowlist_path(dir)).await?
+    {
+        return Ok(true);
+    }
+    if runner.remote_size(tar).await?.unwrap_or(0) == 0 {
+        return Ok(false);
+    }
+    let listing = runner
+        .exec(&format!("tar -I zstd -tf {} 2>/dev/null", sh_quote(tar)))
+        .await?;
+    if !listing.ok() {
+        return Ok(false);
+    }
+    let Some(member) = parse_config_member(&listing.stdout) else {
+        return Ok(false);
+    };
+    let work = format!("{dir}/.sidecar");
+    runner.mkdir_p(&work).await?;
+    // 只解那一个成员（几 KB），不解整包；解完直接把 `<root>/.config` 挪到元数据位置
+    let cmd = format!(
+        "tar -I zstd -xf {tar} -C {work} {member} && mv {from} {orig} && rm -rf {work}",
+        tar = sh_quote(tar),
+        work = sh_quote(&work),
+        member = sh_quote(&member),
+        from = sh_quote(&format!("{work}/{member}")),
+        orig = sh_quote(&config_orig_path(dir)),
+    );
+    let out = runner.exec(&cmd).await?;
+    if !out.ok() {
+        runner.rm_rf(&work, dir).await.ok();
+        return Ok(false);
+    }
+    let names = parse_packages_allowlist(&listing.stdout);
+    runner
+        .write_text(&packages_allowlist_path(dir), &join_allowlist(&names))
+        .await?;
+    sink.line(
+        Level::Info,
+        "已从包体里补出官方 .config 原件与 packages/ 清单（老缓存升级，没重下也没重解压）",
+    );
+    Ok(true)
+}
+
+/// 从 `tar -tf` 的清单里找出顶层那个 `.config` 成员（形如 `<root>/.config`）。
+/// `<root>/target/…/.config`、`<root>/build_dir/…/.config` 这类嵌套的**不算** ——
+/// 它们不是 make 读的那一份。
+pub fn parse_config_member(listing: &str) -> Option<String> {
+    listing
+        .lines()
+        .map(str::trim)
+        .find(|l| {
+            let l = l.trim_end_matches('/');
+            let path = l.strip_prefix("./").unwrap_or(l);
+            let mut it = path.split('/');
+            it.next().is_some_and(|h| !h.is_empty()) && it.next() == Some(".config") && it.next().is_none()
+        })
+        .map(str::to_string)
+}
+
+/// 从 `tar -tf` 的清单里挑出官方自带的包文件名：`<root>/packages/<文件>` → `<文件>`。
+/// 目录成员（以 `/` 结尾）与更深一层的（`packages/<子目录>/…`）不算 ——
+/// 实测官方 IB 的 `packages/` 就是平铺的（24.10.7 ath79 = `Packages`、`README.md`；
+/// 25.12.2 x86 = `README.md`、`base-files-*.apk`、`kernel-*.apk`、`libc-*.apk`）。
+pub fn parse_packages_allowlist(listing: &str) -> Vec<String> {
+    listing
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim_end_matches('/');
+            if l.ends_with('/') {
+                return None;
+            }
+            let path = l.strip_prefix("./").unwrap_or(l);
+            let mut it = path.split('/');
+            let head = it.next()?;
+            if head.is_empty() || it.next()? != "packages" {
+                return None;
+            }
+            let name = it.next()?;
+            if name.is_empty() || it.next().is_some() {
+                return None;
+            }
+            Some(name.to_string())
+        })
+        .collect()
+}
+
+/// 拆 `find -printf '%f\n'` 的输出（一行一个名字，顺带挡掉名字里带 `/` 的意外）。
+fn split_names(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.contains('/') && *l != "." && *l != "..")
+        .map(str::to_string)
+        .collect()
+}
+
+/// 白名单文件的写法：排序（下次好 diff）、一行一个、以换行结尾。
+pub fn join_allowlist(names: &[String]) -> String {
+    let mut sorted: Vec<&String> = names.iter().collect();
+    sorted.sort();
+    let mut s = String::new();
+    for n in sorted {
+        s.push_str(n);
+        s.push('\n');
+    }
+    s
+}
+
+/// 读白名单（不存在 = 这份缓存没钉过官方状态，调用方应拒绝清理）。
+pub async fn read_allowlist(runner: &dyn Runner, dir: &str) -> Result<Vec<String>, RunError> {
+    let out = runner
+        .exec(&format!(
+            "cat {} 2>/dev/null || true",
+            sh_quote(&packages_allowlist_path(dir))
+        ))
+        .await?;
+    Ok(split_names(&out.stdout))
+}
+
+// ----------------------------------------- 共享缓存里的“上一轮残留”清理（E + G）----
+
+/// 一次清理的结果。进日志也进 `build_summary`：“本次到底清了什么”必须看得见，
+/// 否则下次排查时只能猜。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Purged {
+    /// `<IB>/packages/` 里删掉的残留包文件（上一轮的第三方包，官方自带的那些不在此列）
+    pub packages: Vec<String>,
+    /// 删掉的包索引文件（`Packages*` / `packages.adb`）：make 会重建，列出来是为了看得懂日志
+    pub indexes: Vec<String>,
+    /// 删掉的 `<IB>/build_dir/target-*/root-*` 目录（绝对路径）
+    pub root_dirs: Vec<String>,
+    /// 白名单缺失（本机制上线前建的老缓存）→ 没敢清 `packages/`
+    pub allowlist_missing: bool,
+    /// 没删干净的条目（带路径与原因）。不算构建失败，但必须进日志：
+    /// 它意味着下一次构建可能看到上一轮的残留。
+    pub failed: Vec<String>,
+}
+
+// 关于 [`IB_INDEX_FILES`]（上面那些名字）：它们**不管在不在官方清单里都删**（与残留包不同）。
+// IB Makefile 的 `package_reload` 就是“索引不在 → `$(MAKE) package_index` 重建”，删了只会多一句
+// “Package list missing or not up-to-date, generating it.”；**留着**才会出问题：上一轮的残留包
+// 已被收尾删掉，但索引里还写着它（删文件不会让其它文件变新，所以 make 不会主动重建），
+// 下一次装包会报 `Unable to open package file` 或把不存在的包列进依赖图。
+
+/// 把共享的 ImageBuilder 缓存恢复到“接近刚解压”的状态：
+/// E 清 `<IB>/packages/` 里上一轮留下的第三方包，G 删 `build_dir/target-*/root-*`。
+///
+/// 为什么必须有这一步（两条都是实测过的现场，见 `内部设计记录 04` §4.6、§9.7）：
+///
+/// * **E**：`<IB>/packages/` 是 IB 自己的包源（opkg 时代 `src imagebuilder file:packages`，
+///   apk 时代 `--repository $(PACKAGE_DIR)/packages.adb`）。第三方包会复制到这里，正常收尾会删；
+///   但**被杀 / 断电 / 进程没走到收尾**就没人删。现象：下一次构建的 `make package_install`
+///   把上一次的包当本地源装进镜像 —— 用户没勾它，但它装进了 rootfs。
+/// * **G**：`make image` 被杀后 `build_dir/target-*/root-*` 会剩半截 rootfs（apk 的 `lib/apk/db` 还在）。
+///   下一次构建走到 `include/image.mk` 的 `_call_image: rm -rf $(TARGET_DIR)`（编译完、组镜像前），
+///   `rm: cannot remove .../root-ath79/lib/apk/db: Directory not empty` → 退出码 2。
+///   同 subtarget 的组合共用一份 `build_dir`，换一个同 subtarget 的 profile 也会撞。
+///
+/// **不得删 `build_dir/target-*/linux-*`**：libc / kernel 的包文件就在 `LINUX_DIR` 下
+/// （`include/image.mk:219-220` 先找 `$(LINUX_DIR)/*.ipk` 再找 `$(PACKAGE_DIR)/*.ipk`）。
+/// 删了会看到 `ERROR: Unable to find a kernel for the target` / `Unable to select packages`，
+/// 现象完全不像“我们清错了地方”，而且等于把这份缓存半损坏（下次更慢、更容易错）。
+pub async fn purge_shared_ib_state(
+    runner: &dyn Runner,
+    ib_dir: &str,
+    ib_root: &str,
+) -> Result<Purged, RunError> {
+    let mut out = Purged {
+        allowlist_missing: read_allowlist(runner, ib_dir).await?.is_empty(),
+        ..Purged::default()
+    };
+    purge_ib_packages(runner, ib_dir, ib_root, &mut out).await?;
+    purge_ib_rootfs(runner, ib_root, &mut out).await?;
+    Ok(out)
+}
+
+/// E：按官方清单删掉 `<IB>/packages/` 里多出来的普通文件。
+///
+/// 只处理 `maxdepth 1` 的普通文件（实测官方 `packages/` 就是平铺的），
+/// 不递归删子目录：子目录里可能放着官方预置的包文件，误删一次就要重下 100 MB 才能恢复。
+async fn purge_ib_packages(
+    runner: &dyn Runner,
+    ib_dir: &str,
+    ib_root: &str,
+    out: &mut Purged,
+) -> Result<(), RunError> {
+    let allow = read_allowlist(runner, ib_dir).await?;
+    let pkgs = format!("{ib_root}/packages");
+    let listing = runner
+        .exec(&format!(
+            "find {} -maxdepth 1 -type f -printf '%f\\n' 2>/dev/null || true",
+            sh_quote(&pkgs)
+        ))
+        .await?;
+    let found = split_names(&listing.stdout);
+    let mut stale: Vec<String> = Vec::new();
+    let mut idx: Vec<String> = Vec::new();
+    for n in found {
+        if IB_INDEX_FILES.contains(&n.as_str()) {
+            // 索引文件不看白名单、照删：缺了 make 会重建（`package_reload`），
+            // 留着才会让索引里写着已被删掉的包
+            idx.push(n);
+        } else if allow.is_empty() {
+            // 白名单缺失就不清残留包：少清一次只是残留，多清一次会直接让构建挂
+            // （官方预置的 libc/kernel 没了，只会得到一句与真因不相干的 opkg 用法错）
+        } else if !allow.contains(&n) {
+            stale.push(n);
+        }
+    }
+    let doomed: Vec<&String> = idx.iter().chain(stale.iter()).collect();
+    if doomed.is_empty() {
+        return Ok(());
+    }
+    // 一次 exec 删完（名字逐个 shell 引号：包文件名里可能带 `~`、`+`）
+    let names: Vec<String> = doomed.iter().map(|n| sh_quote(&format!("{pkgs}/{n}"))).collect();
+    let rm = runner.exec(&format!("rm -f {}", names.join(" "))).await?;
+    if !rm.ok() {
+        // 删不掉不中断构建（固件可能仍然正常），但必须说破：下一次可能把这次的包当包源
+        out.failed.push(format!("{pkgs} 清理失败：{}", rm.first_problem_line()));
+    } else {
+        out.packages.extend(stale);
+        out.indexes.extend(idx);
+    }
+    Ok(())
+}
+
+/// G：删掉 `<IB>/build_dir/target-*/root-*`（半截 rootfs）。
+///
+/// `find -maxdepth 2 -type d -name 'root-*'` 也会把 `kernel-*`、`rootless_*` 这类名字带进来，
+/// 所以下面还要确认“父亲那一层是 `target-*`”才删（宁可漏删，不要误删）。
+async fn purge_ib_rootfs(runner: &dyn Runner, ib_root: &str, out: &mut Purged) -> Result<(), RunError> {
+    let bd = format!("{ib_root}/build_dir");
+    let listing = runner
+        .exec(&format!(
+            "find {} -maxdepth 2 -type d -name 'root-*' -printf '%p\\n' 2>/dev/null || true",
+            sh_quote(&bd)
+        ))
+        .await?;
+    let dirs: Vec<String> = listing
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && p.starts_with(&bd))
+        .map(str::to_string)
+        .filter(|p| {
+            let name = std::path::Path::new(p).file_name().and_then(|n| n.to_str());
+            let parent = std::path::Path::new(p)
+                .parent()
+                .and_then(|x| x.file_name())
+                .and_then(|n| n.to_str());
+            name.is_some_and(|n| n.starts_with("root-"))
+                && parent.is_some_and(|n| n.starts_with("target-"))
+        })
+        .collect();
+    for d in &dirs {
+        // 前缀锁在 IB 根里：路径是远端 `find` 输出的，不能让一条怪输出删到 IB 外面
+        if let Err(e) = runner.rm_rf(d, ib_root).await {
+            out.failed.push(format!("删 {d} 失败：{e}"));
+        } else {
+            out.root_dirs.push(d.clone());
+        }
+    }
+    Ok(())
+}
+
+/// 给日志用的一句话：本次清了什么（没清就说“没残留”）。
+pub fn describe_purge(p: &Purged) -> String {
+    let mut s = String::from("共享 ImageBuilder 缓存清理：");
+    if p.allowlist_missing {
+        s.push_str("没拿到官方包清单（老缓存），残留包本次没清；");
+    } else if p.packages.is_empty() {
+        s.push_str("packages/ 没残留包；");
+    } else {
+        s.push_str(&format!(
+            "packages/ 删残留包 {} 个（{}）；",
+            p.packages.len(),
+            p.packages.join(", ")
+        ));
+    }
+    if !p.indexes.is_empty() {
+        s.push_str(&format!(
+            "顺带删了 {} 个包索引（{}，make 会重建）；",
+            p.indexes.len(),
+            p.indexes.join(", ")
+        ));
+    }
+    s.push_str(&format!(
+        "build_dir 删 root-* 残留 {} 个（linux-* 不动）",
+        p.root_dirs.len()
+    ));
+    if !p.failed.is_empty() {
+        s.push_str(&format!("；没删干净：{}", p.failed.join("；")));
+    }
+    s
+}
+
 /// 完整性探针：五项都要在。缺哪一项就输出 `MISS <名字>`，最后一行 `END` 用来说明"探针跑完了"
 /// —— 没有它，SSH 层的输出被截断时会被误判成"都齐"。
 fn ib_probe(root: &str) -> String {
@@ -857,6 +1273,76 @@ mod tests {
             ib_key("snapshots", "armsr", "armv8"),
             "snapshots-armsr-armv8"
         );
+    }
+
+    /// 官方包体清单的真实片段（`tar -I zstd -tf` 实跑截的）。
+    const REAL_X86_LISTING: &str = "\
+immortalwrt-imagebuilder-25.12.2-x86-64.Linux-x86_64/
+immortalwrt-imagebuilder-25.12.2-x86-64.Linux-x86_64/rules.mk
+immortalwrt-imagebuilder-25.12.2-x86-64.Linux-x86_64/.config
+immortalwrt-imagebuilder-25.12.2-x86-64.Linux-x86_64/build_dir/
+immortalwrt-imagebuilder-25.12.2-x86-64.Linux-x86_64/build_dir/target-x86_64_glibc/linux-ath79/foo/.config
+immortalwrt-imagebuilder-25.12.2-x86-64.Linux-x86_64/packages/
+immortalwrt-imagebuilder-25.12.2-x86-64.Linux-x86_64/packages/README.md
+immortalwrt-imagebuilder-25.12.2-x86-64.Linux-x86_64/packages/base-files-1950~0c4cd0f9920a.apk
+immortalwrt-imagebuilder-25.12.2-x86-64.Linux-x86_64/packages/kernel-6.12.103~0413601b1c3f0490e17f340fe09229ea-r1.apk
+immortalwrt-imagebuilder-25.12.2-x86-64.Linux-x86_64/packages/libc-1.2.5-r5.apk
+immortalwrt-imagebuilder-25.12.2-x86-64.Linux-x86_64/target/linux/x86/image/Makefile
+";
+
+    /// 补建老缓存时只能拿顶层那份 `.config`：拿错就是把 build_dir 里的东西当原件，
+    /// 下一次“沿随机型”会沿到一个不存在的东西上。
+    #[test]
+    fn config_member_is_the_top_level_one_only() {
+        assert_eq!(
+            parse_config_member(REAL_X86_LISTING).as_deref(),
+            Some("immortalwrt-imagebuilder-25.12.2-x86-64.Linux-x86_64/.config")
+        );
+        // 带 ./ 前缀的写法也认，并且**原样返回** —— 剔掉 ./ 可能让 `tar -xf` 匹配不上成员名
+        assert_eq!(
+            parse_config_member("./ib-1.0/.config\n./ib-1.0/target/x/.config\n").as_deref(),
+            Some("./ib-1.0/.config")
+        );
+        assert_eq!(parse_config_member("ib-1.0/Makefile\n"), None);
+        assert_eq!(parse_config_member(""), None);
+    }
+
+    /// 白名单必须是“官方自带的那几个”：多了会删掉预置包（make 报那句著名的零参数错），
+    /// 少了会把残留包留下（下一条构建把别人的包当包源）。
+    #[test]
+    fn allowlist_picks_flat_package_dir_entries() {
+        let got = parse_packages_allowlist(REAL_X86_LISTING);
+        assert_eq!(
+            got,
+            vec![
+                "README.md",
+                "base-files-1950~0c4cd0f9920a.apk",
+                "kernel-6.12.103~0413601b1c3f0490e17f340fe09229ea-r1.apk",
+                "libc-1.2.5-r5.apk",
+            ]
+        );
+        // 24.10（opkg）只有索引与 README；没带包就不允许多删
+        let ath79 = "ib/packages/\nib/packages/Packages\nib/packages/README.md\n";
+        assert_eq!(
+            parse_packages_allowlist(ath79),
+            vec!["Packages", "README.md"]
+        );
+        // 目录成员、更深一层、以及 `packages` 出现在其它位置的，全部不算
+        assert!(
+            parse_packages_allowlist("ib/target/packages/x.apk\nib/packages/sub/y.apk\n").is_empty()
+        );
+        // 排好序、一行一个、以换行结尾：下次好 diff
+        assert_eq!(join_allowlist(&["b.apk".into(), "a.apk".into()]), "a.apk\nb.apk\n");
+    }
+
+    #[test]
+    fn sidecar_paths_live_outside_the_ib_root() {
+        // 三份元数据都在 `<ib_cache_dir>/<key>/` 下、IB 根目录外：不参与 make，
+        // 也不会被 ImageBuilder 自己的 clean 牵连
+        let dir = "/opt/wrtbuilder/ib/25.12.2-x86-64";
+        assert_eq!(config_orig_path(dir), format!("{dir}/.iwrt-ib-config.orig"));
+        assert_eq!(config_last_path(dir), format!("{dir}/.iwrt-ib-config.last"));
+        assert_eq!(packages_allowlist_path(dir), format!("{dir}/.iwrt-ib-packages"));
     }
 
     #[test]

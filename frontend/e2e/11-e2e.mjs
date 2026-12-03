@@ -1,15 +1,14 @@
 /**
  * 3.11 端到端走查：真后端 + 真构建机，浏览器里从头到尾一遍。
  *
- * 跑法（口令只从 env 进脚本，不写进任何文件；后端凭据可以从正在运行的后端进程环境里取）：
- *   PID=$(pgrep -x iwrt-builder | tail -1)
- *   PW=$(tr '\0' '\n' < /proc/$PID/environ | sed -n 's/^IWRT_SSH_PASSWORD=//p')
- *   IWRT_SSH_PASSWORD="$PW" node frontend/e2e/11-e2e.mjs
+ * 跑法（本机模式默认不用任何凭据）：
+ *   node frontend/e2e/11-e2e.mjs
  *
- * 为什么这条要冷跑（IWRT_IB_MAX_GB=0 让后端开局清掉 ib/）：
+ * 为什么这条要冷跑（脚本在起后端前删掉 <数据目录>/ib_cache）：
  * "工具链下载百分比"只有在真的下载时才有。缓存热着时这一屏是"复用缓存"，
- * 而契约要的是百分比进度条 —— 所以开局清一次缓存。**只清一次**：带着 0 连跑多条构建，
- * 收尾淘汰会删掉下一条排队构建正在用的工具链（08 里踩过两次，现象是 make 里 wget exited with error 4）。
+ * 而契约要的是百分比进度条 —— 所以开局清一次缓存。
+ * （0.2.0 起可调项在 app.db 的设置页里，不再从 env 读：脚本起服务后先 PUT /api/settings
+ *   把 auto_refresh 关掉再走查，免得刷新循环和走查抢官方站。）
  *
  * 第三方包这条用的是 25.12 的 apk 而不是 ipk：24.10 的 ipk 喂给 25.12 的 apk 会 rc=99
  * `v2 package format error`（内部设计记录 04 §4.3 ⑤ 实测），构建直接失败。ipk 那条路 P2 在 24.10 上实测过。
@@ -73,7 +72,7 @@ function serverPid() {
   return alive.length ? Number(alive[alive.length - 1]) : 0
 }
 
-/** 冷启动后端：IWRT_IB_MAX_GB=0 让启动清理把 ib/ 清空（工具链必须真下载才有百分比） */
+/** 冷启动后端：先删 <数据目录>/ib_cache（工具链必须真下载才有百分比），起服务后播种 auto_refresh=off */
 async function restartServerCold() {
   const old = serverPid()
   if (old) {
@@ -81,26 +80,24 @@ async function restartServerCold() {
     log(`kill 旧后端 pid=${old}`)
     await sleep(1500)
   }
-  const env = { ...process.env, IWRT_AUTO_REFRESH: '0', IWRT_IB_MAX_GB: '0' }
+  // 数据目录 = 服务 cwd 下的 ./data（不设 IWRT_DATA_DIR 时的默认）；工具链缓存在 <数据>/ib_cache
+  execSync(`rm -rf ${REPO}/data/ib_cache`, { shell: '/bin/bash' })
+  const env = { ...process.env }
   delete env.TMPDIR // 继承沙箱 TMPDIR 的话，沙箱目录一消失配置注入就报"本地文件读写失败"
   const out = openSync(SERVER_LOG, 'a')
   const err = openSync(SERVER_LOG, 'a')
   const p = spawn(SERVER_CMD, { cwd: REPO, detached: true, stdio: ['ignore', out, err], env })
   p.unref()
   await waitHealth(120_000)
-  // 启动清理是异步的，没清完就提交会和它抢 ib/
-  const deadline = Date.now() + 90_000
-  let cleared = false
-  while (Date.now() < deadline) {
-    const txt = execSync(`tail -c 8000 ${SERVER_LOG}`, { encoding: 'utf8', shell: '/bin/bash' })
-    if (txt.includes('ib/ 缓存') || txt.includes('启动检查 ib')) {
-      cleared = true
-      break
-    }
-    await sleep(2000)
-  }
-  await sleep(3000)
-  log(`后端起来了 pid=${p.pid}（ib 上限 0 → 启动清空，工具链必须真下载；清理日志${cleared ? '已看到' : '没看到'}）`)
+  // 播种：关掉自动刷新（否则常驻循环会打官方站，和走查里的手动刷新抢）
+  const r = await fetch(`${API}/api/settings`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ auto_refresh: false }),
+  })
+  if (!r.ok) throw new Error(`播种设置失败：PUT /api/settings ${r.status}`)
+  await sleep(1000)
+  log(`后端起来了 pid=${p.pid}（ib_cache 已删 → 工具链必须真下载；auto_refresh 已播种为关）`)
   return p.pid
 }
 
@@ -121,9 +118,8 @@ async function waitStatus(id, want, timeout) {
 
 try {
   const DRY = process.env.E2E11_DRY === '1'
-  if (!process.env.IWRT_SSH_PASSWORD && !DRY) {
-    throw new Error('缺 IWRT_SSH_PASSWORD：脚本要重启后端做冷缓存，没凭据就起不来（口令只走 env，脚本里不写死）')
-  }
+  // 本机模式（默认）不需要凭据；要冷跑 ssh 模式的话，连接信息在设置页/app.db 里，
+  // 脚本冷启动会把 app.db 里的设置原样带过去（重启不清设置）。
   mkdirSync(WORK_DIR, { recursive: true })
   if (!DRY) await restartServerCold()
 
@@ -203,7 +199,8 @@ try {
     await page.getByTestId('pkg-chip-' + name).waitFor({ timeout: 20_000 })
   }
   log('3b) 可选包加了 curl、htop（Combobox 里带版本串，出厂包不在候选里）')
-  await focusShot(page, 'package-card', '11-03-packages.png')
+  // 拆卡后这张是「4. 定制软件包」；出厂清单在另一张 factory-package-card 里（由 04 逐项核对）
+  await focusShot(page, 'custom-package-card', '11-03-packages.png')
 
   // ---------- 4. 第三方包（25.12 用 apk：ipk 喂给 apk 会 rc=99，见 内部设计记录 04 §4.3 ⑤） ----------
   await page.getByTestId('tp-add').click()
@@ -260,16 +257,20 @@ try {
   if ((await sw.getAttribute('aria-checked')) !== 'true') await sw.click()
   await page.getByTestId('net-pppoe-username').fill('e2e-user@isp')
   await page.getByTestId('net-pppoe-password').fill(PW)
-  await page.getByTestId('net-wifi-ssid').fill('e2e-ap')
-  await page.getByTestId('net-wifi-key').fill(PW)
   await page.getByTestId('net-root-password').fill(PW)
   const ipv6 = page.getByTestId('net-ipv6')
-  if ((await ipv6.getAttribute('aria-checked')) === 'true') await ipv6.click() // 关掉 IPv6
-  await page.getByTestId('net-summary').waitFor({ timeout: 10_000 })
-  const netSummary = await page.getByTestId('net-summary').innerText()
+  // 「保留 IPv6」默认开（= 不碰官方默认）；这里关掉 = 彻底禁用。
+  // 点击条件只看当前开关态（true 就点），方向跟改名前完全一致，没有任何取反
+  if ((await ipv6.getAttribute('aria-checked')) === 'true') await ipv6.click()
+  // 网络卡底部不再有「配置摘要」：口令打码这件事挂在第 9 步提交卡片的 build-summary 上
+  await page.getByTestId('build-summary').waitFor({ timeout: 10_000 })
+  ok.v &= (await page.getByTestId('net-summary').count()) === 0
+    ? log('6a) 网络卡底部没有配置摘要块了')
+    : fail('网络卡底部还留着 net-summary')
+  const netSummary = await page.getByTestId('build-summary').innerText()
   const pwLeakInSummary = netSummary.includes(PW)
-  ok.v &= /PPPoE/.test(netSummary) && /192\.168\.7\.7/.test(netSummary) && /e2e-router/.test(netSummary) && !pwLeakInSummary && netSummary.includes('***')
-    ? log(`6) 网络配置填好（PPPoE / LAN 192.168.7.7 / 主机名 e2e-router / WiFi SSID+PSK / IPv6 关闭），摘要里口令是 ***`)
+  ok.v &= /PPPoE/.test(netSummary) && /192\.168\.7\.7/.test(netSummary) && /e2e-router/.test(netSummary) && !pwLeakInSummary && netSummary.includes('***') && netSummary.includes('保留 IPv6') && netSummary.includes('彻底禁用')
+    ? log(`6) 网络配置填好（PPPoE / LAN 192.168.7.7 / 主机名 e2e-router / 不保留 IPv6＝彻底禁用），提交摘要里口令是 ***`)
     : fail(`网络摘要不对或泄漏明文：${netSummary.replace(/\n/g, ' | ').slice(0, 240)}`)
   await focusShot(page, 'network-panel', '11-06-network.png')
 
@@ -296,13 +297,12 @@ try {
     ? log(`6.5b) 套用之后后端明写不存密码：${apply2.slice(0, 110)}…`)
     : fail(`套用带口令的配方没有 secrets_not_stored：${apply2.slice(0, 200)}`)
   await page.getByTestId('recipe-apply-close').click().catch(() => null)
-  const pwBoxes = await page.evaluate(() => ['net-pppoe-password', 'net-wifi-key', 'net-root-password'].map((t) => document.querySelector(`[data-testid="${t}"]`)?.value ?? null))
-  ok.v &= pwBoxes.every((x) => x === '') ? log('    套用之后三个口令框是空的（配方里本来就没有明文）') : fail(`套用之后口令框不是空的：${JSON.stringify(pwBoxes)}`)
+  const pwBoxes = await page.evaluate(() => ['net-pppoe-password', 'net-root-password'].map((t) => document.querySelector(`[data-testid="${t}"]`)?.value ?? null))
+  ok.v &= pwBoxes.every((x) => x === '') ? log('    套用之后两个口令框是空的（配方里本来就没有明文）') : fail(`套用之后口令框不是空的：${JSON.stringify(pwBoxes)}`)
   // 重填（重新构建要重填就是这句的实际意思）
   await page.getByTestId('net-pppoe-password').fill(PW)
-  await page.getByTestId('net-wifi-key').fill(PW)
   await page.getByTestId('net-root-password').fill(PW)
-  const netSummary2 = await page.getByTestId('net-summary').innerText()
+  const netSummary2 = await page.getByTestId('build-summary').innerText()
   ok.v &= netSummary2.includes('***') && !netSummary2.includes(PW)
     ? log('    重填之后摘要里口令仍是 ***')
     : fail('重填之后摘要没把口令打码')

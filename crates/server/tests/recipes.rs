@@ -7,7 +7,7 @@
 //! 覆盖 内部需求记录 01 §5.3 的失效情形：版本被补丁版顶掉 / 系列整体淘汰 / subtarget 没了 /
 //! 机型改名下架 / 可选包不存在；外加"配方里绝不存明文密码"这条硬约束。
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -16,7 +16,8 @@ use iwrt_builder::api::recipes;
 use iwrt_builder::config::Config;
 use iwrt_builder::db::{self, now_ts, Db};
 use iwrt_builder::meta::MetaService;
-use iwrt_builder::spec::{BuildSpec, Pppoe, Wifi};
+use iwrt_builder::settings::Runtime;
+use iwrt_builder::spec::{BuildSpec, Pppoe};
 
 const VER: &str = "24.10.7";
 const OTHER_SERIES: &str = "25.12.2";
@@ -72,7 +73,7 @@ async fn seeded() -> (MetaService, Db) {
             .unwrap();
         }
     }
-    (MetaService::new(&cfg, db.clone()), db)
+    (MetaService::new(Arc::new(Runtime::with_cfg(cfg)), db.clone()), db)
 }
 
 fn spec() -> BuildSpec {
@@ -140,27 +141,24 @@ async fn stored_recipe_never_contains_plaintext_secrets() {
     let (_meta, db) = seeded().await;
     let mut s = spec();
     s.pppoe = Pppoe { enabled: true, username: "user@isp".into(), password: "ppp0-password".into() };
-    s.wifi = Wifi { ssid: "living".into(), key: "wifi-secret-123".into() };
     s.root_password = "root-secret".into();
 
     let saved = recipes::create_recipe(&db, "带密码的", "", &s, false).await.unwrap();
     let got = recipes::get_recipe(&db, &saved.id).await.unwrap();
     let blob = got.spec.to_string();
-    for secret in ["ppp0-password", "wifi-secret-123", "root-secret"] {
+    for secret in ["ppp0-password", "root-secret"] {
         assert!(!blob.contains(secret), "配方里出现了明文 {secret}");
     }
     // 非敏感项必须原样留着，否则"套用配方"等于重填一遍
     assert_eq!(got.spec["pppoe"]["username"], "user@isp");
-    assert_eq!(got.spec["wifi"]["ssid"], "living");
     assert_eq!(got.spec["pppoe"]["enabled"], true);
 
     // "原本填过哪些"要记下来，apply 时才知道该提醒补什么
-    assert_eq!(got.secret_flags, json!({"pppoe_password": true, "wifi_key": true, "root_password": true}));
+    assert_eq!(got.secret_flags, json!({"pppoe_password": true, "root_password": true}));
 
     // apply 返回给前端的 spec 同样不能有密码
     let applied = recipes::apply_recipe(&_meta, &db, &saved.id).await.unwrap();
     assert!(!applied.to_string().contains("ppp0-password"));
-    assert!(!applied.to_string().contains("wifi-secret-123"));
     assert!(!applied.to_string().contains("root-secret"));
     let codes: Vec<&str> = applied["warnings"].as_array().unwrap().iter().map(|w| w["code"].as_str().unwrap()).collect();
     assert!(codes.contains(&"secrets_not_stored"), "{codes:?}");

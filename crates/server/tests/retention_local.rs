@@ -18,6 +18,7 @@ fn cfg(data: &Path, keep: usize) -> Config {
         snapshots_ttl_hours: 24,
         keep_build_artifacts: keep,
         ib_max_gb: 20,
+        repo_cache_max_gb: 2,
         builder_mode: iwrt_builder::config::BuilderMode::Ssh,
         workdir: "/opt/wrtbuilder".into(),
         ib_cache_dir: "/opt/wrtbuilder/ib".into(),

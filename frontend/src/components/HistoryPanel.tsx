@@ -8,20 +8,20 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { isRunning } from '@/lib/builds'
 import { fmtTime } from '@/lib/format'
-import { artifactText, coordText, durationText, queueSummary, STATUS_LABEL, warningLabel } from '@/lib/history'
-import { formatSummaryList } from '@/lib/imageformats'
+import { artifactText, coordText, durationText, ibPurgeText, queueSummary, STATUS_LABEL, thirdpartyCacheText, warningLabel } from '@/lib/history'
+import { effectivePartsizeText, formatSummaryList } from '@/lib/imageformats'
 import { SECRET_MASK } from '@/lib/network'
 import { useApi } from '@/lib/useApi'
 
 /**
- * 第 10 步：构建历史。
+ * 第 11 步：构建历史。
  *
  * 存在的理由：提交之后关掉页面是正常用法（一次构建几十秒到十几分钟），回来必须能接着看。
  * 三条不能含糊的地方：
  * 1. 队列位次读 `queue_position`（后端现算、不写回），页头那句读 `queue.running` / `queue.queued`
  *    同一份快照 —— 自己扫列表数会把"位次变了"显示成 bug；
  * 2. `artifacts_kept=false` 必须写"产物已清理"：记录、日志、sha256 都还在，只有文件没了；
- * 3. 日志回放复用 `BuildWatch`（第 8 步那套 SSE + 阶段条 + 错误块），不另写一套回放。
+ * 3. 日志回放复用 `BuildWatch`（第 9 步那套 SSE + 阶段条 + 错误块），不另写一套回放。
  *    两套实现的结果一定是：实时那套修过的坑（代理判死、排队即 done、补发重叠）回放到那一套里没有。
  */
 export function HistoryPanel({ openId, onOpen, liveId }: { openId: string | null; onOpen: (id: string | null) => void; liveId: string | null }) {
@@ -48,9 +48,9 @@ export function HistoryPanel({ openId, onOpen, liveId }: { openId: string | null
       <CardHeader>
         <div className="flex items-start justify-between gap-4">
           <div>
-            <CardTitle className="text-base">10. 构建历史</CardTitle>
+            <CardTitle className="text-base">11. 构建历史</CardTitle>
             <CardDescription>
-              最近 {data?.count ?? '—'} 条。点开一条可以看它的阶段、错误详情和完整日志；产物与下载切到上面第 9 步。
+              最近 {data?.count ?? '—'} 条。点开一条可以看它的阶段、错误详情和完整日志；产物与下载切到上面第 10 步。
               {busy ? '（队列里有东西，每 4 秒自动刷一次）' : ''}
             </CardDescription>
           </div>
@@ -121,7 +121,7 @@ function HistoryRow({ b, open, live, onOpen }: { b: BuildListItem; open: boolean
           </Badge>
           {live ? (
             <Badge variant="outline" className="ml-1" data-testid="history-live-badge">
-              第 8 步正在实时看
+              第 9 步正在实时看
             </Badge>
           ) : null}
           {b.status === 'queued' ? (
@@ -186,14 +186,20 @@ function DetailSummary({ id, row }: { id: string; row: BuildListItem }) {
         <Row k="提交 / 开始 / 结束" v={`${fmtTime(row.created_at)} / ${fmtTime(row.started_at)} / ${fmtTime(row.finished_at)}`} />
         <Row k="可选包" v={d?.spec?.packages?.length ? `${d.spec.packages.length} 个：${d.spec.packages.join(' ')}` : '无'} />
         <Row k="第三方包" v={d?.spec?.thirdparty?.length ? `${d.spec.thirdparty.length} 条` : '无'} />
+        {/* 下载缓存：回答“那次为什么儿秒就过了 / 是不是重下的”。不勾开关时后端不比对上游内容，
+            所以这一行只说“用没用缓存”，内容对不对要看日志里的 sha256 与缓存时间 */}
+        <Row k="第三方包下载" v={thirdpartyCacheText(d?.summary, d?.spec?.thirdparty?.length ?? 0)} />
+        <Row k="IB 缓存清理" v={ibPurgeText(d?.summary)} />
         <Row k="manifest 包数" v={d?.summary?.manifest_packages ?? '—'} mono />
         <Row k="ImageBuilder" v={d?.summary?.ib ? `${d.summary.ib.key}${d.summary.ib.reused ? '（复用缓存）' : '（本次新下载）'}` : '—'} />
-        {/* 第 6 步：那次构建**回读 .config 后真正生效**的格式，不是页面上当时勾了什么。
+        {/* 第 7 步：那次构建**回读 .config 后真正生效**的格式，不是页面上当时勾了什么。
             老构建（功能上线前）没有这个字段 → 显示 —，不猜 */}
         <Row
           k="镜像格式"
-          v={d?.summary?.image_formats ? formatSummaryList(d.summary.image_formats) : '—（该构建没有记录）'}
+          v={d?.summary?.image_formats ? formatSummaryList(d.summary.image_formats, d.target) : '—（该构建没有记录）'}
         />
+        {/* 根分区大小同样按**回读 `.config` 后**的生效值显示：页面上填过什么并不等于当时生效什么 */}
+        <Row k="根分区大小" v={effectivePartsizeText(d?.summary?.image_formats)} />
         <Row
           k="口令"
           v={
@@ -201,7 +207,6 @@ function DetailSummary({ id, row }: { id: string; row: BuildListItem }) {
               ? [
                   flags.root_password ? `root ${SECRET_MASK}（已设置，不保存）` : 'root 未设置',
                   flags.pppoe_password ? `PPPoE ${SECRET_MASK}` : 'PPPoE 无口令',
-                  flags.wifi_key ? `WiFi ${SECRET_MASK}` : 'WiFi 无密钥',
                 ].join(' · ')
               : '—'
           }
@@ -231,7 +236,7 @@ function DetailSummary({ id, row }: { id: string; row: BuildListItem }) {
           onClick={() => document.querySelector('[data-testid="artifact-panel"]')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
         >
           <ArrowDownToLine />
-          到上面第 9 步下载这条的产物
+          到上面第 10 步下载这条的产物
         </Button>
         {row.err_code ? (
           <p className="text-xs text-destructive" data-testid="history-detail-err">
@@ -257,9 +262,9 @@ function HistoryWatch({ buildId, live }: { buildId: string; live: boolean }) {
   return (
     <div className="rounded-md border p-3" data-testid="history-watch">
       {live ? (
-        // 刚提交那条已经在第 8 步实时看着：同一条构建挂两条 SSE 没有意义，还会把日志计数刷成两倍
+        // 刚提交那条已经在第 9 步实时看着：同一条构建挂两条 SSE 没有意义，还会把日志计数刷成两倍
         <p className="text-xs text-muted-foreground" data-testid="history-live-note">
-          这条正在上面第 8 步的实时视图里看（同一个构建只挂一条日志流）。
+          这条正在上面第 9 步的实时视图里看（同一个构建只挂一条日志流）。
         </p>
       ) : (
         <BuildWatch buildId={buildId} />

@@ -41,6 +41,8 @@ pub enum Code {
     RecipeNameConflict,
     /// 构建 id 不存在（P2：查日志 / 下载产物时最常见的一种 404）
     BuildNotFound,
+    /// 有构建正在跑，此时不接受改设置（见 `api/settings.rs`：改设置会让它行为不可预期）
+    BuildRunning,
     NotIndexed,
     Internal,
 }
@@ -56,6 +58,7 @@ impl Code {
             Code::RecipeNotFound => "recipe_not_found",
             Code::BuildNotFound => "build_not_found",
             Code::RecipeNameConflict => "recipe_name_conflict",
+            Code::BuildRunning => "build_running",
             Code::NotIndexed => "not_indexed",
             Code::Internal => "internal_error",
         }

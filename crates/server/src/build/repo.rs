@@ -18,6 +18,7 @@ use serde::Serialize;
 use crate::runner::{RunError, Runner};
 use crate::spec::sh_quote;
 
+use super::retention;
 use super::toolchain::describe_curl;
 
 /// 单个第三方包的大小上限。超过就跳过并告警 —— 用户贴错链接（比如整个 SDK 的 tar）时，
@@ -126,6 +127,9 @@ pub enum RepoError {
     #[error("[部署] 把 {name} 放进 ImageBuilder 的 packages/ 失败：{detail}")]
     Deploy { name: String, detail: String },
 
+    #[error("[缓存] 第三方包下载缓存操作没成：{detail}")]
+    Cache { detail: String },
+
     #[error("命令执行失败：{0}")]
     Runner(#[from] RunError),
 }
@@ -142,6 +146,7 @@ impl RepoError {
             RepoError::PackageNotFound { .. } => "包名",
             RepoError::BadControl { .. } => "校验",
             RepoError::Deploy { .. } => "部署",
+            RepoError::Cache { .. } => "缓存",
             RepoError::BadUrl { .. } | RepoError::UnsupportedExt { .. } => "校验地址",
             RepoError::Runner(_) => "执行",
         }
@@ -713,6 +718,7 @@ pub fn select_install_names(all: &[String], filter: &[String]) -> Result<Package
 /// 条件为何是“**没有任何一条**记录填了包名 + 扫到 ≥ 2 个包”：
 /// - 单个包（典型是 .ipk/.apk 直链）本来就没得选，喊一句只会噪；
 /// - 只要他给某条记录填过包名，就证明这个框他知道了，混用情形再弹同一句不增加信息。
+///
 /// 只提醒不拦的原因见 [`RepoWarning::AllPackagesSelected`]：互斥包不是必然坏（只选一个就能装），
 /// 硬拦会把“归档里本来就摆了两个实现”这种常见发布形式变成用不了。
 pub fn selection_warnings(any_filter: bool, all_names: &[String]) -> Vec<RepoWarning> {
@@ -782,6 +788,21 @@ impl RepoDirs {
             ib_packages: format!("{ib_root}/packages"),
         }
     }
+
+    /// 第 `i` 条来源自己的下载目录 `<repo>/dl/<i>`。
+    ///
+    /// 为什么按来源分目录：两条 URL 可能同名（`.../latest/download/app.ipk` 与
+    /// `.../v1.2/download/app.ipk` 的 `safe_filename` 都是 `app.ipk`），挤在同一个 `dl/` 里
+    /// 后下的会**覆盖**先下的 —— 现象是“我加了两个版本，固件里只有后一个”，而且日志里看不出来。
+    /// `list_tree` 用的是递归 `find`，所以扫 `dl` 根就能覆盖这些子目录。
+    pub fn source_dl(&self, i: usize) -> String {
+        format!("{}/{}", self.dl, i)
+    }
+
+    /// 第 `i` 条来源的解包目录（同一道理：两个归档里有同名成员时不得互盖）
+    pub fn source_unpacked(&self, i: usize) -> String {
+        format!("{}/{}", self.unpacked, i)
+    }
 }
 
 /// 已经放进 `<IB>/packages/` 的东西，**用完必须清**（`内部决策记录 05`：残留会让下一次构建把别人的包烘进自己固件）。
@@ -813,14 +834,363 @@ pub async fn prepare_dirs(runner: &dyn Runner, d: &RepoDirs) -> Result<(), RepoE
     Ok(())
 }
 
-/// 在构建机上下载一个 URL。返回落盘路径、状态码与字节数。
+// -------------------------------------------------- 第三方包下载缓存（跨构建）----
+
+/// 下载缓存根目录：`<workdir>/repo-cache/<指纹>-<文件名>/<文件>`，旁边一个 `.meta`。
+///
+/// 为什么要它：第三方包多为 GitHub Release 这类几百 KB 到几十 MB 的文件，以前**每次构建都重下**；
+/// 同一条 URL 反复调配置再构建，等于每轮都付一次下载时间（实测慢线下一条 30 MB 的包要十几分钟）。
+/// 为什么不放在 `builds/<id>/` 里：那个目录收尾会被整个删掉；为什么不放在 `ib/` 里：
+/// `ib/` 的 LRU 粒度是“版本+target+subtarget 组合”，这里按“一条 URL”。
+///
+/// **默认只认 URL，不比上游内容**：不发 HEAD、不比 Last-Modified、不比上游索引。
+/// 代价说清：上游在同一个 URL 上换了文件（典型是 `latest` 这种别名、或 release 资产被重传），
+/// 后端不会发现，你会继续拿到旧的那份 —— 所以日志与摘要里会写命中文件的 **sha256 + 缓存时间**，
+/// 请拿它与你期望的版本对一下；不确定就勾上页面上那个「本次全部重新下载」。
+pub fn cache_dir(workdir: &str) -> String {
+    format!("{}/repo-cache", workdir.trim_end_matches('/'))
+}
+
+/// 一条 URL 的缓存指纹：sha256(URL) 前 20 个十六进制字符。
+/// 不只用文件名：同名不同 URL 会互相覆盖；不只用 URL 全文：URL 里有 `/ ? # %` 与中文，
+/// 当目录名会被 shell 与 `find` 折腾。
+pub fn url_fingerprint(url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(url.as_bytes());
+    d.iter().take(10).map(|b| format!("{b:02x}")).collect()
+}
+
+/// 缓存条目目录：`<cache_dir>/<指纹>-<安全文件名>`（名字截到 80 字，只为 `ls` 时认得出）。
+pub fn cache_entry_dir(cache_dir: &str, url: &str) -> Result<String, RepoError> {
+    let name: String = safe_filename(url)?.chars().take(80).collect();
+    let entry = format!("{}-{name}", url_fingerprint(url));
+    Ok(format!("{}/{entry}", cache_dir.trim_end_matches('/')))
+}
+
+/// `.meta` 的内容（一行一个 key，方便人在构建机上直接 `cat`）。
+pub fn render_meta(url: &str, file: &str, sha256: &str, size: u64, cached_at: &str) -> String {
+    format!("url={url}\nfile={file}\nsha256={sha256}\nsize={size}\ncached_at={cached_at}\n")
+}
+
+/// 解析 `.meta`：返回 (file, sha256, size, cached_at)。缺任何一个就算不可用（宁重下不用错的）。
+pub fn parse_meta(text: &str) -> Option<(String, String, u64, String)> {
+    let get = |key: &str| -> Option<String> {
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{key}=")))
+            .map(str::to_string)
+    };
+    let file = get("file")?;
+    let sha = get("sha256")?;
+    let size = get("size")?.parse::<u64>().ok()?;
+    let at = get("cached_at")?;
+    // 名字里不得有路径分隔：`file=` 是我们自己写的，但手改/损坏的 meta 不能变成目录穿越
+    if file.is_empty() || file.contains('/') || file.contains("..") || sha.len() < 8 {
+        return None;
+    }
+    Some((file, sha, size, at))
+}
+
+/// 缓存命中信息（这些字段全部要进日志：不给 sha256 与时间，“用的哪一版”就没法回答）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheHit {
+    /// 缓存里的绝对路径
+    pub path: String,
+    pub sha256: String,
+    /// `.meta` 里记的大小
+    pub size: u64,
+    /// 磁盘上的实际大小（与 `size` 不等就当未命中，不拿半个文件去构建）
+    pub on_disk: u64,
+    pub cached_at: String,
+}
+
+/// 查缓存。一次 exec 把 `.meta` 与磁盘大小一起读回来，没命中就是 `None`。
+pub async fn cache_lookup(
+    runner: &dyn Runner,
+    cache_dir: &str,
+    url: &str,
+) -> Result<Option<CacheHit>, RepoError> {
+    let entry = cache_entry_dir(cache_dir, url)?;
+    let e = sh_quote(&entry);
+    // 一次 exec 把 `.meta` 的四个字段与磁盘上的实际大小一起拿回来（分两轮往返会多一个挂点）
+    let cmd = format!(
+        "m={e}/.meta; if [ -f \"$m\" ]; then \
+           f=$(sed -n 's/^file=//p' \"$m\" | head -1); \
+           s=$(sed -n 's/^sha256=//p' \"$m\" | head -1); \
+           z=$(sed -n 's/^size=//p' \"$m\" | head -1); \
+           t=$(sed -n 's/^cached_at=//p' \"$m\" | head -1); \
+           if [ -n \"$f\" ] && [ -f {e}/\"$f\" ]; then \
+             sz=$(stat -c %s {e}/\"$f\" 2>/dev/null || echo 0); \
+             printf 'IWRT_HIT\\nfile=%s\\nsha256=%s\\nsize=%s\\non_disk=%s\\ncached_at=%s\\n' \"$f\" \"$s\" \"$z\" \"$sz\" \"$t\"; \
+           fi; \
+         fi"
+    );
+    let out = runner.exec(&cmd).await?;
+    let hit = parse_cache_probe(&out.stdout, &entry);
+    if hit.is_some() {
+        // 命中就把 `.meta` touch 一下：`cache_prune` 按 mtime 排 LRU，不 touch 会
+        // 把“天天在用”的条目当成最久没用的先删，下次就得重下
+        runner
+            .exec(&format!("touch {}", sh_quote(&format!("{entry}/.meta"))))
+            .await
+            .ok();
+    }
+    Ok(hit)
+}
+
+/// 解析 `cache_lookup` 那段探测输出（第一行不是 `IWRT_HIT` 就是未命中）。
+pub fn parse_cache_probe(stdout: &str, entry_dir: &str) -> Option<CacheHit> {
+    if !stdout.lines().next().is_some_and(|l| l.trim() == "IWRT_HIT") {
+        return None;
+    }
+    let (file, sha256, size, cached_at) = parse_meta(stdout)?;
+    let on_disk = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("on_disk="))?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(CacheHit {
+        path: format!("{entry_dir}/{file}"),
+        sha256,
+        size,
+        on_disk,
+        cached_at,
+    })
+}
+
+/// 把刚下到的文件写回缓存（复制一份 + 写 `.meta`）。
+/// 失败不影响本次构建（文件已经在 `builds/<id>/repo/dl/<n>/` 里了），调用方只发一行提醒。
+pub async fn cache_store(
+    runner: &dyn Runner,
+    cache_dir: &str,
+    url: &str,
+    src: &str,
+) -> Result<CacheHit, RepoError> {
+    let entry = cache_entry_dir(cache_dir, url)?;
+    let name = safe_filename(url)?;
+    let dst = format!("{entry}/{name}");
+    runner.mkdir_p(&entry).await?;
+    let (sha, size) = sha256_and_size(runner, src).await?;
+    let cp = runner
+        .exec(&format!("cp -f {} {}", sh_quote(src), sh_quote(&dst)))
+        .await?;
+    if !cp.ok() {
+        runner.rm_rf(&entry, cache_dir).await.ok();
+        return Err(RepoError::Cache {
+            detail: format!("把 {name} 写进缓存失败：{}", cp.first_problem_line()),
+        });
+    }
+    let at = chrono::Utc::now().to_rfc3339();
+    runner
+        .write_text(&format!("{entry}/.meta"), &render_meta(url, &name, &sha, size, &at))
+        .await?;
+    Ok(CacheHit {
+        path: dst,
+        sha256: sha,
+        size,
+        on_disk: size,
+        cached_at: at,
+    })
+}
+
+/// 一次“取文件”的结果。
+#[derive(Debug, Clone)]
+pub struct Fetch {
+    /// 本次构建目录里的落点（`<build>/repo/dl/<n>/<文件名>`）
+    pub path: String,
+    /// 是否命中下载缓存（进摘要 `thirdparty_from_cache`）
+    pub from_cache: bool,
+    pub size: u64,
+    /// 写日志的一句话：`HTTP 200` 或 `命中下载缓存（缓存于 …，sha256 …）`
+    pub note: String,
+    /// 不影响构建但要让用户看到的提醒
+    pub warn: Option<String>,
+}
+
+/// 取一条来源的文件：先查缓存，没命中就下载并写回缓存。
+///
+/// `refresh=true`（页面上那个「本次全部重新下载」）= 不读缓存，但新下到的文件**仍然写回**：
+/// 那个开关要的是“这次别用旧的”，不是“把缓存拆了”。
+pub async fn fetch(
+    runner: &dyn Runner,
+    d: &RepoDirs,
+    cache_dir: &str,
+    url: &str,
+    index: usize,
+    refresh: bool,
+) -> Result<Fetch, RepoError> {
+    let dir = d.source_dl(index);
+    runner.mkdir_p(&dir).await?;
+    let name = safe_filename(url)?;
+    let dst = format!("{dir}/{name}");
+    let mut warn: Option<String> = None;
+
+    if !refresh {
+        match cache_lookup(runner, cache_dir, url).await? {
+            Some(hit) if hit.size > 0 && hit.on_disk == hit.size => {
+                let cp = runner
+                    .exec(&format!("cp -f {} {}", sh_quote(&hit.path), sh_quote(&dst)))
+                    .await?;
+                if cp.ok() {
+                    return Ok(Fetch {
+                        path: dst,
+                        from_cache: true,
+                        size: hit.size,
+                        note: format!(
+                            "命中下载缓存（缓存于 {}，sha256 {}…），本次没走网络",
+                            hit.cached_at,
+                            short_sha(&hit.sha256)
+                        ),
+                        warn,
+                    });
+                }
+                warn = Some(format!(
+                    "命中了缓存但复制失败（{}），改为重新下载",
+                    cp.first_problem_line()
+                ));
+            }
+            Some(_) => {
+                // `.meta` 记的大小与磁盘不符：可能被人手改过，也可能写了一半。
+                // 拿它去构建只会得到一个“包不对”的报错、查不到真因，所以直接丢弃该条目。
+                let entry = cache_entry_dir(cache_dir, url)?;
+                runner.rm_rf(&entry, cache_dir).await.ok();
+                warn = Some(
+                    "缓存条目大小与记录不符（可能被手改或截断），已丢弃该条目并重新下载"
+                        .to_string(),
+                );
+            }
+            None => {}
+        }
+    }
+
+    let (path, status, size) = download_into(runner, &dir, url).await?;
+    match cache_store(runner, cache_dir, url, &path).await {
+        Ok(hit) => {
+            if refresh {
+                warn = Some(format!(
+                    "已按要求重新下载（新文件 sha256 {}…），并已写回缓存供下次复用",
+                    short_sha(&hit.sha256)
+                ));
+            }
+        }
+        Err(e) => {
+            // 缓存写不进去不能拖死构建：文件已经在本次构建目录里了
+            warn = Some(format!("下载缓存写入失败（不影响本次构建，下次仍会重下）：{e}"));
+        }
+    }
+    Ok(Fetch {
+        path,
+        from_cache: false,
+        size,
+        note: format!("HTTP {status}"),
+        warn,
+    })
+}
+
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(12).collect()
+}
+
+/// 缓存用量：每个条目目录的字节数与最后使用时间（看 `.meta` 的 mtime，命中时会 touch）。
+///
+/// 复用 [`retention::IbEntry`] / [`retention::pick_lru`]：与 `ib/` 同一套 LRU 语义，
+/// 只是粒度是“一条 URL”。
+pub async fn cache_usage(
+    runner: &dyn Runner,
+    cache_dir: &str,
+) -> Result<(u64, Vec<retention::IbEntry>), RepoError> {
+    let cmd = format!(
+        "for d in {q}/*/; do [ -d \"$d\" ] || continue; \
+         b=$(du -sb \"$d\" 2>/dev/null | cut -f1); \
+         m=$(find \"$d\" -maxdepth 1 -name .meta -printf '%T@' -quit 2>/dev/null); \
+         [ -n \"$m\" ] || m=$(stat -c %Y \"$d\"); \
+         printf '%s\\t%s\\t%s\\n' \"${{m%.*}}\" \"${{b:-0}}\" \"$d\"; done",
+        q = sh_quote(cache_dir)
+    );
+    let out = runner.exec(&cmd).await?;
+    let mut entries = Vec::new();
+    for line in out.stdout.lines() {
+        let mut it = line.split('\t');
+        let (Some(m), Some(b), Some(p)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        let (Ok(last_used), Ok(bytes)) = (m.parse::<i64>(), b.parse::<u64>()) else {
+            continue;
+        };
+        entries.push(retention::IbEntry {
+            path: p.trim_end_matches('/').to_string(),
+            bytes,
+            last_used,
+        });
+    }
+    let total: u64 = entries.iter().map(|e| e.bytes).sum();
+    Ok((total, entries))
+}
+
+/// 超过上限就按 LRU 删整个条目目录（返回：删掉的目录、释放字节、删前总量）。
+///
+/// 为什么必须有：单个第三方包可到 200 MB，没上限就是无限涨。磁盘满的现场是下一次
+/// `make image` 写到一半挂掉，报错与“第三方包缓存”看着毫无关系。
+pub async fn cache_prune(
+    runner: &dyn Runner,
+    cache_dir: &str,
+    limit_bytes: u64,
+) -> Result<(Vec<String>, u64, u64), RepoError> {
+    let (total, entries) = cache_usage(runner, cache_dir).await?;
+    if total <= limit_bytes {
+        return Ok((Vec::new(), 0, total));
+    }
+    let doomed = retention::pick_lru(&entries, total, limit_bytes);
+    let mut freed = 0u64;
+    let mut deleted = Vec::new();
+    for path in doomed {
+        let bytes = entries.iter().find(|e| e.path == path).map(|e| e.bytes).unwrap_or(0);
+        // 前缀锁在缓存根：目录名来自远端 `for d in …` 的输出，不能让一条怪路径删到外面
+        runner.rm_rf(&path, cache_dir).await?;
+        freed += bytes;
+        deleted.push(path);
+    }
+    Ok((deleted, freed, total))
+}
+
+/// 给人看的一句话（与 `retention::describe_ib` 同样口径）。
+pub fn describe_cache_prune(
+    deleted: &[String],
+    freed: u64,
+    total_before: u64,
+    limit_bytes: u64,
+) -> String {
+    format!(
+        "第三方包下载缓存 {} 已超上限 {}，按 LRU 删掉 {} 个条目（释放 {}）：{}",
+        crate::runner::human_bytes(total_before),
+        crate::runner::human_bytes(limit_bytes),
+        deleted.len(),
+        crate::runner::human_bytes(freed),
+        deleted
+            .iter()
+            .map(|p| p.rsplit('/').next().unwrap_or(p).to_string())
+            .collect::<Vec<_>>()
+            .join("、")
+    )
+}
+
+/// 在构建机上下载一个 URL（落在 `d.dl` 根；给单测与旧调用点用，构建路径走 [`fetch`]）。
 pub async fn download(
     runner: &dyn Runner,
     d: &RepoDirs,
     url: &str,
 ) -> Result<(String, u16, u64), RepoError> {
+    download_into(runner, &d.dl, url).await
+}
+
+/// 在构建机上下载一个 URL 到指定目录。返回落盘路径、状态码与字节数。
+pub async fn download_into(
+    runner: &dyn Runner,
+    dir: &str,
+    url: &str,
+) -> Result<(String, u16, u64), RepoError> {
     let name = safe_filename(url)?;
-    let dst = format!("{}/{}", d.dl, name);
+    let dst = format!("{dir}/{name}");
     let out = runner.exec(&download_command(url, &dst)).await?;
     if !out.ok() {
         // 失败也别把半个文件留下，否则下一轮扫到它会当成"已经下好了"
@@ -845,18 +1215,19 @@ pub async fn download(
     Ok((dst, status, size))
 }
 
-/// 解归档。只支持 tar.gz / tgz / zip（`spec::check` 已经限定了后缀）。
+/// 解归档（解到 `d.unpacked` 根；构建路径走 [`unpack_into`] 按来源分目录）。
 pub async fn unpack(runner: &dyn Runner, d: &RepoDirs, path: &str) -> Result<(), RepoError> {
+    unpack_into(runner, &d.unpacked, path).await
+}
+
+/// 解到指定目录。只支持 tar.gz / tgz / zip（`spec::check` 已经限定了后缀）。
+pub async fn unpack_into(runner: &dyn Runner, dst: &str, path: &str) -> Result<(), RepoError> {
     let name = path.rsplit('/').next().unwrap_or(path).to_string();
     let lower = name.to_ascii_lowercase();
     let cmd = if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        format!("tar -xzf {} -C {}", sh_quote(path), sh_quote(&d.unpacked))
+        format!("tar -xzf {} -C {}", sh_quote(path), sh_quote(dst))
     } else if lower.ends_with(".zip") {
-        format!(
-            "unzip -o -q {} -d {}",
-            sh_quote(path),
-            sh_quote(&d.unpacked)
-        )
+        format!("unzip -o -q {} -d {}", sh_quote(path), sh_quote(dst))
     } else {
         return Err(RepoError::UnsupportedExt { name, hint: String::new() });
     };
@@ -1003,6 +1374,103 @@ Filename: uci_2025.01.20~16ff0bad-r1_x86_64.ipk\n\
 Size: 7864\n\
 SHA256sum: 0bd6598a00d615451794be017f94cb2d0e3b3df92d60e7a110a8405a2dd08097\n\
 Description:  Utility for the Unified Configuration Interface (UCI)\n";
+
+    /// 缓存元数据：写与读必须对得上；手改过或坏掉的 meta 一律算“不可用”（宁重下不用错的）。
+    #[test]
+    fn cache_meta_round_trip_and_rejects_tricky_content() {
+        let m = render_meta(
+            "https://example.com/files/app_1.0_x86_64.ipk",
+            "app_1.0_x86_64.ipk",
+            "0123456789abcdef",
+            7864,
+            "2026-11-25T10:00:00+00:00",
+        );
+        assert_eq!(
+            parse_meta(&m),
+            Some((
+                "app_1.0_x86_64.ipk".to_string(),
+                "0123456789abcdef".to_string(),
+                7864,
+                "2026-11-25T10:00:00+00:00".to_string()
+            ))
+        );
+        // 手改过的 meta：`file=` 带路径就变成目录穿越，直接拒
+        assert_eq!(
+            parse_meta("file=../../etc/passwd\nsha256=aaaaaaaa\nsize=1\ncached_at=x\n"),
+            None
+        );
+        // 缺字段 / 大小不是整数 / sha 短得不像 sha：都算不可用
+        assert_eq!(parse_meta("file=a.ipk\nsize=1\ncached_at=x\n"), None);
+        assert_eq!(
+            parse_meta("file=a.ipk\nsha256=aaaaaaaa\nsize=abc\ncached_at=x\n"),
+            None
+        );
+        assert_eq!(parse_meta("file=a.ipk\nsha256=abc\nsize=1\ncached_at=x\n"), None);
+    }
+
+    /// `cache_lookup` 的探测输出只认自己那个形：缺 `on_disk` 就不算命中。
+    /// 不算命中只会多下一次；拿半个文件去构建则是一次白跑四十分钟的失败。
+    #[test]
+    fn cache_probe_output_only_matches_our_own_shape() {
+        let probe =
+            "IWRT_HIT\nfile=a.ipk\nsha256=0123456789ab\nsize=10\non_disk=10\ncached_at=2026-01-01T00:00:00+00:00\n";
+        let hit = parse_cache_probe(probe, "/w/repo-cache/abc-a.ipk").expect("该算命中");
+        assert_eq!(hit.path, "/w/repo-cache/abc-a.ipk/a.ipk");
+        assert_eq!(hit.size, 10);
+        assert_eq!(hit.on_disk, 10);
+        assert!(hit.cached_at.starts_with("2026-"));
+        assert!(
+            parse_cache_probe("IWRT_HIT\nfile=a.ipk\nsha256=0123456789ab\nsize=10\n", "/x").is_none(),
+            "没报 on_disk 就不算命中"
+        );
+        assert!(parse_cache_probe("", "/x").is_none());
+        assert!(parse_cache_probe("sed: 没这个文件", "/x").is_none());
+    }
+
+    /// 同名不同 URL 必须分到不同条目（本次修的坑：同一个 `dl/` 里后下的会覆盖先下的）。
+    #[test]
+    fn same_named_urls_get_different_cache_entries() {
+        let a =
+            cache_entry_dir("/w/repo-cache", "https://github.com/o/r/releases/download/latest/app.ipk")
+                .unwrap();
+        let b =
+            cache_entry_dir("/w/repo-cache", "https://github.com/o/r/releases/download/v1.2/app.ipk")
+                .unwrap();
+        assert_ne!(a, b, "同名不同 URL 不得共用一个条目：{a} / {b}");
+        assert!(a.ends_with("-app.ipk") && b.ends_with("-app.ipk"), "{a} / {b}");
+        assert!(a.starts_with("/w/repo-cache/"), "{a}");
+        // 同一条 URL 永远同一个目录（“复用”的定义就在这一行）
+        assert_eq!(
+            a,
+            cache_entry_dir(
+                "/w/repo-cache",
+                "https://github.com/o/r/releases/download/latest/app.ipk"
+            )
+            .unwrap()
+        );
+        // 地址不合法就报错，不拼出一个奇怪的目录名
+        assert!(cache_entry_dir("/w/repo-cache", "https://example.com/releases").is_err());
+    }
+
+    /// 缓存根目录只跟 `workdir` 走；LRU 那一句话要带上限与删了哪几个。
+    #[test]
+    fn cache_dir_and_prune_text_are_human_readable() {
+        assert_eq!(cache_dir("/data/builder/"), "/data/builder/repo-cache");
+        assert_eq!(cache_dir("/data/builder"), "/data/builder/repo-cache");
+        let line = describe_cache_prune(
+            &["/w/repo-cache/aa-app.ipk".into(), "/w/repo-cache/bb-mod.apk".into()],
+            20_971_520,
+            32_212_254,
+            2_147_483_648,
+        );
+        assert!(line.contains("aa-app.ipk") && line.contains("bb-mod.apk"), "{line}");
+        assert!(line.contains("上限"), "{line}");
+        assert!(line.contains("2 个条目"), "{line}");
+        // 指纹稳定、短、且只对 URL 敏感
+        assert_eq!(url_fingerprint("https://x/a.ipk"), url_fingerprint("https://x/a.ipk"));
+        assert_ne!(url_fingerprint("https://x/a.ipk"), url_fingerprint("https://x/a.ipk?tok=1"));
+        assert_eq!(url_fingerprint("https://x/a.ipk").len(), 20);
+    }
 
     #[test]
     fn only_known_extensions_are_accepted() {

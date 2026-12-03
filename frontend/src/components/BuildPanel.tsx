@@ -7,17 +7,17 @@ import { BuildWatch } from '@/components/BuildWatch'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { fmtTime } from '@/lib/format'
-import { formatSummaryList, imageFormatErrors } from '@/lib/imageformats'
+import { formatSummaryList, imageFormatErrors, partsizeSummary } from '@/lib/imageformats'
 import { networkErrors, SECRET_MASK } from '@/lib/network'
 import { packageRuleErrors } from '@/lib/packages'
 import { validateThirdParty } from '@/lib/thirdparty'
 import { useSpec } from '@/state/spec'
 
 /**
- * 第 8 步：提交构建。
+ * 第 9 步：提交构建。
  *
  * 这里只管“能不能提交”与“提交得对不对”：提交前摘要、前端校验、后端打回的 field/code、
- * 连点保护。进度、阶段、SSE 日志、错误块、日志导出都在 `BuildWatch`（第 10 步的历史详情要用同一份）。
+ * 连点保护。进度、阶段、SSE 日志、错误块、日志导出都在 `BuildWatch`（第 11 步的历史详情要用同一份）。
  */
 export function BuildPanel({ onBackendIssues, onCreated }: { onBackendIssues: (p: SpecProblem[]) => void; onCreated?: (id: string) => void }) {
   const { spec } = useSpec()
@@ -50,7 +50,7 @@ export function BuildPanel({ onBackendIssues, onCreated }: { onBackendIssues: (p
     try {
       const res = await api.post<BuildCreated>('/builds', spec)
       setCreated(res)
-      onCreated?.(res.id) // 第 9 步的产物列表跟着这条构建走
+      onCreated?.(res.id) // 第 10 步的产物列表跟着这条构建走
       onBackendIssues([])
     } catch (err) {
       const e = err as ApiError
@@ -69,7 +69,7 @@ export function BuildPanel({ onBackendIssues, onCreated }: { onBackendIssues: (p
       <CardHeader>
         <div className="flex items-start justify-between gap-4">
           <div>
-            <CardTitle className="text-base">8. 提交构建</CardTitle>
+            <CardTitle className="text-base">9. 提交构建</CardTitle>
             <CardDescription>
               队列是串行的（两个 make image 共用一份 ImageBuilder 会互相污染），所以可能要排队。提交后可以关掉页面，回来在"构建历史"里接着看。
             </CardDescription>
@@ -134,7 +134,7 @@ function DraftLine() {
     <div className="flex flex-wrap items-center gap-2 rounded-md border border-dashed p-2 text-xs text-muted-foreground" data-testid="draft-line">
       <span data-testid="draft-note">
         {draftSavedAt
-          ? `表单已自动存在这台电脑的浏览器里（上次保存 ${fmtTime(draftSavedAt)}），刷新不丢。三类口令不存草稿（跟后端不落库同一个道理），刷新后需要重填。`
+          ? `表单已自动存在这台电脑的浏览器里（上次保存 ${fmtTime(draftSavedAt)}），刷新不丢。两类口令不存草稿（跟后端不落库同一个道理），刷新后需要重填。`
           : '还没有草稿：只有填了口令以外的东西才存（草稿不存口令）。'}
       </span>
       <Button size="sm" variant="outline" className="ml-auto" onClick={clearDraftLocal} data-testid="draft-clear">
@@ -155,10 +155,10 @@ function PreSubmitSummary() {
     ['第三方包', spec.thirdparty.filter((t) => t.url.trim()).length > 0 ? `${spec.thirdparty.filter((t) => t.url.trim()).length} 条` : '无'],
     ['上网方式', spec.pppoe.enabled ? `PPPoE（账号 ${spec.pppoe.username || '未填'}）` : 'DHCP'],
     ['LAN / 主机名', `${spec.lan_ip} / ${spec.hostname || '（默认）'}`],
-    ['无线', spec.wifi.ssid ? `${spec.wifi.ssid} · ${spec.wifi.key ? `加密（${SECRET_MASK}）` : '开放网络'}` : '（不改）'],
     ['root 口令', spec.root_password ? `已填（${SECRET_MASK}）` : '未设置'],
-    ['IPv6', spec.ipv6 ? '启用' : '关闭'],
-    ['镜像格式', formatSummaryList(spec.image_formats)],
+    ['保留 IPv6', spec.ipv6 ? '保留' : '关闭（彻底禁用）'],
+    ['镜像格式', formatSummaryList(spec.image_formats, spec.target)],
+    ['根分区大小', partsizeSummary(spec.image_formats)],
   ]
   return (
     <div className="rounded-md bg-muted/60 p-3" data-testid="build-summary">

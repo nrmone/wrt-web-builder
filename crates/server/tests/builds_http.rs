@@ -24,7 +24,7 @@ use iwrt_builder::build::queue::Wakeup;
 use iwrt_builder::config::{Config, SshConfig};
 use iwrt_builder::db;
 use iwrt_builder::meta::MetaService;
-use iwrt_builder::runner::ssh::SshRunner;
+use iwrt_builder::settings::Runtime;
 
 const ID: &str = "24.10.7";
 const ROOT_PW: &str = "Adm$in'Pw`1";
@@ -38,7 +38,6 @@ fn spec_body() -> Value {
         "hostname": "gw-home",
         "lan_ip": "192.168.1.50",
         "pppoe": { "enabled": true, "username": "isp-user", "password": "ppp$ecret" },
-        "wifi": { "ssid": "HomeAP", "key": "wifiK3y!" },
         "root_password": ROOT_PW,
         "packages": []
     })
@@ -71,6 +70,7 @@ async fn builds_api_validates_enqueues_and_serves_artifacts() {
         snapshots_ttl_hours: 24,
         keep_build_artifacts: 10,
         ib_max_gb: 20,
+        repo_cache_max_gb: 2,
         builder_mode: iwrt_builder::config::BuilderMode::Ssh,
         workdir: "/opt/wrtbuilder".into(),
         ib_cache_dir: "/opt/wrtbuilder/ib".into(),
@@ -83,13 +83,13 @@ async fn builds_api_validates_enqueues_and_serves_artifacts() {
             connect_timeout_secs: 5,
         },
     };
+    let runtime = Arc::new(Runtime::with_cfg(cfg.clone()));
     let app = Arc::new(App {
-        cfg: cfg.clone(),
+        runtime: runtime.clone(),
         db: d.clone(),
-        meta: Arc::new(MetaService::new(&cfg, d.clone())),
+        meta: Arc::new(MetaService::new(runtime, d.clone())),
         refreshing: Arc::new(AtomicBool::new(false)),
         prefetching: Arc::new(AtomicBool::new(false)),
-        runner: Arc::new(SshRunner::new(cfg.ssh.clone())),
         envchecking: Arc::new(AtomicBool::new(false)),
         buses: BusRegistry::new(),
         secrets: Arc::new(SecretVault::new()),
@@ -166,7 +166,6 @@ async fn builds_api_validates_enqueues_and_serves_artifacts() {
         let hash: Option<String> = g.query_row("SELECT root_pw_hash FROM builds WHERE id=?1", rusqlite::params![id], |r| r.get(0)).unwrap();
         assert!(!stored.contains(ROOT_PW), "spec_json 里还有明文 root 口令：{stored}");
         assert!(!stored.contains("ppp$ecret"), "spec_json 里还有明文 PPPoE 口令：{stored}");
-        assert!(!stored.contains("wifiK3y!"), "spec_json 里还有明文 WiFi 密钥：{stored}");
         // 非秘密字段要完整留着，否则详情页面没法回填
         assert!(stored.contains("192.168.1.50") && stored.contains("gw-home"), "{stored}");
         assert!(hash.is_none(), "哈希要等构建机算完才有，提交阶段不该有值");

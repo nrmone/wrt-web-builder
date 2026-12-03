@@ -50,7 +50,7 @@ export function SpecProvider({ children }: { children: ReactNode }) {
   const [draftSavedAt, setDraftSavedAt] = useState<number | null>(boot?.savedAt ?? null)
   const firstRun = useRef(true)
 
-  // 配置一变就写盘（剥掉三类口令）。首跳跳过：否则刷新一下就把“上次保存”刷成现在，白骗人
+  // 配置一变就写盘（剥掉两类口令）。首跳跳过：否则刷新一下就把“上次保存”刷成现在，白骗人
   useEffect(() => {
     if (firstRun.current) {
       firstRun.current = false

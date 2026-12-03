@@ -78,7 +78,6 @@ try {
   const sw = page.getByTestId('net-pppoe-enabled')
   if ((await sw.getAttribute('aria-checked')) !== 'true') await sw.click()
   await page.getByTestId('net-pppoe-username').fill('draft-user@isp')
-  await page.getByTestId('net-wifi-ssid').fill('draft-ap')
   await page.getByTestId('net-root-password').fill(PW)
   await page.getByTestId('draft-note').waitFor({ timeout: 10_000 })
   const note1 = await page.getByTestId('draft-note').innerText()
@@ -96,13 +95,12 @@ try {
     lan: document.querySelector('[data-testid="net-lan-ip"]')?.value ?? null,
     host: document.querySelector('[data-testid="net-hostname"]')?.value ?? null,
     user: document.querySelector('[data-testid="net-pppoe-username"]')?.value ?? null,
-    ssid: document.querySelector('[data-testid="net-wifi-ssid"]')?.value ?? null,
     rootpw: document.querySelector('[data-testid="net-root-password"]')?.value ?? null,
     pkg: !!document.querySelector('[data-testid="pkg-chip-curl"]'),
     version: document.querySelector('[data-testid="device-summary"]')?.innerText ?? '',
   }))
-  ok.v &= back.lan === '192.168.9.9' && back.host === 'draft-host' && back.user === 'draft-user@isp' && back.ssid === 'draft-ap' && back.pkg
-    ? log(`刷新后表单还在：LAN ${back.lan} / 主机名 ${back.host} / PPPoE 账号 ${back.user} / SSID ${back.ssid} / 包 curl 还在`)
+  ok.v &= back.lan === '192.168.9.9' && back.host === 'draft-host' && back.user === 'draft-user@isp' && back.pkg
+    ? log(`刷新后表单还在：LAN ${back.lan} / 主机名 ${back.host} / PPPoE 账号 ${back.user} / 包 curl 还在`)
     : fail(`刷新后表单丢了：${JSON.stringify(back)}`)
   ok.v &= back.rootpw === ''
     ? log('刷新后 root 口令是空的（草稿不存口令，页面上那句话就是讲这件事）')
@@ -212,13 +210,13 @@ try {
     if (b.status !== 'succeeded' || b.id === id1 || b.id === id2) continue
     const d = (await apiGet(`/api/builds/${b.id}`)).body
     const f = d?.secret_flags ?? {}
-    if (d?.event_count > 0 && (f.root_password || f.pppoe_password || f.wifi_key)) {
+    if (d?.event_count > 0 && (f.root_password || f.pppoe_password)) {
       older = { ...b, flags: f }
       break
     }
   }
   if (!older) throw new Error('历史里没有"已结束 + 填过口令"的构建，回放与口令展示这两件事都没法验')
-  log(`回放对象：${older.id}（secret_flags：root=${older.flags.root_password ? '有' : '无'} PPPoE=${older.flags.pppoe_password ? '有' : '无'} WiFi=${older.flags.wifi_key ? '有' : '无'}）`)
+  log(`回放对象：${older.id}（secret_flags：root=${older.flags.root_password ? '有' : '无'} PPPoE=${older.flags.pppoe_password ? '有' : '无'}）`)
   const olderDetail = await apiGet(`/api/builds/${older.id}`)
   const wantEvents = olderDetail.body.event_count
   await page.locator(`[data-testid="history-open"][data-id="${older.id}"]`).click()
@@ -251,14 +249,13 @@ try {
   const wantFlags = [
     older.flags.root_password ? 'root ***（已设置，不保存）' : 'root 未设置',
     older.flags.pppoe_password ? 'PPPoE ***' : 'PPPoE 无口令',
-    older.flags.wifi_key ? 'WiFi ***' : 'WiFi 无密钥',
   ]
   const flagMiss = wantFlags.filter((t) => !flagsLine.includes(t))
   ok.v &= flagMiss.length === 0 && /不能从历史回填/.test(secretRow)
     ? log(`历史摘要的口令列与后端 secret_flags 一致（"${flagsLine}"），并写明"不能从历史回填，重新构建要重填"`)
     : fail(`历史摘要的口令列不对：行="${flagsLine}" 应为 ${wantFlags.join(' / ')}；缺 ${flagMiss.join(', ')}`)
   const dl = await page.getByTestId('history-detail-fields').innerText()
-  ok.v &= /构建成功|阶段|日志/.test(watchText) ? log('历史详情里的回放视图带阶段条与日志区（复用的是第 8 步那套组件）') : fail('历史详情回放缺阶段条/日志区')
+  ok.v &= /构建成功|阶段|日志/.test(watchText) ? log('历史详情里的回放视图带阶段条与日志区（复用的是第 9 步那套组件）') : fail('历史详情回放缺阶段条/日志区')
   const want = ['坐标', '提交 / 开始 / 结束', '可选包', '第三方包', 'manifest 包数', 'ImageBuilder', '口令', '产物']
   const missing = want.filter((k) => !dl.includes(k))
   ok.v &= missing.length === 0

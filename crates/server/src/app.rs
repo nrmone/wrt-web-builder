@@ -7,31 +7,30 @@ use salvo::prelude::Json;
 use crate::build::events::BusRegistry;
 use crate::build::pipeline::SecretVault;
 use crate::build::queue::Wakeup;
-use crate::config::Config;
 use crate::db::Db;
 use crate::error::ApiError;
 use crate::meta::MetaService;
-use crate::runner::Runner;
+use crate::settings::Runtime;
 
 /// 进程内共享状态。
 ///
 /// 用 `OnceLock` 全局持有而不是 salvo 的 state hoop：本项目单用户单进程，
 /// 这样 handler 签名保持简单，也避免不同 salvo 版本 state/depot API 差异带来的返工。
 pub struct App {
-    pub cfg: Config,
+    /// 运行期配置快照（设置页保存后立刻换）。**不要缓存它的 cfg()**：
+    /// 体检与队列要现取，否则「页面保存了、下一次仍用旧值」。
+    pub runtime: Arc<Runtime>,
     pub db: Db,
     pub meta: Arc<MetaService>,
     /// 正在刷新版本/targets（避免重复触发）
     pub refreshing: Arc<AtomicBool>,
     /// 正在预取全部机型（"按厂商选机型"入口用）
     pub prefetching: Arc<AtomicBool>,
-    /// 构建机执行器（一条 SSH 连接多路复用，P2 全部远端操作都走它）
-    pub runner: Arc<dyn Runner>,
     /// 正在体检（体检要跑十几条远端命令，不让用户狂点）
     pub envchecking: Arc<AtomicBool>,
     /// 正在跑的构建 → 事件总线（SSE 靠它把实时日志接到浏览器）
     pub buses: BusRegistry,
-    /// 构建口令表（root 明文 / PPPoE 口令 / WiFi 密钥）。**只在内存里**，构建跑完即删，见 `build::pipeline`
+    /// 构建口令表（root 明文 / PPPoE 口令）。**只在内存里**，构建跑完即删，见 `build::pipeline`
     pub secrets: Arc<SecretVault>,
     /// 唤醒构建 worker（入队后立刻去取，不用等 2 s 轮询）
     pub wake: Wakeup,

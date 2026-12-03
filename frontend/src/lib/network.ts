@@ -33,16 +33,8 @@ export function isHostname(s: string): boolean {
   return t.length > 0 && t.length <= 64 && /^[A-Za-z0-9-]+$/.test(t) && !t.startsWith('-') && !t.endsWith('-')
 }
 
-/** PSK 位数：Rust 的 chars().count() 数的是码点，JS 用展开保持一致（中文 SSID/密码不会数错） */
-export function charLen(s: string): number {
-  return [...s].length
-}
-
 /** 只校网络相关的字段：机型/包/第三方那几个由各自卡片负责，避免同一个错误在两处报两遍 */
-type NetSpec = Pick<
-  import('@/api/types').BuildSpec,
-  'lan_ip' | 'hostname' | 'ipv6' | 'root_password' | 'pppoe' | 'wifi'
->
+type NetSpec = Pick<import('@/api/types').BuildSpec, 'lan_ip' | 'hostname' | 'ipv6' | 'root_password' | 'pppoe'>
 
 export function networkErrors(spec: NetSpec): NetProblem[] {
   const out: NetProblem[] = []
@@ -57,13 +49,6 @@ export function networkErrors(spec: NetSpec): NetProblem[] {
     err('pppoe.username', 'required', '启用了 PPPoE 就必须填账号')
   }
 
-  // PSK < 8 位是 802.11 的硬要求，wpad 会拒绝起 AP。
-  // 现象是"刷完机能连网线，但 WiFi 列表里找不到这个 SSID"，所以宁可当场拦住。
-  const klen = charLen(spec.wifi.key)
-  if (klen >= 1 && klen < 8) {
-    err('wifi.key', 'psk_too_short', `WiFi 密码至少 8 位（当前 ${klen} 位），留空表示不加密`)
-  }
-
   if (spec.hostname !== '' && !isHostname(spec.hostname)) {
     err('hostname', 'invalid_hostname', `主机名只能含字母/数字/-，且不能以 - 开头或结尾：${spec.hostname}`)
   }
@@ -75,8 +60,6 @@ export function networkErrors(spec: NetSpec): NetProblem[] {
   for (const [field, v] of [
     ['pppoe.username', spec.pppoe.username],
     ['pppoe.password', spec.pppoe.password],
-    ['wifi.ssid', spec.wifi.ssid],
-    ['wifi.key', spec.wifi.key],
   ] as const) {
     if (v.includes('\n') || v.includes('\r')) {
       err(field, 'newline_in_value', `${field} 里不能有换行（多半是复制粘贴带进来的）：uci 的配置值是单行的，含换行会被静默改写`)
@@ -86,15 +69,7 @@ export function networkErrors(spec: NetSpec): NetProblem[] {
   return out
 }
 
-export function networkWarnings(spec: NetSpec): NetProblem[] {
-  const out: NetProblem[] = []
-  if (spec.wifi.key === '' && spec.wifi.ssid.trim() !== '') {
-    out.push({ field: 'wifi.key', code: 'open_network', message: '只填了 SSID 没填密码：将生成无加密的开放网络' })
-  }
-  return out
-}
-
-/** 后端 field（`wifi.key`）→ data-testid 里的安全片段，点号在 testid 里没问题，但选择器里要转义，索性换掉 */
+/** 后端 field（`pppoe.username`）→ data-testid 里的安全片段，点号在 testid 里没问题，但选择器里要转义，索性换掉 */
 export function fieldTestId(field: string): string {
   return field.replace(/[.[]/g, '-').replace(/]/g, '')
 }
