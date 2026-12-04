@@ -902,7 +902,8 @@ pub async fn read_allowlist(runner: &dyn Runner, dir: &str) -> Result<Vec<String
 /// 否则下次排查时只能猜。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Purged {
-    /// `<IB>/packages/` 里删掉的残留包文件（上一轮的第三方包，官方自带的那些不在此列）
+    /// `<IB>/packages/` 里删掉的包文件（按官方清单判出的残留包 + 本次上传名单里的第三方包；
+    /// 官方自带的那些不在此列）。收尾摘要的 `after_packages` 就来自这里。
     pub packages: Vec<String>,
     /// 删掉的包索引文件（`Packages*` / `packages.adb`）：make 会重建，列出来是为了看得懂日志
     pub indexes: Vec<String>,
@@ -924,6 +925,12 @@ pub struct Purged {
 /// 把共享的 ImageBuilder 缓存恢复到“接近刚解压”的状态：
 /// E 清 `<IB>/packages/` 里上一轮留下的第三方包，G 删 `build_dir/target-*/root-*`。
 ///
+/// `uploaded` 是**本次构建放进 `<IB>/packages/` 的文件**（`repo::Deployed` 记的上传路径 + 索引路径）：
+/// 开头调用（`STAGE_IB`）传空，收尾调用传本次名单 —— 名单里的名字**不看官方清单照删**（它们是我们自己
+/// `cp` 进去的，不可能是官方预置包），缺官方清单的老缓存也保证不残留本次的包。
+/// 两套清理器合成这一套：前缀守卫统一锁在 `ib_root` 里，不会再出现「收尾拿 workdir 当前缀去删
+/// `ib_cache` 下的文件」这种脱钩（每次误报 `residue_left` 的根因，见 `内部决策记录 05`）。
+///
 /// 为什么必须有这一步（两条都是实测过的现场，见 `内部设计记录 04` §4.6、§9.7）：
 ///
 /// * **E**：`<IB>/packages/` 是 IB 自己的包源（opkg 时代 `src imagebuilder file:packages`，
@@ -943,12 +950,13 @@ pub async fn purge_shared_ib_state(
     runner: &dyn Runner,
     ib_dir: &str,
     ib_root: &str,
+    uploaded: &[String],
 ) -> Result<Purged, RunError> {
     let mut out = Purged {
         allowlist_missing: read_allowlist(runner, ib_dir).await?.is_empty(),
         ..Purged::default()
     };
-    purge_ib_packages(runner, ib_dir, ib_root, &mut out).await?;
+    purge_ib_packages(runner, ib_dir, ib_root, uploaded, &mut out).await?;
     purge_ib_rootfs(runner, ib_root, &mut out).await?;
     Ok(out)
 }
@@ -957,14 +965,35 @@ pub async fn purge_shared_ib_state(
 ///
 /// 只处理 `maxdepth 1` 的普通文件（实测官方 `packages/` 就是平铺的），
 /// 不递归删子目录：子目录里可能放着官方预置的包文件，误删一次就要重下 100 MB 才能恢复。
+///
+/// `uploaded`（本次上传名单）走另一条判据：不看清单、照删，但**每条路径必须落在 `ib_root` 下** ——
+/// 名单来自我们自己拼的路径（`RepoDirs`），拼错时宁可计入 `failed` 也不能把错路径混进 `rm -f`。
 async fn purge_ib_packages(
     runner: &dyn Runner,
     ib_dir: &str,
     ib_root: &str,
+    uploaded: &[String],
     out: &mut Purged,
 ) -> Result<(), RunError> {
     let allow = read_allowlist(runner, ib_dir).await?;
     let pkgs = format!("{ib_root}/packages");
+    // ① 本次上传名单：断言落在 ib_root 下，越界的点名进 failed、不删。
+    let mut up_paths: Vec<String> = Vec::new();
+    for p in uploaded {
+        match crate::runner::assert_under_prefix(p, ib_root) {
+            Ok(p) => {
+                if !up_paths.contains(&p) {
+                    up_paths.push(p);
+                }
+            }
+            Err(e) => out.failed.push(format!("本次上传 {p} 没删：{e}")),
+        }
+    }
+    let up_names: Vec<String> = up_paths
+        .iter()
+        .map(|p| p.rsplit('/').next().unwrap_or_default().to_string())
+        .collect();
+    // ② 官方清单判据只挑“更早轮次”的残留：本次上传的由 ① 删，同一个文件不两算。
     let listing = runner
         .exec(&format!(
             "find {} -maxdepth 1 -type f -printf '%f\\n' 2>/dev/null || true",
@@ -975,6 +1004,9 @@ async fn purge_ib_packages(
     let mut stale: Vec<String> = Vec::new();
     let mut idx: Vec<String> = Vec::new();
     for n in found {
+        if up_names.contains(&n) {
+            continue;
+        }
         if IB_INDEX_FILES.contains(&n.as_str()) {
             // 索引文件不看白名单、照删：缺了 make 会重建（`package_reload`），
             // 留着才会让索引里写着已被删掉的包
@@ -986,17 +1018,29 @@ async fn purge_ib_packages(
             stale.push(n);
         }
     }
-    let doomed: Vec<&String> = idx.iter().chain(stale.iter()).collect();
-    if doomed.is_empty() {
+    // ③ 一次 `rm -f` 删完：① 用整路径（已过断言），② 拼回 `{pkgs}/`；名字逐个 shell 引号（可能带 `~`、`+`）。
+    if up_paths.is_empty() && idx.is_empty() && stale.is_empty() {
         return Ok(());
     }
-    // 一次 exec 删完（名字逐个 shell 引号：包文件名里可能带 `~`、`+`）
-    let names: Vec<String> = doomed.iter().map(|n| sh_quote(&format!("{pkgs}/{n}"))).collect();
+    let mut names: Vec<String> = up_paths.iter().map(|p| sh_quote(p)).collect();
+    names.extend(
+        idx.iter()
+            .chain(stale.iter())
+            .map(|n| sh_quote(&format!("{pkgs}/{n}"))),
+    );
     let rm = runner.exec(&format!("rm -f {}", names.join(" "))).await?;
     if !rm.ok() {
         // 删不掉不中断构建（固件可能仍然正常），但必须说破：下一次可能把这次的包当包源
         out.failed.push(format!("{pkgs} 清理失败：{}", rm.first_problem_line()));
     } else {
+        // 本次上传的也按名字进摘要（收尾的 `after_packages` 要继续列得出本次那几个 apk）
+        for n in up_names {
+            if IB_INDEX_FILES.contains(&n.as_str()) {
+                out.indexes.push(n);
+            } else {
+                out.packages.push(n);
+            }
+        }
         out.packages.extend(stale);
         out.indexes.extend(idx);
     }

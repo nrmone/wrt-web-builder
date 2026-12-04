@@ -70,7 +70,7 @@ async fn purge_removes_residue_but_keeps_official_and_linux() {
     );
 
     let runner = LocalRunner::new();
-    let p = toolchain::purge_shared_ib_state(&runner, &ib_dir, &ib_root_s)
+    let p = toolchain::purge_shared_ib_state(&runner, &ib_dir, &ib_root_s, &[])
         .await
         .expect("清理该跑成");
 
@@ -117,7 +117,7 @@ async fn purge_removes_residue_but_keeps_official_and_linux() {
     assert!(!exists(&ib_root, "build_dir/target-x86_64_glibc/root-x86/lib/apk/db/installed"));
     assert!(!exists(&ib_root, "build_dir/target-x86_64_glibc/root-ath79/etc/hostname"));
     // 7. 幂等：再跑一次什么都不删（不会有下一次构建“越清越少”的担心）
-    let p2 = toolchain::purge_shared_ib_state(&runner, &ib_dir, &ib_root_s)
+    let p2 = toolchain::purge_shared_ib_state(&runner, &ib_dir, &ib_root_s, &[])
         .await
         .expect("第二次也该跑成");
     assert!(p2.packages.is_empty() && p2.indexes.is_empty() && p2.root_dirs.is_empty());
@@ -139,7 +139,7 @@ async fn purge_refuses_residue_removal_without_allowlist() {
     let ib_root_s = ib_root.to_string_lossy().to_string();
 
     let runner = LocalRunner::new();
-    let p = toolchain::purge_shared_ib_state(&runner, &ib_dir_s, &ib_root_s)
+    let p = toolchain::purge_shared_ib_state(&runner, &ib_dir_s, &ib_root_s, &[])
         .await
         .expect("没清单也不该报错，只该报告没清");
 
@@ -157,6 +157,63 @@ async fn purge_refuses_residue_removal_without_allowlist() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// 收尾调用带上「本次上传名单」时：**缺官方清单**（`allowlist_missing=true`）也要删掉本次上传的包。
+/// 这是老缓存场景下的真 bug：按清单的那半判据不敢删任何包，曾经唯一的精确删除器（`Deployed::cleanup`）
+/// 又因前缀脱钩被挡死 → 本次上传的 apk 真的留在 `packages/`，下一次构建把它当包源烘进固件。
+/// 同时“更早轮次”的残留（不在名单里）没清单仍不敢动，官方包一个不动。
+#[tokio::test]
+async fn purge_uploaded_list_without_allowlist_still_removes_uploads() {
+    let (base, ib_dir, ib_root) = fixture("noallow-uploaded");
+    let ib_dir_s = ib_dir.to_string_lossy().to_string();
+    let ib_root_s = ib_root.to_string_lossy().to_string();
+    let runner = LocalRunner::new();
+    let uploaded = vec![
+        format!("{ib_root_s}/packages/foo_1.0_x86_64.ipk"),
+        format!("{ib_root_s}/packages/packages.adb"),
+    ];
+    let p = toolchain::purge_shared_ib_state(&runner, &ib_dir_s, &ib_root_s, &uploaded)
+        .await
+        .expect("没清单也该把本次名单删掉");
+
+    assert!(p.allowlist_missing, "这条用例就是造缺清单的场景");
+    assert_eq!(p.packages, vec!["foo_1.0_x86_64.ipk"], "本次上传的包要按名字进摘要");
+    assert_eq!(p.failed, Vec::<String>::new(), "{:?}", p.failed);
+
+    assert!(!exists(&ib_root, "packages/foo_1.0_x86_64.ipk"), "本次上传的必须删掉");
+    assert!(!exists(&ib_root, "packages/packages.adb"));
+    // 不在本次名单里的“更早残留”：没清单仍不敢动（误删官方预置包会直接让构建挂）
+    assert!(exists(&ib_root, "packages/my-mod_2~rc1_x86_64.ipk"));
+    assert!(exists(&ib_root, "packages/libc-1.2.5-r5.apk"));
+    assert!(exists(&ib_root, "packages/kernel-6.12.103~0413601b1c3f0490e17f340fe09229ea-r1.apk"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// 名单里的路径**不落在 IB 根内**时：不删、点名进 `failed`。
+/// 名单来自我们自己拼的路径（`RepoDirs`），一旦拼错（历史上 `ib_cache` 就挂在 workdir 下面过），
+/// 不加这道断言就会把一条 `/data/builder/...` 混进 `rm -f`。
+#[tokio::test]
+async fn purge_rejects_uploaded_paths_outside_ib_root() {
+    let (base, ib_dir, ib_root) = fixture("outside-uploaded");
+    let ib_dir_s = ib_dir.to_string_lossy().to_string();
+    let ib_root_s = ib_root.to_string_lossy().to_string();
+    let runner = LocalRunner::new();
+    // fixture 的兄弟目录：模拟「把 workdir 下的文件当本次上传」的错拼
+    let evil = base.join("builder/builds/b1/repo/dl/victim.ipk");
+    std::fs::create_dir_all(evil.parent().unwrap()).unwrap();
+    std::fs::write(&evil, "do not delete me").unwrap();
+
+    let p = toolchain::purge_shared_ib_state(&runner, &ib_dir_s, &ib_root_s, &[evil.to_string_lossy().to_string()])
+        .await
+        .expect("越界名单不该让整次清理报错");
+
+    assert!(evil.exists(), "越界路径必须没被删：{:?}", p.failed);
+    assert_eq!(p.failed.len(), 1, "{:?}", p.failed);
+    let msg = &p.failed[0];
+    assert!(msg.contains("victim.ipk") && msg.contains("不在允许的前缀"), "文案要能定位：{msg}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
 /// `describe_purge` 是要进日志的：说清删了什么、没清单要说“没敢清”，不能只说“清理完成”。
 #[test]
 fn describe_purge_is_readable_and_specific() {

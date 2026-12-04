@@ -415,11 +415,18 @@ pub async fn apply_recipe(meta: &MetaService, db: &Db, id: &str) -> Result<Value
     }
 
     // 情形⑤：可选包还在不在（没建索引时只报"未校验"，不假装通过）
-    if !spec.packages.is_empty() && scope_ok {
+    // 「-dnsmasq」是减包写法（ImageBuilder 语法），不是要查的名字：不滤掉的话配方页会把
+    // 每一条减包都标成「这些可选包已经不存在」，用户根本不敢用减包功能。
+    let adds: Vec<String> = spec.packages.iter().filter(|p| !p.starts_with('-')).cloned().collect();
+    if !adds.is_empty() && scope_ok {
         match meta.arch_for(source, &resolved, &spec.target, &spec.subtarget).await {
             Ok(arch) => {
                 let _ = meta.ensure_pkg_index(source, &resolved, &arch, false).await;
-                match meta.packages_exist(source, &resolved, &arch, &spec.packages).await? {
+                // 机型专属 / kmods 两类也顺带预热（<1 s）：否则配方页会把清单里那些
+                // `kmod-*` 说成「已经不存在」，而它们其实装得上。
+                let _ = meta.ensure_target_packages(source, &resolved, &spec.target, &spec.subtarget, false).await;
+                let _ = meta.ensure_kmods_index(source, &resolved, &spec.target, &spec.subtarget, false).await;
+                match meta.packages_exist(source, &resolved, &arch, &spec.target, &spec.subtarget, &adds).await? {
                     None => warnings.push(json!({
                         "field": "packages", "code": "packages_not_checked",
                         "message": format!("{arch} 的包索引还没建立，本次未能校验可选包是否存在")

@@ -24,6 +24,8 @@ fn cfg(data: &Path, keep: usize) -> Config {
         workdir: "/opt/wrtbuilder".into(),
         ib_cache_dir: "/opt/wrtbuilder/ib".into(),
         build_jobs: None,
+        iwrt_common_packages: String::new(),
+        openwrt_common_packages: String::new(),
         ssh: SshConfig {
             host: "127.0.0.1".into(),
             port: 2223,

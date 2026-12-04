@@ -8,7 +8,8 @@
 //! 1. 校验不过的请求要给出**按字段的问题清单**，而不是"参数错误"；
 //! 2. 提交成功的构建，库里那份 `spec_json` **不能有明文口令**（成功标准 7 的入口就在这里）；
 //! 3. 产物下载的 400/404/409/200 四种结果要分得清，且带 `../` 的产物名进不去路径；
-//! 4. P1 的接口不能被新路由顶掉。
+//! 4. P1 的接口不能被新路由顶掉；
+//! 5. 「必然零产物」的组合（虚拟盘没有 squashfs/ext4 底盘）要在入队之前被打回，不烧一轮真构建。
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -78,6 +79,8 @@ async fn builds_api_validates_enqueues_and_serves_artifacts() {
         workdir: "/opt/wrtbuilder".into(),
         ib_cache_dir: "/opt/wrtbuilder/ib".into(),
         build_jobs: None,
+        iwrt_common_packages: String::new(),
+        openwrt_common_packages: String::new(),
         ssh: SshConfig {
             host: "127.0.0.1".into(),
             port: 2223,
@@ -278,6 +281,50 @@ async fn builds_api_validates_enqueues_and_serves_artifacts() {
     }
     let (status, _, _) = get(&base, "/api/definitely-not-here").await;
     assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+
+    // ── 7. 离线复现 2026-12-04 线上现场（构建 b20261204-102121-a8717d）──────
+    // x86/64/generic 只勾 `grub_efi` + `vmdk`、`partsize=512`，squashfs / ext4 两档底盘都没勾。
+    // 这种组合必然零产物（combined / ISO / 虚拟盘都从 root.<fs> 派生）而 `make image` 退出码 0 ——
+    // 当时页面显示「校验通过」、构建报 succeeded、产物只剩 kernel.bin。现在必须在**入队之前**打回。
+    {
+        let g = d.lock().await;
+        g.execute(
+            "INSERT INTO meta_devices (source,version,target,subtarget,profile_key,model,vendor,default_packages,images,fetched_at)
+             VALUES ('immortalwrt','25.12.2','x86','64','generic','Generic x86-64','','[]','[]',1)",
+            rusqlite::params![],
+        )
+        .unwrap();
+    }
+    let incident = json!({
+        "source": "immortalwrt", "version": "25.12.2", "target": "x86", "subtarget": "64", "profile_key": "generic",
+        "image_formats": {
+            "grub_images": false, "grub_efi_images": true,
+            "iso_images": false, "qcow2_images": false, "vdi_images": false,
+            "vmdk_images": true, "vhdx_images": false,
+            "target_rootfs_squashfs": false, "target_rootfs_ext4fs": false, "target_rootfs_targz": false,
+            "target_rootfs_partsizes": 512
+        }
+    });
+    let (status, body) = post(&base, incident.clone()).await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "vmdk 无底盘必须提交时打回：{body}");
+    assert_eq!(body["error"]["code"], "invalid_request");
+    let errs = body["error"]["detail"]["errors"].as_array().unwrap_or_else(|| panic!("{body}"));
+    let hit = errs.iter().find(|p| p["code"] == "image_format_needs_rootfs").unwrap_or_else(|| panic!("缺底盘错误：{body}"));
+    assert_eq!(hit["field"], "image_formats.rootfs", "挂在「镜像格式」分组下");
+    let msg = hit["message"].as_str().unwrap();
+    for frag in ["squashfs", "ext4", "rootfs.tar.gz"] {
+        assert!(msg.contains(frag), "message 要点名 squashfs / ext4 / targz 的边界：{msg}");
+    }
+    // 拦在入队之前：列表仍只有前面那一条 queued
+    let (status, _, text) = get(&base, "/api/builds?source=immortalwrt").await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{text}");
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["count"], 1, "校验不过的 spec 不得入队：{text}");
+
+    // 同一份补上 `target_rootfs_ext4fs=true` → 校验层通过（这个测试不起 worker，停在 queued 不会真跑）
+    let mut fixed = incident;
+    fixed["image_formats"]["target_rootfs_ext4fs"] = json!(true);
+    let (status, body) = post(&base, fixed).await;
+    assert_eq!(status, reqwest::StatusCode::CREATED, "补上 ext4 底盘就该通过校验：{body}");
 
     let _ = std::fs::remove_dir_all(&data_dir);
     let _: Option<PathBuf> = None;

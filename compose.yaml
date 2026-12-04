@@ -32,10 +32,10 @@ services:
       # 元数据库 + 第三方包缓存 + 最近 N 个固件产物都在这。
       # 删掉这个目录等于清空构建历史与配方，别在升级时顺手删。
       # 宿主机相关项：只改 .env 的 IWRT_DATA_HOST（Unraid 上常见
-      # /mnt/user/appdata/iwrt-web-builder），不改这一行。改在两处的后果：
+      # /mnt/user/appdata/wrt-web-builder），不改这一行。改在两处的后果：
       # 会出现两个数据目录，页面里配方与构建历史"突然消失"（其实是换了目录），
       # 还在新目录里建一份空库，事后容易改错那份。
-      - ${IWRT_DATA_HOST:-/mnt/user/appdata/iwrt-web-builder}:/data
+      - ${IWRT_DATA_HOST:-/mnt/user/appdata/wrt-web-builder}:/data
       #
       # ⚠ 本机模式下这个卷会明显变大：构建工作区（/data/builder）与 ImageBuilder 工具链缓存
       #   （/data/ib_cache）都放在数据目录下面，
@@ -77,6 +77,14 @@ services:
       # 用自签证书还要把 CA 放进运行镜像的信任库，见 README「换内网镜像源」。
       IWRT_DOWNLOAD_BASE: ${IWRT_DOWNLOAD_BASE:-}
       OWRT_DOWNLOAD_BASE: ${OWRT_DOWNLOAD_BASE:-}
+
+      # ── 常用包默认清单（两份，各一行）──
+      # 同样只做透传，不在这里抄清单内容：默认清单的唯一真源是运行环境的 .env
+      # （代码里没有兜底清单）。忘了加这两行透传的后果：容器里读不到这两个键，
+      # 设置页「恢复默认」填出的是**空清单**，构建页「常用包」区显示「清单为空」。
+      # 清单只在「没在设置页存过」时生效；改完要 `docker compose up -d` 重建容器才吃得到。
+      IWRT_COMMON_PACKAGES: ${IWRT_COMMON_PACKAGES:-}
+      OWRT_COMMON_PACKAGES: ${OWRT_COMMON_PACKAGES:-}
 
       # 日志级别（tracing env-filter 语法）。排查构建问题时用 debug
       RUST_LOG: ${RUST_LOG:-info,reqwest=warn,hyper=warn}

@@ -1,14 +1,17 @@
 # WRT 固件构建工具
 
-一个自托管的网页工具：选 ImmortalWrt 版本 → 定位机型 → 看出厂包 / 加官方包 / 加第三方预编译包 →
+一个自托管的网页工具：选下载源（**ImmortalWrt** 或 **OpenWrt**，页头上各一个入口）与版本 → 定位机型 →
+看出厂包 / 加官方包 / 加第三方预编译包 →
 填 PPPoE、LAN IP、root 口令、主机名、保留/禁用 IPv6 → 选**镜像格式**（引导 / ISO / 虚拟盘 / 文件系统，见「九」）→
 一键构建固件 → 看进度与日志 → 按官方镜像清单下载产物。
 **默认一个容器搞定**：前端、后端、SQLite、构建引擎都在同一个镜像里，`make image` 就在**这个容器里**跑
 （默认构建位置 =「本机」）。想让构建挪到另一台机器，打开页面右上角的**「设置」**，把构建位置切成
 「SSH 构建机」并填连接信息，对端可以是另一台构建机的容器 —— 两条路都留着，见「二、构建环境」。
 
-**可调项现在都在「设置」页**（并发、保留个数、缓存上限、自动刷新、SSH 连接），存在数据目录的 `app.db` 里，
-改完即时生效、重启不丢。`.env` 只剩三件事：下载源、监听地址、数据目录 —— 详见「一」。
+**可调项现在都在「设置」页**（并发、保留个数、缓存上限、自动刷新、SSH 连接、两份「常用包」清单），存在数据目录的 `app.db` 里，
+改完即时生效、重启不丢。`.env` 只剩四件事：两个下载源、监听地址、数据目录 —— 详见「一」。
+两个构建页共用**一条构建队列**（只有一个构建 worker，两页互相排队），元数据、配方、构建历史按源各存一份；
+下载源本身在 `.env` 里配，设置页只读展示 + 逐源「测试连接」，见「三」。
 
 需求与决策的完整版在 [`docs/`](docs/)（`01` 需求、`02` 架构、`03` 数据源实测、`04` 注入方案、`05` 决策记录），
 接口契约在 [`docs/api.md`](docs/api.md)，施工与验收记录在 [`PLAN.md`](PLAN.md)。
@@ -18,27 +21,30 @@
 ## 一、部署（Docker，推荐）
 
 ```bash
-mkdir -p /mnt/user/appdata/iwrt-web-builder && chmod 777 /mnt/user/appdata/iwrt-web-builder
+mkdir -p /mnt/user/appdata/wrt-web-builder && chmod 777 /mnt/user/appdata/wrt-web-builder
 docker compose up -d --build     # 默认构建位置=本机，一个变量都不用填也能构建
 ```
 
 `cp .env.example .env` 是可选的：`.env` 里没有任何必填项（SSH 连接信息不在 `.env`，在「设置」页）。
 
-打开 <http://localhost:8080> 直接发起构建就行：每次构建的**第一个阶段就是构建环境体检**，
+打开 <http://localhost:8118>（compose 默认发布的宿主端口；不用 Docker 直接跑二进制才是 8080，见「四」）
+直接发起构建就行：每次构建的**第一个阶段就是构建环境体检**，
 它会查「能不能起命令、能不能出网、CA、架构、磁盘、`zstd`、`make`/`wget` 等工具、目录可写性、
 工具链缓存与残留、官方包索引是否同期」，不合格直接在日志里报出来（不会先下载一半再失败）。
 想不下发构建就单独看一遍：
 
 ```bash
-curl -s localhost:8080/api/env-check | jq .   # 永远返回 200，没通过是 ok=false
+curl -s localhost:8118/api/env-check | jq .   # 永远返回 200，没通过是 ok=false
+                                              # （直接跑二进制时端口换成 8080）
 ```
 
 本机模式下缺工具**不会**在运行中的容器里现装（现装的东西重建容器就没了），
 而是报 `zstd_missing_in_image` 这类错误并让你重建镜像。
 
-改配置分两个地方：**可调项（并发、保留个数、缓存上限、自动刷新、SSH 连接）在页面右上角的「设置」**，
-保存即生效、不用重启也不用 `docker compose up`；`.env` 只剩"启动前才能定"的三件事
-（`IWRT_DOWNLOAD_BASE` 下载源、`IWRT_LISTEN` 监听、`IWRT_DATA_DIR` 数据目录）与两个 compose 变量，
+改配置分两个地方：**可调项（并发、保留个数、缓存上限、自动刷新、SSH 连接、两份「常用包」清单）在页面右上角的「设置」**，
+保存即生效、不用重启也不用 `docker compose up`；`.env` 只剩"启动前才能定"的几件事
+（`IWRT_DOWNLOAD_BASE` 与 `OWRT_DOWNLOAD_BASE` 两个下载源、`IWRT_LISTEN` 监听、`IWRT_DATA_DIR` 数据目录，
+外加两份「常用包」清单的**默认值**）与两个 compose 变量，
 这些才需要改完 `docker compose up -d`（不用 `--build`）。
 `.env` 里写别的老键不会坏，但会被逐条 warn 后忽略（见「升级与回滚」）。
 
@@ -46,18 +52,42 @@ curl -s localhost:8080/api/env-check | jq .   # 永远返回 200，没通过是 
 
 ```bash
 # .env（只有 docker compose 读这两项，二进制自己不读）
-IWRT_DATA_HOST=/mnt/user/appdata/iwrt-web-builder  # 数据目录；compose 的默认值也是它，
-                                                   #  不用 Unraid 就换成 ./data
-IWRT_WEB_PORT=8080         # 发布到宿主机的端口；Unraid 自己的 Web UI 默认占 8080，
-                           # 那边换一个（本机用 8118），否则 up 报
-                           # Bind ... port is already allocated
+IWRT_DATA_HOST=/mnt/user/appdata/wrt-web-builder  # 数据目录；compose 的默认值也是它，
+                                                  #  不用 Unraid 就换成 ./data
+IWRT_WEB_PORT=8118         # 发布到宿主机的端口；compose 的默认值也是它（已经避开
+                           #  Unraid 自己 Web UI 占的 8080）。宿主机上这个端口被别的
+                           #  东西占了就换一个，否则 up 报 Bind ... port is already allocated
 ```
 
-`compose.yaml` 里对应写的是 `${IWRT_DATA_HOST:-/mnt/user/appdata/iwrt-web-builder}` 与
-`"${IWRT_WEB_PORT:-8080}:8080"`：默认值就是 Unraid 上的落点，换机器时在 `.env` 里覆盖（比如 `./data`），不用改 compose。
+`compose.yaml` 里对应写的是 `${IWRT_DATA_HOST:-/mnt/user/appdata/wrt-web-builder}` 与
+`"${IWRT_WEB_PORT:-8118}:8080"`：默认值就是 Unraid 上的落点，换机器时在 `.env` 里覆盖（比如 `./data`），不用改 compose。
 **别把具体路径/端口写进 `compose.yaml`**：那份文件会被部署流程按仓库版本覆盖，
 覆盖后数据目录默默换到一个空目录，现象是页面里配方与构建历史"突然消失"
 （旧数据没丢，把 `.env` 填对就回来了）。
+
+### 两份「常用包」清单的默认值也在 `.env`（可留空）
+
+构建页第 4 步那块「常用包」chip 云，以及设置页第 6 张卡里那两份清单（ImmortalWrt 一页、OpenWrt 一页），
+它们的**默认值**来自 `.env`：
+
+```bash
+# .env —— 一行一份、空格分隔。**别用反斜杠续行**：compose 的 env_file 不认 shell 那套续行，
+# 写成两行的话第二行会被当成另一条（莫名其妙的）变量，清单少一截还查不出原因。
+IWRT_COMMON_PACKAGES=luci curl tcpdump kmod-nft-fullcone
+OWRT_COMMON_PACKAGES=luci curl tcpdump
+```
+
+- 这两项**不是只能在这里改**：平时在设置页改（即时生效、存 `app.db`，不用重启）。
+  `.env` 只决定两件事 —— 从没有在设置页动过这两项时用什么，以及点「恢复默认」时填回什么。
+- 改 `.env` 要 `docker compose up -d` 才生效（跟下载源同一类：启动前才定下来的东西）；
+  想退回它，就在设置页点「恢复默认」再点保存 —— 只点恢复默认不会落库。
+- 「清空」与「恢复默认」是两回事，库里存的东西也不同：清空存的是空清单（构建页那块会显示「清单为空」），
+  恢复默认是把库里那份抹掉、退回 `.env` 的值。
+- 写 `.env` 时不用去重也不用排序：后端统一成小写、去重、按 `luci* → 其它 → lib* → kmod*` 分层（层内字母序）。
+  非法名字（例如以 `-` 开头的 —— 那是 ImageBuilder 的"减包"写法）会在启动日志里逐条点名后丢掉：
+  `.env` 没有界面能报错，日志是唯一的出口。设置页上同类输入是直接报错、整份不保存。
+- `.env.example` 给的两行是核实过官方仓库的完整清单（ImmortalWrt 58 个、OpenWrt 50 个），
+  来历与取舍见 `docs/常用包清单-ImmortalWrt官方包核实.md`。
 
 ### 首次 up 前：先把数据目录的写权限放开
 
@@ -71,7 +101,7 @@ IWRT_WEB_PORT=8080         # 发布到宿主机的端口；Unraid 自己的 Web 
 宿主机上先建好并放开（Unraid 上 appdata 习惯用 777）：
 
 ```bash
-mkdir -p /mnt/user/appdata/iwrt-web-builder && chmod 777 /mnt/user/appdata/iwrt-web-builder
+mkdir -p /mnt/user/appdata/wrt-web-builder && chmod 777 /mnt/user/appdata/wrt-web-builder
 ```
 
 这种情况改 compose 里的 `user:` 不管用 —— 挡住写的是**目录权限**，不是 UID。
@@ -95,8 +125,8 @@ touch: cannot touch '/data/builder/.iwrt-probe': Permission denied
 （`/data/builder` 是上一个身份建的，新身份进不去。）对应做法二选一：
 
 ```bash
-chown -R 99:100  /mnt/user/appdata/iwrt-web-builder   # 保留 user: "99:100"
-chown -R 1000:100 /mnt/user/appdata/iwrt-web-builder  # 注释掉 user: 那一行
+chown -R 99:100  /mnt/user/appdata/wrt-web-builder   # 保留 user: "99:100"
+chown -R 1000:100 /mnt/user/appdata/wrt-web-builder  # 注释掉 user: 那一行
 ```
 
 非 Unraid 的机器先看清楚再选：`stat -c %U:%G:%a <数据目录>`。
@@ -145,10 +175,21 @@ git pull && docker compose up -d --build    # data/ 不动
    升级次序必须是：**先 `docker compose -p iwrt-web-builder down`（只停容器、不动卷），再 up 新的**。
    次序反过来的现象：compose project 换了，旧容器不会被新 project 接管，两个容器抢同一个端口 →
    `Bind for 0.0.0.0:8118 failed: port is already allocated`。
-   刻意**没改**的三样（改了就是换数据、不是换名字）：数据目录默认值仍是
-   `/mnt/user/appdata/iwrt-web-builder`（换路径等于进空目录，配方与历史会"突然消失"）；
-   `IWRT_*` 环境变量前缀照旧（`.env` 不用动）；磁盘标记 `.iwrt-ib*` 照旧
-   （改名会让每个工具链组合判定"缺官方原件与包清单"→ 重下 ~120 MB）。
+   刻意**没改**的两样（改了就是换数据、不是换名字）：`IWRT_*` 环境变量前缀照旧（`.env` 不用动）；
+   磁盘标记 `.iwrt-ib*` 照旧（改名会让每个工具链组合判定"缺官方原件与包清单"→ 重下 ~120 MB）。
+   **数据目录默认值这一项改了**：`/mnt/user/appdata/iwrt-web-builder` →
+   `/mnt/user/appdata/wrt-web-builder`（`compose.yaml` 的 `${IWRT_DATA_HOST:-…}` 与 `.env.example`）。
+   一直在用 compose 默认值（`.env` 里没设 `IWRT_DATA_HOST`）的部署，升级后挂载会指向新目录：
+   旧目录里的数据没丢，但页面里配方与构建历史"突然消失"，还会在新目录里建一份空 `app.db`。
+   两条出路，选一条：
+   - 不搬数据：在 `.env` 里显式写 `IWRT_DATA_HOST=/mnt/user/appdata/iwrt-web-builder`，继续用旧目录；
+   - 跟着改名搬：先停容器（升级与改名同步做的那次，就是上面那条 `-p iwrt-web-builder down`；
+     已经在跑新版的用 `docker compose down`），再把旧目录整搬成新名，
+     **连 `app.db-wal`、`app.db-shm` 一起**（最近的写入在 WAL 里）：
+     `cp -a '/mnt/user/appdata/iwrt-web-builder/.' '/mnt/user/appdata/wrt-web-builder/'`，
+     然后按新路径放开属主（`chown -R 99:100 /mnt/user/appdata/wrt-web-builder`，见「一」末尾）；
+     起容器确认配方与历史都在，再删旧目录 —— 早删就是真的丢历史。
+   已经显式设过 `IWRT_DATA_HOST` 的部署不受这一项影响（`deploy-to-host.sh --data-dir` 就是往远端 `.env` 写它）。
 
 ## 二、构建环境（默认就是本容器）
 
@@ -159,7 +200,7 @@ git pull && docker compose up -d --build    # data/ 不动
 | 要求 | 为什么，不满足时你会看到什么 |
 |---|---|
 | **宿主是 x86_64** | 官方只发 x86_64 的 ImageBuilder（里面的工具链是 x86_64 可执行文件）。ARM 机器 / ARM 版 Unraid 上跑不了本机模式：体检会报 `wrong_arch`，修法就是换 x86_64 机器，或在「设置」页把构建位置切到「SSH 构建机」指到一台 x86_64 机器。注意这与**目标固件**的架构无关（给路由器编 arm64 固件照样在这台 x86_64 上跑） |
-| **容器能出网**（访问 `IWRT_DOWNLOAD_BASE`） | 工具链与包索引都是在构建执行处下载的，本工具不中转。体检那一项叫「本容器能访问官方下载站」，失败时错误里带 curl 退出码：6 DNS、60 证书、28 超时 |
+| **容器能出网**（访问两个下载源各自的基址：`IWRT_DOWNLOAD_BASE` / `OWRT_DOWNLOAD_BASE`） | 工具链与包索引都是在构建执行处下载的，本工具不中转。体检那一项叫「本容器能访问官方下载站」，**按源各探一次**（探的就是这个源当前生效的基址 + `releases/`），失败时错误里带 curl 退出码：6 DNS、60 证书、28 超时。只配好一站、另一页照样能刷元数据和构建 |
 | **磁盘可用 ≥ 10 GB**（数据目录所在分区） | 一个 ImageBuilder 组合解压后约 1.4 GB，`make image` 中途再吃约 1 GB。体检阈值：`<5 GB` 直接 error、`5~10 GB` 警告；真跑满的表现是构建中途 `No space left on device` 并留下半个产物 |
 
 **镜像里烘了哪些构建依赖、为什么是这一份**：清单不是在官方文档里抄的，而是在**和运行层同一个系统**
@@ -171,6 +212,7 @@ git pull && docker compose up -d --build    # data/ 不动
 | `gawk` | `Checking 'GNU awk'... failed` —— ImageBuilder 的前提检查直接停（slim 自带的是 mawk，不够） |
 | `python3-distutils` | `Checking 'python3-distutils'... failed` —— 它的检查就是 `from distutils import util`，bookworm 的 stdlib 不带 `util` |
 | `wget` | 组镜像时 ImageBuilder 自己调 wget 拉包，缺了挂在最后几步 |
+| `git` | **只有 `snapshots` 会踩**（实测 `b20261203-213010-1af733`）：FIT 镜像都已生成，最后写 `profiles.json` 那一步的 IB 脚本调 `git rev-parse HEAD` → `FileNotFoundError: [Errno 2] No such file or directory: 'git'` → 退出码 2（`err_code=missing_build_tool`）。release 分支（24.10 / 23.05 / IWRT 25.12.2）的脚本不调 git；装了 git 之后它在 IB 目录里返回 128，脚本自己容忍，只是少一个 `git_commit` 字段 |
 | `qemu-utils` | `WARNING: Install qemu-img to create VDI/VMDK images` + `Error 1` —— **x86/64 机型**才有这条，白等一整轮 |
 | `genisoimage` | `bash: line 1: mkisofs: command not found` → `Error 127`（x86 的 ISO 那一步） |
 | `unzip` / `cpio` / `file` / `perl` / `rsync` / `patch` / `diffutils` | 前提检查或某个构建步骤里一个难懂的 `command not found` |
@@ -234,9 +276,43 @@ UID 99/GID 100、`NOPASSWD:ALL`、`/opt` 持久化）。它故意不写进本仓
 **后端不会发现源上内容换了**（不发 HEAD、不比 Last-Modified），要重下就在「5. 第三方包」卡片
 最上方勾一次「本次全部重新下载」（只影响本次，新文件仍写回缓存）。
 
-## 三、换内网镜像源
+## 三、两个下载源，以及换内网镜像源
 
-只需要改一项：
+界面上有两个构建页 ——「ImmortalWrt 构建」和「OpenWrt 构建」（`#tab=immortalwrt` / `#tab=openwrt`，可直接收藏）。
+两页布局完全一样，只是各问一站；版本、机型、包索引、配方、构建历史**按源各存一份**，互不混。
+队列只有一条，所以两页的构建会互相排队（两条 `make image` 共用一份 ImageBuilder 会互相污染）。
+
+下载源只有 `.env` 这一个配置处，两站各一项：
+
+```bash
+# .env，末尾斜杠写不写都行；不写或留空 = 用各自的官方默认
+IWRT_DOWNLOAD_BASE=https://downloads.immortalwrt.org
+OWRT_DOWNLOAD_BASE=https://downloads.openwrt.org
+```
+
+- **两个变量完全对称，没有"只启用一个源"的开关**：不写或写成空串就用内置默认，两个页面一直在。
+  不想让用户进 OpenWrt 页只能在前置代理/防火墙那层挡 URL；在应用里做开关的代价是
+  "这一页到底存不存在"变成运行期状态，链接、配方、历史都会跟着漂。
+- 填了但格式不合法（不是 http/https、带路径或查询串）不会让服务起不来：启动日志逐条点名 + 回落到内置默认，
+  设置页与 `/api/health` 里 `using_default` 会变回 `true` —— 那是唯一能看出"我填的没生效"的地方。
+- **加源 / 换源的完整步骤**（新增 OpenWrt 那站，或把某一站换成内网镜像，都是这一套）：
+  1. 改 `.env` → `docker compose up -d`（或直接重启进程）。老数据不用动：库会自动升到 schema v7 ——
+     五张元数据表（versions / targets / devices / packages / status）与 `recipes` 重建并加 `source` 列
+     （主键/唯一约束改成带源），`builds` 直接 `ADD COLUMN source`，已有的行全部标成 `immortalwrt`。
+     实测在真库副本上跑：行数一条不少（包索引 19888 行、配方 11 条、构建 107 条都在，全为 `immortalwrt`）。
+  2. 打开对应页点「刷新元数据」。**新页第一次是空的**（版本列表为空、历史为空），这是正常的 ——
+     元数据按源分表存，不会从另一站抄。
+  3. 「设置」页那两个卡片点「测试连接」：通不通、解析到几个版本目录，各源独立结论。
+  4. 之后正常构建。同一坐标在两站选出来的东西**不等价**（实测 24.10.7/ath79/generic：
+     ImmortalWrt 360 机型 / 38 条出厂包，OpenWrt 372 机型 / 29 条；补丁号也不同步，
+     2026-12-03 实测 OpenWrt 已到 25.12.6、ImmortalWrt 是 25.12.2）。
+- 换工具链缓存：缓存目录按 `<源>-<版本>-<target>-<subtarget>` 命名，所以**换源不会复用另一站的旧工具链**
+  （首次构建那一组合会重下一份，约 100 MB）。改名前留下的不带前缀的旧目录不会被复用也不会被偷偷删，
+  体检里有一条 `LEGACY=<n>` 告诉你有几个，LRU 回收会照常清它们。
+
+### 换成内网镜像站
+
+只需要改对应那一项：
 
 ```bash
 # .env，末尾斜杠写不写都行
@@ -286,7 +362,8 @@ cargo build --release --locked
 不拦的话你会得到一个构建成功、打开却全 404 的二进制。
 
 > **`.env` 只有 docker compose 读**，二进制自己不读它（没有 dotenv 那套机制）。
-> 直接跑二进制要么 `export` 那几个剩余的变量（`IWRT_LISTEN` / `IWRT_DATA_DIR` / `IWRT_DOWNLOAD_BASE`），
+> 直接跑二进制要么 `export` 那几个剩余的变量（`IWRT_LISTEN` / `IWRT_DATA_DIR` /
+> `IWRT_DOWNLOAD_BASE` / `OWRT_DOWNLOAD_BASE`），
 > 要么 `set -a; . ./.env; set +a` 再启动。其余可调项不在环境变量里，在「设置」页（存 `app.db`）。
 > 疏忽了会看到两种现象：改了 `.env` 却"没生效"；或者照 `.env.example` 里的 `IWRT_DATA_DIR=/data`
 > 在宿主机上直接跑，程序启动就报数据库打不开（`/data` 是容器里的路径）。
@@ -334,7 +411,8 @@ cargo build --release --locked
 | 配方与构建历史"突然消失" | 数据目录换到了另一个目录（改了 `IWRT_DATA_HOST` 或 compose 默认值，但没搬数据） | 核对 `.env` 与 `docker inspect` 里的挂载源；把两个目录都 `ls -l` 确认哪份有内容，**别删错**（删一份就是真丢历史）。搬数据：停容器 → `cp -a 旧目录/. 新目录/`（连 `app.db-wal`/`-shm` 一起，最近的写入在 WAL 里）→ 确认后再删旧目录 |
 | up 报 `Bind for 0.0.0.0:8080 failed: port is already allocated` | 宿主机 8080 已被占（Unraid 自己的 Web UI 默认就是 8080） | `.env` 里 `IWRT_WEB_PORT=8081`，再 `docker compose up -d` |
 | 体检 `local_exec_failed`（本机模式） | 容器里连 `/bin/sh -c` 都起不来：镜像被换过、或进程数被限制 | `docker exec <容器> sh -c 'echo ok'` 先确认；再看 `docker stats` / 宿主机 dmesg |
-| 体检 `zstd_missing_in_image` / `tools` 一项报缺命令（本机模式） | 运行镜像少了构建依赖（不该在运行时 apt 装） | 按 `fix` 里那条 `apt-get install -y …` 改 Dockerfile 并重建镜像；重建后镜像自检会替你把关 |
+| 体检 `zstd_missing_in_image` / `tools` 一项报缺命令（本机模式） | 运行镜像少了构建依赖（不该在运行时 apt 装） | 按 `fix` 里点名的 apt 包补进 Dockerfile 运行层并重建镜像；本机模式的 `fix` **不给** `apt-get` 命令（这个容器没有 sudo，现装的东西一重建也没了），重建后镜像自检会替你把关 |
+| `make image` 跑到尾声才失败，`err_code=missing_build_tool`，日志里是一段 `FileNotFoundError: [Errno 2] No such file or directory: 'git'`（镜像都组完了才挂） | 构建环境缺可执行文件：snapshots 的 ImageBuilder 在写 `profiles.json` 那一步调 `git rev-parse HEAD`，而镜像/构建机没装 git。**与机型、选包、网络无关**，改「包名」框没有用 | 本机模式：重建镜像（运行层现已带 git）；ssh 构建机：`sudo apt-get install -y git`。补好环境后原样重跑，工具链缓存还在（不会再解压 1.4 GB） |
 | 体检 `wrong_arch` | 这台机器不是 x86_64，而官方只有 x86_64 的 ImageBuilder | 换 x86_64 机器，或在「设置」页把构建位置切到「SSH 构建机」指到一台 x86_64 构建机 |
 | 构建中途整个容器消失、页面 502，重启后这条构建是 `interrupted` | `-j$(nproc)` 读的是**宿主机**核数，容器被打进 OOM | 「设置」页把「构建并发」从空（=按 nproc）改成 2（或 4）：保存即生效（从下一条构建起），不用 `docker compose up -d`；要给硬上限就放开 compose 里注释掉的 `mem_limit`/`cpus` |
 | `make image` 里出现 `WARNING: updating …packages.adb: unexpected end of file`，紧接着一大片 `(no such package)`（连机型出厂包 `uci`/`busybox`/`procd` 都在里面） | 先分清两种：**①** 上面还有 `wget: WGETRC points to … Permission denied` + `ERROR: wget: exited with error 1` → 是我们自己的 wgetrc 权限问题（0.2.0 已修：这个文件必须 0644，因为 IB 里 apk 的取包助手跑在 fakeroot 里，那个状态的 wget 读不动 0600）；**②** 没有 wget 那两句 → 才是链路/上游 | ①：看日志里 `wgetrc 就位：-rw-r--r--… | euid=…` 那行的权限位。②：日志里 `repo_probe` 那几行是分流依据 —— **200 + 正常大小** → 地址没问题（代理/透明网关/MTU/IPv6 方向）；**000 / 超时 / 大小不对** → 链路或上游，`docker exec <容器> curl -v <那个 .adb 地址>` 往下查。构建本身已会自动重试（10 s、必要时再 30 s） |
@@ -352,10 +430,12 @@ cargo build --release --locked
 | 出的 ext4 / 虚拟盘里的可装包空间太小（`make_ext4fs … out of space?`），或反过来产物大得下载不动 | 第 7 步「根分区大小」填的值不合适 | 页面第 7 步下面那个数字框改一下（160–8192 MiB，默认 300）；想完全照官方尺寸就别动它并把「开覆盖」关掉。历史页「根分区大小」显示的是那次构建**回读 `.config` 后**的生效值，可直接核对（见 README §九） |
 | 提交被拒：`[rootfs_partsize_range] image_formats.target_rootfs_partsizes` | 根分区大小填到 160–8192 之外（含清空输入框 —— 清空按 0 处理） | 填回区间内的整数，或关掉「开覆盖」沿随机型默认；为什么必须有下限见 README §九 |
 | `image_format_tool_missing` | 第 7 步勾了 qcow2/vdi/vmdk/vhdx 或 ISO，但构建机缺 `qemu-img` / `mkisofs` 一族工具（系统 PATH 和 IB 包内 host/bin 都探过了） | 按报错里的修法装（`apt-get install qemu-utils genisoimage`）；或在第 7 步把对应格式关掉。这是**装包之前**的预检，不修就只能换选择 |
-| 第三方包阶段 `repo_package_not_found` | 「包名」里填的名字在这个归档里找不到 | `err_text` 会把**扫到的全部包名**列出来，照着拄（名字来自包自己的元数据或文件名，与文件名前缀未必一样） |
+| 第三方包阶段 `repo_package_not_found` | 「包名」里填的名字在这个归档里找不到 | `err_text` 会把**扫到的全部包名**列出来，照着抄（名字来自包自己的元数据或文件名，与文件名前缀未必一样） |
 | **刷完 LAN ping 不通、LuCI 打不开**（25.12.x 固件，本次修复前的构建） | 25.12 出厂 lan 是 `list ipaddr 'ip/24'`（没 `option netmask`），旧脚本一行 `uci set network.lan.ipaddr=…` 把 list 打平成单值 option，/24 跟着没，netifd 就按 **/32** 配 → br-lan 没有子网路由 | 先自查：`ip -4 addr show br-lan` 看是不是 `/32`（或是 `uci show network.lan` 里既没 `netmask` 也没 `/前缀`）。能串口/SSH 就手救：`uci set network.lan.netmask='255.255.255.0' && uci commit network && /etc/init.d/network restart`（LuCI 里子网掩码为空是同一原因）。根治：用现在的版本重新构建再刷 |
 | 填了 LAN IP，刷完设备上还是上级 DHCP 给的地址（本次修复前的构建） | 机型 lan 出厂是 `dhcp`，旧脚本只写地址没置 `proto='static'`，地址根本没生效 | 现在填了 LAN IP 会一并置 `static`（代价：这类机型刷完 LAN 口变成你填的静态网段，接 LAN 的设备要跟着改网段）；旧固件上手救：`uci set network.lan.proto='static' && uci commit network && /etc/init.d/network restart` |
 | 产物下载按钮置灰「产物已清理」 | 保留策略删了文件（记录与 sha256 还在） | 重新构建 |
+| OpenWrt 页版本列表是空的、历史也是空的 | 那一源还没刷过元数据（元数据按源各一份，不会从另一站抄） | 在那一页点「刷新元数据」；想先确认能不能连上，去「设置」页那一源点「测试连接」 |
+| 某个包在 ImmortalWrt 页搜得到、OpenWrt 页搜不到（例：成批的 `luci-i18n-*-zh-cn` 中文语言包） | 正常：两站的包索引不是同一套（实测 24.10.7/mips_24kc：ImmortalWrt 9843 个包 / 146 个 zh-cn，OpenWrt 9236 / 91） | 别照另一页的包名硬填。提交时后端会按**当前这一页那个源**的索引预检，缺的包会在构建按钮上方以 `packages_not_in_official_index` 列出来（只警告，不替你删） |
 
 ### 构建失败怎么读（四个最容易误判的报错）
 
@@ -458,7 +538,9 @@ ERROR: unable to select packages:
 | `NODE_PATH=$(npm root -g) node frontend/e2e/11-e2e.mjs` | 浏览器端到端：选机型 → 选包（拆成两张卡：「3. 出厂软件包」`factory-package-card` / 「4. 定制软件包」`custom-package-card`）→ 存/套配方 → 网络配置 → 构建 → 下载；网络卡底部不再有「配置摘要」，「口令只显示 `***`」的断言挂在提交卡片的 `build-summary`。playwright 不必全局装：`IWRT_PLAYWRIGHT_DIR` 指向任何装有 playwright 的 `node_modules` 即可；默认驱动 `./target/debug/wrt-web-builder`，换 `IWRT_SERVER_CMD` 可指任何二进制（例如 release 那份）；`E2E_BASE=http://127.0.0.1:8080` 就是走"二进制内嵌的前端"，不设则走 vite dev |
 | `IWRT_PLAYWRIGHT_DIR=… node frontend/e2e/12-image-formats.mjs` | 第 7 步「镜像格式」的浏览器端到端（**不跑真构建**）：面板位置、两组各至少一个的前后端双向硬拦、默认值、路由器机型提示、提交前摘要、**根分区大小三态（默认开 + 300 / 关覆盖只置灰输入框 / 只勾 ISO 时滑块与输入框都置灰 / 填 100 前后端同一 field+code 打回 / 送 `null` 不得 500）**、草稿 reload 往返（含「不覆盖」这一态）、**老配方没有该字段自动按默认补**、x86 二级门提示、**引导开关按机型置灰 + 强制（x86 两个 / loongarch64 只留 UEFI / armsr 全置灰；置灰的开关强行点不动、reload 后原值仍在；只勾 BIOS 送后端得 400）**、**根文件系统那一档按机型官方清单讲（`data-device-fs` 分别是 ath79=`squashfs`、rockchip=`ext4+squashfs`、loongarch64=`ext4+targz`；对应三种文案，根分区大小的提示跟着换）** |
 
-| `IWRT_PLAYWRIGHT_DIR=… node frontend/e2e/13-settings.mjs` | 「设置」页的浏览器端到端（**不跑真构建**，自带后端与 `data/` 副本）：视图切换、代码默认值与 `data_dir` 不上设置页、派生缓存路径展示、改并发即时生效、**PATCH 语义（只改一个字段不会动已存口令，sqlite 直查复核）**、口令不回显（placeholder 写明"留空 = 不修改"）、越界输入前端红字 + 保存置灰（范围来自后端 `limits`）、**测试连接对着哑 TCP 分类失败（`ssh_timeout` + 可执行修法，顺带证明超时参数生效）**、**构建在跑时设置锁定：表单置灰 + 绕过 UI 直接 PUT 吃 409 `build_running`**、重启后设置仍在（持久化于 `app.db`） |
+| `IWRT_PLAYWRIGHT_DIR=… node frontend/e2e/14-dual-source.mjs` | 「两个下载源」这套双页结构的浏览器端到端（**不跑真构建**，自带后端与 `data/` 副本，`E2E14_PORT=8078`）：页头三个入口与副标题、健康徽章 tooltip 里两源基址与来源（内置默认 / 来自哪个变量）、**老草稿 `iwrt.draft.v1` 一次性迁到 ImmortalWrt 那页**（且不把口令带进新键、老键被删、另一页读不到）、两页草稿互不覆盖、`#tab=openwrt` 深链与脏 hash（`#tab=nope` 同文档切换保持当前页、冷启动落回默认页）、OpenWrt 页没刷新时是 `versions-empty` 空态而不是报错、收藏的 `?build=<id>#tab=openwrt` 跨源深链会写明「这条构建属于 ImmortalWrt，不是本页的 OpenWrt」、本页构建时页头**不**显示「另一页正在构建」而切到另一页才显示、另一页历史里没有这一行 |
+| `IWRT_PLAYWRIGHT_DIR=… node frontend/e2e/13-settings.mjs` | 「设置」页的浏览器端到端（**不跑真构建**，自带后端与 `data/` 副本）：视图切换、代码默认值与 `data_dir` 不上设置页、派生缓存路径展示、改并发即时生效、**PATCH 语义（只改一个字段不会动已存口令，sqlite 直查复核）**、口令不回显（placeholder 写明"留空 = 不修改"）、越界输入前端红字 + 保存置灰（范围来自后端 `limits`）、**测试连接对着哑 TCP 分类失败（`ssh_timeout` + 可执行修法，顺带证明超时参数生效）**、**构建在跑时设置锁定：表单置灰 + 绕过 UI 直接 PUT 吃 409 `build_running`**、**下载源只读（两张卡各显示基址与来源、`OWRT_DOWNLOAD_BASE` 指到没人应答的端口时「测试连接」报 `upstream_unreachable`，绕过 UI 直接 PUT `download_base` 吃 400 且基址不变）**、重启后设置仍在（持久化于 `app.db`） |
+| `IWRT_PLAYWRIGHT_DIR=… node frontend/e2e/15-common-packages.mjs` | 设置页两份「常用包」清单 + 第 4 步「常用包」区的浏览器端到端（**不跑真构建**，自带后端与 `data/` 副本，`E2E15_PORT=8079`；两个下载源都指到没人应答的端口，**全程不碰外网** —— 于是"机型专属 / 内核模块索引抓不到"这条路径是确定的，而不是取决于当时能不能出网）：**副本库 v7 → 起服务后升到 v9 且 feed 行数没丢**（顺带真跑一遍 008/009 迁移）、三态起点（库里没存过 → 用 `.env` 那份且已按层排好序）、**非法名字按字段 400 且整份不落库**、机型未定位时常用包区**不渲染**（判不了就不显示，避免一片假红）、`page.route` 桩 `common-state` 跑出"feed 未就绪 → 整块置灰、点它只出提示不加包"、真实库里 kmods/target 抓不到 → **不置灰**、kmod chip 带「未校验」且仍可加、出厂包（ath79 的 `luci`）标「已在出厂」、三类索引都查不到的名字标「索引没有」、统计行把五种状态分开列、**点一个 chip 加一个 / 再点同一个不反选 / 已选列表删掉后 chip 回未选中**、设置页改清单保存 → 构建页用的就是新清单且 chip 顺序就是后端排好的顺序、**清空保存 → 库里是空串 + 徽章「已清空」+ 恢复默认按钮可用**、点「恢复默认」填回 `.env` 那份（不点保存不落库；点保存后库里回到 NULL、生效值回到 `.env`）、两页清单互不串（OpenWrt 那份里的名字不在 ImmortalWrt 的 chip 里）。`E2E_NO_BROWSER=1` 只跑 API 段（不需要 playwright） |
 ---
 
 ## 九、第 7 步「镜像格式」：能做什么、做不到什么
@@ -470,7 +552,7 @@ ERROR: unable to select packages:
   （`GET /api/device` 的 `images[].filesystem`，面板上把它原样贴在提示里）：Rockchip / 树莓派 / sunxi / mvebu 这类是 squashfs
   与 ext4 **两条并列**（ext4 就是它们常用的可写根分区），loongarch64 / mxs / starfive / stm32 官方**不出 squashfs**，
   而 ath79 / ramips 里还有一批机型官方只列 `…-initramfs-kernel.bin`（工具不猜哪档能刷，只看产物区）。
-  勾了机型不认的格式不报错，也不会出对应文件（日志里每个开关都有一行「本次生效」可查）。
+  勾了机型不认的格式不报错，也不会出对应文件（日志里每个开关都有一行「本次生效」可查）—— 唯一的例外是下面这条「根文件系统底盘」门。
 - **引导两项按机型分，不再是一句「至少选一个」**（源码依据与实测见 `内部设计记录 04` §9.8）：
   - x86：BIOS / UEFI 都门控整盘镜像、ISO 与虚拟盘 → 两个都不选会被打回；
   - **loongarch64：只有 UEFI 有效**，它是该机型唯一的整盘镜像（`*-combined-efi.img(.gz)`）。只勾 BIOS 会在**提交时**被打回（`image_format_group_empty`）——不拦的话 make 退出码 0、构建“成功”，但产物里只剩不能引导的裸 rootfs（25.12.2 真机实测过这个坑）；
@@ -481,6 +563,16 @@ ERROR: unable to select packages:
   产出 `…-ext4-sysupgrade.img.gz` 17,112,503 B 可下载，squashfs 那一条标「按你的选择未生成」，构建 `b20261202-224905-cb97bc`）；
   官方压根不出 squashfs 的机型（loongarch64、starfive、mxs…）关不关它都不影响有没有固件。
 - 官方清单里有、你关了对应开关的条目 → 产物区写「按你的选择未生成」并点名开关，**不算构建失败**；官方清单没有、按你选的格式多出来的文件（实测 ath79 勾 targz 会多出 `…-rootfs.tar.gz`）→ 可下载并标注「官方清单没有此文件，本次按你选的格式生成」。
+- **根文件系统底盘（2026-12-04 新增，`内部设计记录 04` §9.10）**：ISO / qcow2 / vdi / vmdk / vhdx 和整盘引导**不是独立产物** ——
+  ImageBuilder 先按 squashfs / ext4 编出 `root.squashfs` / `root.ext4` 底盘，再拼 `combined` / `combined-efi`、再转虚拟盘。
+  所以「勾了这些格式（或本机型真门控的引导开关）但 squashfs 与 ext4 一档都没勾」= 必然零产物，会在**提交时**打回
+  （`image_format_needs_rootfs`），已排队的老 spec 也会在**下载工具链之前**被拦（同名 `err_code`）。
+  不拦的现场：线上构建只勾 UEFI 引导 + VMDK，跑完约 10 分钟报「成功」，产物只剩一个不能刷的 `kernel.bin`（`b20261204-102121-a8717d`）。
+  `rootfs.tar.gz`（targz）不算底盘，单独勾它依然合法；要虚拟机镜像就勾 ext4，配合下面的「根分区大小」。
+- **产物兜底同步收紧**：构建成功的判据是「**官方清单上**至少有 1 条真落盘」，不再把清单外的 `kernel.bin` 当固件。
+  勾的格式对这机型官方清单没有一条能落盘（比如 ath79 只勾 targz）→ 现在报 `artifact_missing` 并点名根因与修法，不再「绿色 + 只有一个 rootfs.tar.gz」。
+  同理，官方清单里只有 ImageBuilder 根本不产的条目（ath79 有一批机型只列 `…-initramfs-kernel.bin`）也报 `artifact_missing` ——
+  以前的「成功」只是附了官方原件（里面没有你加的包和配置），本工具在这些机型上做不出带你的修改的固件。
 - **虚拟盘未压缩名 ≠ 缺产**：官方清单列的是未压缩名（`ext4-combined-efi.qcow2`/`.vmdk`/`.vhdx`），但 x86 与 armsr 的 ext4 底盘虚拟盘实测是 **gzip 后才落盘**（只有 `.qcow2.gz` 等）。产物区把未压缩名那行标成「IB 把它 gzip 后才存，去下载同名 `.gz`」，不会误报成「没产出」，也不会多出一个来路不明的 `.gz`（见 `docs/api.md` §14）。
 - ISO/虚拟盘需要构建机装了 `qemu-img`/`mkisofs` 一族工具，缺了会在**下载工具链之前**拦下（`image_format_tool_missing`），不会先跑 4 分钟再挂在组镜像那一步。
 

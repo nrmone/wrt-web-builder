@@ -143,12 +143,24 @@ async fn package_name_warnings(a: &crate::app::App, source: Source, spec: &Build
     if spec.packages.is_empty() {
         return Vec::new();
     }
+    // 「-dnsmasq」这种是**减包**写法（ImageBuilder 的语法，设置页的提示也让用户这样填）。
+    // 不先滤掉的后果：每按提示减一次包都会收到「官方索引里找不到 -dnsmasq」这种假告警。
+    let adds: Vec<String> = spec.packages.iter().filter(|p| !p.starts_with('-')).cloned().collect();
+    if adds.is_empty() {
+        return Vec::new();
+    }
     let arch = match a.meta.arch_for(source, &spec.version, &spec.target, &spec.subtarget).await {
         Ok(v) => v,
         // 没有 arch 就没法查索引，别把提交卡住
         Err(_) => return vec![json!({"code":"package_index_unavailable","message":"这个组合还没有包索引，可选包名未校验（构建时若包名不对，make image 会失败）"})],
     };
-    match a.meta.packages_exist(source, &spec.version, &arch, &spec.packages).await {
+    // 机型专属 / kmods 两类索引顺带确保（实测两个请求合计 <1 s）。
+    // 不做的后果：默认清单里那 14（ImmortalWrt）/ 12（OpenWrt）个 `kmod-*` 会被这条告警
+    // 报成「官方包索引里找不到」，而它们其实装得上 —— 用户看到一片假红。
+    // 抓失败也不拦提交：`packages_exist` 自然退化成只按 feed 判。
+    let _ = a.meta.ensure_target_packages(source, &spec.version, &spec.target, &spec.subtarget, false).await;
+    let _ = a.meta.ensure_kmods_index(source, &spec.version, &spec.target, &spec.subtarget, false).await;
+    match a.meta.packages_exist(source, &spec.version, &arch, &spec.target, &spec.subtarget, &adds).await {
         // None = 这个 (version, arch) 还没建索引 → 没法判断，只提示"未校验"
         Ok(None) => vec![json!({"code":"package_index_unavailable","message":format!("版本 {} 的 {arch} 包索引还没建，可选包名未校验（不建索引也能构建，只是包名写错要等到 make image 才知道）", spec.version)})],
         Ok(Some(missing)) if missing.is_empty() => Vec::new(),
@@ -156,7 +168,10 @@ async fn package_name_warnings(a: &crate::app::App, source: Source, spec: &Build
             // 只警告不拦：官方索引里没有的名字，很可能来自用户自己的第三方仓库
             "code": "packages_not_in_official_index",
             "names": missing,
-            "message": format!("{} 的官方包索引（{arch}）里找不到：{}。如果它们来自你的第三方仓库就没问题，否则 make image 会失败；换个源试试（有些包只在其中一个源有）", source.label(), missing.join("、")),
+            "message": format!(
+                "{} 的官方包索引（feed {arch} + {}/{} 的机型专属仓库与内核模块仓库）里找不到：{}。如果它们来自你的第三方仓库就没问题，否则 make image 会失败；换个源试试（有些包只在其中一个源有）",
+                source.label(), spec.target, spec.subtarget, missing.join("、")
+            ),
         })],
         Err(_) => vec![json!({"code":"package_index_unavailable","message":"包索引查询失败，可选包名未校验（构建时若包名不对，make image 会失败）"})],
     }

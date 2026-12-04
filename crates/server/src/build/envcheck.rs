@@ -471,7 +471,7 @@ pub async fn run(source: Source, cfg: &Config, runner: &dyn Runner, fresh: Index
                     "make/flock/tar/sha256sum 等构建依赖",
                     CheckStatus::Ok,
                     None,
-                    "make wget flock tar sha256sum file openssl qemu-img mkisofs mcopy 全在".to_string(),
+                    "make wget flock tar sha256sum git file openssl qemu-img mkisofs mcopy 全在".to_string(),
                     None,
                 ));
             } else if !hard.is_empty() {
@@ -481,7 +481,7 @@ pub async fn run(source: Source, cfg: &Config, runner: &dyn Runner, fresh: Index
                     CheckStatus::Error,
                     Some("missing_tool"),
                     format!("缺少必需工具：{}", hard.join(" ")),
-                    Some(format!("sudo apt-get install -y {}", hard.join(" "))),
+                    Some(hard_tools_fix_text(&hard, local_mode)),
                 ));
             } else {
                 // 工具名 ≠ apt 包名的那几个必须映射，否则给出去的可复制命令直接 apt 失败
@@ -674,19 +674,62 @@ pub async fn run(source: Source, cfg: &Config, runner: &dyn Runner, fresh: Index
 ///   （见 `build/imagefmt.rs::tools_required`）；
 /// - mcopy（mtools）同样常由 IB 包自带，缺了只警告。
 const SOFT_TOOLS: [&str; 5] = ["file", "openssl", "qemu-img", "mkisofs", "mcopy"];
-/// 软工具名 → apt 包名（不给映射的话，照着提示敲会拿到 "Unable to locate package"）
-fn apt_pkg_for(tool: &str) -> &str {
+/// 命令名 → apt 包名（不给映射的话，照着提示敲会拿到 "Unable to locate package"）。
+/// `pipeline.rs` 报 `missing_build_tool` 时也用它给可复制的命令，所以是 pub(crate)。
+pub(crate) fn apt_pkg_for(tool: &str) -> &str {
     match tool {
         "qemu-img" => "qemu-utils",
         "mkisofs" => "genisoimage",
         "mcopy" => "mtools",
+        // 必需工具里也有两个名字对不上包名：flock 属 util-linux、sha256sum 属 coreutils。
+        // 缺必需工具时给的是可复制的 apt 命令，不映射就当场 "Unable to locate package"。
+        "flock" => "util-linux",
+        "sha256sum" => "coreutils",
         other => other,
+    }
+}
+/// 缺**必需**工具时的修法文案。为什么按模式给：两种模式说的不是同一台机器。
+/// 本机模式下构建就发生在这个容器里，而容器里没有 sudo（uid 也不是 root）——
+/// 照抄 `sudo apt-get install -y …` 只会得到 `bash: sudo: command not found`，
+/// 就算装上也会在下一次重建镜像时没了。真要修的是改 Dockerfile 运行层并重建。
+/// ssh 模式才是"在那台构建机上 apt"。与 `outbound`、`arch` 两项按模式给 fix 的先例一致。
+fn hard_tools_fix_text(tools: &[&str], local_mode: bool) -> String {
+    let pkgs: Vec<&str> = tools.iter().copied().map(apt_pkg_for).collect();
+    // 只在真的对不上时才解释这一句，否则用户要多读一句无关的话
+    let renames: Vec<String> = tools
+        .iter()
+        .copied()
+        .filter(|t| apt_pkg_for(t) != *t)
+        .map(|t| format!("{t} 属 {}", apt_pkg_for(t)))
+        .collect();
+    let rename_note = if renames.is_empty() {
+        String::new()
+    } else {
+        format!("（给出的是 apt 包名，不是命令名：{}）", renames.join("、"))
+    };
+    let names = tools.join(" ");
+    let pkgs_joined = pkgs.join(" ");
+    if local_mode {
+        format!(
+            "本容器里没有 {names}：镜像就没带。改 Dockerfile 运行层的 apt 清单（要加的是 {pkgs_joined}）并重建镜像 \
+             {rename_note}—— 那一层末尾还有一圈 `command -v` 自检，漏装会在**打镜像时**就失败，不用等构建跑到中途。\
+             别在运行中的容器里现装：这个容器没有 sudo，而且装上的东西下次重建就没了"
+        )
+    } else {
+        format!("在构建机上执行：sudo apt-get update && sudo apt-get install -y {pkgs_joined} {rename_note}").trim_end().to_string()
     }
 }
 /// 探测命令。`wget` 是实测要加的：`make image` 组镜像时由 ImageBuilder 自己调 wget 拉包
 /// （我们传 `WGETRC=` 就是给它用的），缺了会挂在最后一步。
+/// `git` 是 snapshots 实测补的（构建 b20261203-213010-1af733）：ImageBuilder 写 `profiles.json` 那一步
+/// 会跑 `scripts/json_overview_image_info.py`，上游 master 上它调 `git rev-parse HEAD`，
+/// 而它只容忍"不是 git 仓库"（returncode 非 0），不容忍"没有 git 这个程序"（Python 直接抛
+/// `FileNotFoundError`）。缺 git 的构建**镜像已经组完了**，却挂在最后一步只留一段 traceback，
+/// 所以按必需工具处理：在体检阶段就拦，而不是等 3 分钟 make 跑到尾声。
+/// release 分支（24.10 / 23.05 / IWRT 25.12.2）的脚本不调 git —— 已知副作用：ssh 构建机没装 git 时，
+/// 只建 release 版本也会被拦（见 内部决策记录 05 的决定）。代价是构建机上多 5 MB，比"先跑 3 分钟再挂"便宜。
 const TOOLS_PROBE: &str =
-    "for t in make wget flock tar sha256sum file openssl qemu-img mkisofs mcopy; do command -v $t >/dev/null 2>&1 || echo MISS $t; done; echo DONE";
+    "for t in make wget flock tar sha256sum git file openssl qemu-img mkisofs mcopy; do command -v $t >/dev/null 2>&1 || echo MISS $t; done; echo DONE";
 /// `ib/` 缓存超过这个量就提示按 LRU 清（约 8 个组合）
 const IB_LRU_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
@@ -1405,12 +1448,39 @@ mod tests {
     fn tools_probe_covers_every_hard_tool() {
         // wget 是实测补上的：`make image` 组镜像时 ImageBuilder 自己会调 wget 拉包
         // qemu-img/mkisofs/mcopy 是第 7 步镜像格式加的软工具（缺了警告，不当失败）
-        for t in ["make", "wget", "flock", "tar", "sha256sum", "file", "openssl", "qemu-img", "mkisofs", "mcopy"] {
+        for t in ["make", "wget", "flock", "tar", "sha256sum", "git", "file", "openssl", "qemu-img", "mkisofs", "mcopy"] {
             assert!(TOOLS_PROBE.contains(t), "探测命令里少了 {t}");
         }
         for t in SOFT_TOOLS {
             assert!(TOOLS_PROBE.contains(t), "软工具也得探：{t}");
         }
+    }
+
+    /// git 必须是**必需**工具（缺 → `missing_tool` error，构建在体检阶段就停）。
+    /// 归进软工具的后果：只警告、照跑，3 分钟后挂在 `make image` 尾声的 profiles.json 那一步，
+    /// 只留一段 Python traceback，看不出是环境缺东西。
+    #[test]
+    fn git_is_a_hard_tool_not_a_soft_one() {
+        assert!(TOOLS_PROBE.contains("git"), "探测命令里少了 git");
+        assert!(!SOFT_TOOLS.contains(&"git"), "git 不能进 SOFT_TOOLS：缺它必须拦下构建");
+    }
+
+    /// 缺必需工具时的 fix 要按模式给。本机模式给 `sudo apt-get install` 的后果很具体：
+    /// 这个容器里没有 sudo，用户照抄只会得到 `bash: sudo: command not found`。
+    #[test]
+    fn hard_tool_fix_points_at_the_dockerfile_in_local_mode() {
+        let local = hard_tools_fix_text(&["git", "flock"], true);
+        assert!(local.contains("Dockerfile"), "本机模式要指向 Dockerfile：{local}");
+        assert!(!local.contains("sudo apt-get install"), "本机模式不能给 sudo：{local}");
+        // 工具名 ≠ apt 包名：抄下来必须能装（flock 属 util-linux）
+        assert!(local.contains("util-linux"), "要给出 apt 包名：{local}");
+
+        let ssh = hard_tools_fix_text(&["git", "flock"], false);
+        assert!(ssh.contains("sudo apt-get install -y git util-linux"), "ssh 模式给可复制命令：{ssh}");
+        assert!(ssh.contains("构建机"), "要说清是哪台机器：{ssh}");
+        // 命令名 == 包名时不该多一句无关的解释（git 单独缺是最常见的情况）
+        let only_git = hard_tools_fix_text(&["git"], false);
+        assert_eq!(only_git, "在构建机上执行：sudo apt-get update && sudo apt-get install -y git", "{only_git}");
     }
 
     #[test]
@@ -1420,6 +1490,10 @@ mod tests {
         assert_eq!(apt_pkg_for("mkisofs"), "genisoimage");
         assert_eq!(apt_pkg_for("mcopy"), "mtools");
         assert_eq!(apt_pkg_for("openssl"), "openssl");
+        // 必需工具那支也走这张表
+        assert_eq!(apt_pkg_for("flock"), "util-linux");
+        assert_eq!(apt_pkg_for("sha256sum"), "coreutils");
+        assert_eq!(apt_pkg_for("git"), "git");
     }
 
     #[test]

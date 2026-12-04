@@ -76,15 +76,29 @@ pub struct Row {
     pub note: String,
 }
 
+/// 官方有、但因为用户把对应格式关掉而没产出：责任开关 + 这道门所在门链的实际状态。
+///
+/// `symbol` 是 [`responsible_symbol`] 归因到的**第一责任开关**（历史数据与前端按它出简短点名）；
+/// `chain` 是 [`gate_chain`] 列出的完整门链 —— 只点名一个开关会出现
+/// 「你勾的是 VMDK，看到的却是 EXT4FS」的误导（2026-12-04 线上现场），门链把每一道门的
+/// 本次状态一次说全。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Disabled {
+    pub name: String,
+    pub symbol: &'static str,
+    /// 门链：`(&'static str 符号, bool 本次是否勾)`，按「根文件系统底盘 → 格式开关 → 引导二级门」排
+    pub chain: Vec<(&'static str, bool)>,
+}
+
 /// 对齐结果。
 #[derive(Debug, Clone, Default)]
 pub struct Plan {
     pub rows: Vec<Row>,
     /// 官方有、这次没做出来的文件名（`ib_does_not_produce` 告警用）
     pub missing: Vec<String>,
-    /// 官方有、但因为用户把对应格式关掉而没产出：（文件名, 责任开关）——
-    /// 不抓官方原件、不算失败，前端标"按你的选择未生成"
-    pub disabled: Vec<(String, &'static str)>,
+    /// 官方有、但因为用户把对应格式关掉而没产出 —— 不抓官方原件、不算失败，
+    /// 前端标"按你的选择未生成"
+    pub disabled: Vec<Disabled>,
     /// 做出来了但官方列表里没有的文件（只记日志，不开放下载）
     pub extra: Vec<String>,
     /// extra 里按镜像类扩展名放开下载的那些（note=not_in_official_list）
@@ -97,9 +111,21 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// 可下载的固件文件（不含 manifest）
+    /// 可下载的固件文件（不含 manifest）——**只数「与官方清单对齐、且真落盘」的行**。
+    ///
+    /// 2026-12-04 之前这里只判 `present && kind != manifest`，于是 `kernel.bin` 这种
+    /// 官方清单外的文件（走 `not_in_official_list` 放行分支）就能把
+    /// 「一台没有任何能刷固件」的构建洗成 `succeeded`（现场 b20261204-102121-a8717d）。
+    /// 收紧后这类构建走 `artifact_missing`，报错点名根因。
+    /// 注意调用时机：产物闸（`pipeline` 产物步）跑在「官方原件补产」（`fetch_official`，§8.4）**之前**，
+    /// 所以补产行（`origin=official`）从来救不了这道闸 —— 这是刻意的：那份原件不含本次的任何包与配置，
+    /// 证明不了「本次构建产出了固件」（内部决策记录 05 决定 2）。只列这类条目的机型（ath79 那批只列
+    /// `…-initramfs-kernel.bin` 的）因此会判 `artifact_missing`，报错按「ImageBuilder 根本不产这些」说破。
     pub fn firmware(&self) -> Vec<&Row> {
-        self.rows.iter().filter(|r| r.present && r.kind != "manifest").collect()
+        self.rows
+            .iter()
+            .filter(|r| r.present && r.kind != "manifest" && r.note.is_empty())
+            .collect()
     }
 }
 
@@ -214,6 +240,51 @@ pub fn responsible_symbol(off: &OfficialImage, fmts: &ImageFormats) -> Option<&'
     None
 }
 
+/// 一个官方条目在生产线上要过的**全部门**，按「根文件系统底盘 → 格式开关 → 引导二级门」排，
+/// 每道门带本次的实际状态（勾 / 没勾）。
+///
+/// 归因优先级不动（内部决策记录 05 锁过：先 `filesystem` 段 → 再文件名后缀 → 最后 x86 二级门），
+/// 这个函数只负责把话说全：`ext4-combined-efi.vmdk` 只点名「`CONFIG_TARGET_ROOTFS_EXT4FS` 没勾」，
+/// 用户勾的却是 VMDK → 以为选择被忽略了。门链会说清「EXT4FS 没勾 / VMDK_IMAGES 勾了 / GRUB_EFI_IMAGES 勾了」。
+/// 认不出的段就跳过（与 [`responsible_symbol`] 同样的保守策略），不会凭空造门。
+pub fn gate_chain(off: &OfficialImage, fmts: &ImageFormats) -> Vec<(&'static str, bool)> {
+    let name = off.name.as_str();
+    let mut v: Vec<(&'static str, bool)> = Vec::new();
+    // ① 根文件系统底盘 / 归档（filesystem 段）
+    let (fs_sym, field) = match off.filesystem.as_str() {
+        "squashfs" => ("CONFIG_TARGET_ROOTFS_SQUASHFS", "target_rootfs_squashfs"),
+        "ext4" => ("CONFIG_TARGET_ROOTFS_EXT4FS", "target_rootfs_ext4fs"),
+        "targz" => ("CONFIG_TARGET_ROOTFS_TARGZ", "target_rootfs_targz"),
+        _ => ("", ""),
+    };
+    if !fs_sym.is_empty() {
+        v.push((fs_sym, imagefmt::flag(fmts, field)));
+    }
+    // ② 虚拟盘 / ISO 这类派生格式自己的开关（后缀认，与 responsible_symbol 同一套映射）
+    for (ext, field, sym) in [
+        (".qcow2", "qcow2_images", "CONFIG_QCOW2_IMAGES"),
+        (".vdi", "vdi_images", "CONFIG_VDI_IMAGES"),
+        (".vmdk", "vmdk_images", "CONFIG_VMDK_IMAGES"),
+        (".vhdx", "vhdx_images", "CONFIG_VHDX_IMAGES"),
+    ] {
+        if name.ends_with(ext) {
+            v.push((sym, imagefmt::flag(fmts, field)));
+            break;
+        }
+    }
+    if name.ends_with(".iso") {
+        v.push(("CONFIG_ISO_IMAGES", imagefmt::flag(fmts, "iso_images")));
+    }
+    // ③ 引导二级门（x86 / loongarch64 的 `IMAGES-$(CONFIG_GRUB_*)`；armsr 是假门控走不到这）
+    let efi = name.contains("combined-efi") || name.ends_with("image-efi.iso");
+    if efi {
+        v.push(("CONFIG_GRUB_EFI_IMAGES", imagefmt::flag(fmts, "grub_efi_images")));
+    } else if name.contains("combined") || name.ends_with("image.iso") {
+        v.push(("CONFIG_GRUB_IMAGES", imagefmt::flag(fmts, "grub_images")));
+    }
+    v
+}
+
 /// 把"官方期望"和"实际产出"对齐。
 ///
 /// 规则见模块头决定 2：官方条目精确匹配 → 可下载；对不上但是镜像类扩展名 → 也可下载（带 note）；
@@ -245,7 +316,7 @@ pub fn align(official: &[OfficialImage], produced: &[Produced], out_dir: &str, f
             }
             None => match responsible_symbol(off, fmts) {
                 Some(sym) => {
-                    plan.disabled.push((off.name.clone(), sym));
+                    plan.disabled.push(Disabled { name: off.name.clone(), symbol: sym, chain: gate_chain(off, fmts) });
                     // seed 行的 note 由这条 upsert 更新上来：present 保持 0，
                     // 前端据此标「按你的选择未生成」，而不是「IB 没产出」。
                     plan.rows.push(Row {
@@ -736,8 +807,11 @@ mod tests {
 
         // 官方有、IB 没产出 → 记进 missing（实测 IB 不产 initramfs-kernel.bin）
         assert_eq!(p.missing, vec!["immortalwrt-24.10.7-ath79-generic-8dev_carambola2-initramfs-kernel.bin"]);
-        // sysupgrade + 放开的 tar.gz + 放开的 ext4 bin = 3
-        assert_eq!(p.firmware().len(), 3);
+        // firmware() 只数「官方清单上、且真落盘」的行：新语义下只剩官方对齐的 sysupgrade 这一条。
+        // 放开的 tar.gz / ext4 bin（not_in_official_list）依然可下载（rows/extra_published 里都在），
+        // 但不再把「官方清单一个没对齐」的构建算成有固件 —— 这正是把
+        // b20261204-102121-a8717d（只有 kernel.bin）洗成成功的漏洞，见 Plan::firmware 注释。
+        assert_eq!(p.firmware().len(), 1);
 
         // 放开的两个必须带 not_in_official_list，前端据此标注"官方清单没有此文件"
         for r in p.rows.iter().filter(|r| r.kind == "other" && r.present) {
@@ -802,7 +876,7 @@ mod tests {
         let p = align(&off, &got, "/x", &ImageFormats::default());
 
         assert!(p.missing.is_empty(), "缺的每一项都能归因到没勾的开关：{:?}", p.missing);
-        let mut d: Vec<(&str, &str)> = p.disabled.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+        let mut d: Vec<(&str, &str)> = p.disabled.iter().map(|x| (x.name.as_str(), x.symbol)).collect();
         d.sort();
         assert_eq!(
             d,
@@ -815,8 +889,8 @@ mod tests {
             ]
         );
         // disabled 条目要落行（present=0 + note），产物区才能显示「按你的选择未生成」
-        for (name, _) in &p.disabled {
-            let row = p.rows.iter().find(|r| &r.name == name).expect("disabled 必须有行");
+        for x in &p.disabled {
+            let row = p.rows.iter().find(|r| r.name == x.name).expect("disabled 必须有行");
             assert!(!row.present);
             assert_eq!(row.note, "disabled_by_choice");
         }
@@ -831,9 +905,72 @@ mod tests {
         );
         let f = ImageFormats { grub_images: false, ..Default::default() };
         let p = align(&off, &[], "/x", &f);
-        assert_eq!(p.disabled, vec![("immortalwrt-25.12.2-x86-64-generic-squashfs-combined.img.gz".to_string(), "CONFIG_GRUB_IMAGES")]);
+        assert_eq!(
+            p.disabled.iter().map(|x| (x.name.as_str(), x.symbol)).collect::<Vec<_>>(),
+            vec![("immortalwrt-25.12.2-x86-64-generic-squashfs-combined.img.gz", "CONFIG_GRUB_IMAGES")],
+        );
+        // 门链要把整条生产线说全：底盘（squashfs 勾了）+ BIOS 二级门（没勾）——
+        // 只点名 GRUB 而看不到「底盘其实是好的」，用户就没法核对这次的选择。
+        assert_eq!(
+            p.disabled[0].chain,
+            vec![("CONFIG_TARGET_ROOTFS_SQUASHFS", true), ("CONFIG_GRUB_IMAGES", false)]
+        );
         let p2 = align(&off, &[], "/x", &ImageFormats::default());
         assert_eq!(p2.missing.len(), 1, "开关开着却缺产 = 真失败，不许甩锅给用户的选择");
+    }
+
+    /// 2026-12-04 线上现场（构建 b20261204-102121-a8717d）的产物层复刻：
+    /// x86/64/generic 只勾 `grub_efi` + `vmdk`，squashfs / ext4 都没勾 ——
+    /// 官方条目**全部**按选择归 `disabled_by_choice`（含 VMDK 自己：`GRUB_EFI_IMAGES`
+    /// 上游还 `depends on TARGET_ROOTFS_EXT4FS || …`，没有底盘它也是空操作），
+    /// BIN_DIR 里只剩 `kernel.bin` + manifest + bom + sha256sums。
+    /// 新语义下 `firmware()` 必须为空（`kernel.bin` 走 not_in_official_list，不算固件），
+    /// 构建由此落 `artifact_missing`；门链要能看到「VMDK_IMAGES 其实勾了」，
+    /// 否则用户只看到「EXT4FS 没勾」，以为自己勾的 VMDK 被忽略了。
+    #[test]
+    fn x86_incident_all_official_disabled_and_extra_kernel_is_not_firmware() {
+        // 官方 25.12.2 x86-64 的 images[] 形态（26 条里截有代表性的 6 条，机制相同）
+        const X86_25_12_2: &str = r#"[
+          {"filesystem":"squashfs","name":"immortalwrt-25.12.2-x86-64-generic-squashfs-combined.img.gz","type":"combined"},
+          {"filesystem":"ext4","name":"immortalwrt-25.12.2-x86-64-generic-ext4-combined.img.gz","type":"combined"},
+          {"filesystem":"squashfs","name":"immortalwrt-25.12.2-x86-64-generic-squashfs-combined-efi.img.gz","type":"combined-efi"},
+          {"filesystem":"ext4","name":"immortalwrt-25.12.2-x86-64-generic-ext4-combined-efi.img.gz","type":"combined-efi"},
+          {"filesystem":"ext4","name":"immortalwrt-25.12.2-x86-64-generic-ext4-combined-efi.vmdk","type":"combined-efi"},
+          {"name":"immortalwrt-25.12.2-x86-64-generic-image.iso","type":"image.iso"}
+        ]"#;
+        let off = parse_images(X86_25_12_2);
+        // 本次实际产出（官方清单上没有一个名字对得上）
+        let got = produced(&[
+            ("immortalwrt-25.12.2-x86-64-generic-kernel.bin", 7_733_145),
+            ("immortalwrt-25.12.2-x86-64-generic.manifest", 8_585),
+            ("immortalwrt-25.12.2-x86-64-generic.bom.cdx.json", 250_000),
+            ("sha256sums", 1_000),
+        ]);
+        // 现场选择：只勾 grub_efi + vmdk（默认 squashfs 关掉）
+        let f = ImageFormats {
+            grub_images: false,
+            grub_efi_images: true,
+            vmdk_images: true,
+            target_rootfs_squashfs: false,
+            target_rootfs_partsizes: Some(512),
+            ..Default::default()
+        };
+        let p = align(&off, &got, "/x", &f);
+        assert!(p.missing.is_empty(), "每一条都有被关掉的开关可归因：{:?}", p.missing);
+        assert_eq!(p.disabled.len(), 6, "官方 6 条全部按选择未生成：{:?}", p.disabled);
+        assert!(p.firmware().is_empty(), "kernel.bin / manifest 都不算固件，这次没有任何能刷的东西");
+
+        // 门链：ext4-combined-efi.vmdk 要能看到 EXT4FS 没勾、VMDK/EFI 都勾了
+        let vmdk = p.disabled.iter().find(|x| x.name.ends_with(".vmdk")).unwrap();
+        assert_eq!(vmdk.symbol, "CONFIG_TARGET_ROOTFS_EXT4FS", "第一责任仍是底盘（归因优先级不动）");
+        assert!(vmdk.chain.contains(&("CONFIG_VMDK_IMAGES", true)), "门链要承认用户勾了 VMDK：{:?}", vmdk.chain);
+        assert!(vmdk.chain.contains(&("CONFIG_GRUB_EFI_IMAGES", true)), "门链要承认用户勾了 UEFI 引导：{:?}", vmdk.chain);
+        // image.iso 那条走 BIOS 二级门：ISO 开关没勾 + GRUB(BIOS) 没勾
+        let iso = p.disabled.iter().find(|x| x.name.ends_with(".iso")).unwrap();
+        assert_eq!(
+            iso.chain,
+            vec![("CONFIG_ISO_IMAGES", false), ("CONFIG_GRUB_IMAGES", false)]
+        );
     }
 
     /// armsr 25.12.2 真机实测形态：官方清单列 `ext4-combined-efi.qcow2`/`.vmdk`（未压缩名），
@@ -878,7 +1015,7 @@ mod tests {
         let f_off = ImageFormats { qcow2_images: false, vmdk_images: false, target_rootfs_ext4fs: true, ..Default::default() };
         let p3 = align(&off, &got, "/x", &f_off);
         assert_eq!(
-            p3.disabled.iter().map(|(n, s)| (n.as_str(), *s)).collect::<Vec<_>>(),
+            p3.disabled.iter().map(|x| (x.name.as_str(), x.symbol)).collect::<Vec<_>>(),
             vec![
                 ("immortalwrt-25.12.2-armsr-armv8-generic-ext4-combined-efi.qcow2", "CONFIG_QCOW2_IMAGES"),
                 ("immortalwrt-25.12.2-armsr-armv8-generic-ext4-combined-efi.vmdk", "CONFIG_VMDK_IMAGES"),
@@ -932,6 +1069,8 @@ mod tests {
             workdir: "/tmp/nobody".into(),
             ib_cache_dir: "/tmp/nobody/ib".into(),
             build_jobs: None,
+            iwrt_common_packages: String::new(),
+            openwrt_common_packages: String::new(),
             ssh: crate::config::SshConfig {
                 host: "127.0.0.1".into(),
                 port: 22,

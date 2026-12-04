@@ -191,6 +191,37 @@ export function partsizeApplicable(f: ImageFormatsSpec): boolean {
   return PARTSIZE_CONSUMERS.some((k) => f[k])
 }
 
+/**
+ * 「根文件系统底盘」门 —— 与后端 `build/imagefmt.rs::ROOTFS_BASE_FIELDS / DERIVED_FIELDS /
+ * needs_rootfs_base()` 同构（上游 Kconfig 依赖与真机现场见后端那节的注释与 内部设计记录 04 §9.10）。
+ *
+ * ISO / qcow2 / vdi / vmdk / vhdx 与本机型的整盘引导都从 `root.squashfs` / `root.ext4` 派生：
+ * squashfs / ext4 一档都不勾时必然零产物，而 `make image` 照常退出 0、构建会“成功”。
+ * 不拦的现场就是页面显示「校验通过」、跑满 10 分钟只回来一个 kernel.bin（构建 b20261204-102121-a8717d）。
+ */
+export const ROOTFS_BASE_FIELDS: BoolFormatField[] = ['target_rootfs_squashfs', 'target_rootfs_ext4fs']
+export const DERIVED_FIELDS: BoolFormatField[] = ['iso_images', 'qcow2_images', 'vdi_images', 'vmdk_images', 'vhdx_images']
+
+/** 至少勾了一档底盘（squashfs 或 ext4）？ */
+export function hasRootfsBase(f: ImageFormatsSpec): boolean {
+  return ROOTFS_BASE_FIELDS.some((k) => f[k])
+}
+
+/** 「勾了派生格式或本机型真门控的引导，但一档底盘都没勾」= 必然零产物（与后端同一判据）。 */
+export function needsRootfsBase(f: ImageFormatsSpec, target: string): boolean {
+  if (hasRootfsBase(f)) return false
+  return DERIVED_FIELDS.some((k) => f[k]) || bootGatingFields(target).some((fl) => f[fl])
+}
+
+/** 底盘错误文案：与后端 `imagefmt::NEEDS_ROOTFS_MESSAGE` 一字不差（沿用本文件开头那条约定） */
+export const NEEDS_ROOTFS_MESSAGE =
+  '勾了 ISO / qcow2 / vdi / vmdk / vhdx 或整盘引导镜像，就必须至少勾一档根文件系统（squashfs 或 ext4）当底盘：' +
+  '这些文件不是独立产物 —— ImageBuilder 先按 squashfs / ext4 编出 `root.squashfs` / `root.ext4`，再拼 `combined` / `combined-efi` 整盘，' +
+  '再 `qemu-img convert` 成 vmdk / qcow2 / vdi / vhdx。两档都不勾就没有底盘：`make image` 会正常退出 0，' +
+  '但产物目录里只剩 `kernel.bin` 和 manifest，一个能刷、能开的镜像都没有（25.12.2 x86-64/generic 真机实测，见构建 b20261204-102121-a8717d）。\n' +
+  '要 VMware / VirtualBox 虚拟机镜像就勾 ext4（可写根分区，配合下面“根分区大小”）；要 squashfs 那条路就勾 squashfs。\n' +
+  '`rootfs.tar.gz`（targz）不算底盘，它没有块设备文件。'
+
 /** 范围错：field/code/message 与后端 `spec.rs::check()` 一字不差（同本文件开头那条约定） */
 export function partsizeErrors(f: ImageFormatsSpec): SpecProblem[] {
   const n = f[PARTSIZE.field]
@@ -259,6 +290,15 @@ export function imageFormatErrors(spec: BuildSpec): SpecProblem[] {
       field: 'image_formats.rootfs',
       code: 'image_format_group_empty',
       message: '镜像格式至少要选一个（squashfs / ext4 / targz / iso / qcow2 / vdi / vmdk / vhdx）：一个都不选就没有任何根文件系统，固件刷不进',
+    })
+  }
+  // 底盘门：与后端 `spec.rs::check()` 同一条（field 同为 image_formats.rootfs，挂在「镜像格式」分组下）。
+  // 空组与底盘门不会同时命中这条常见形态：勾了派生格式就不会触发空组。
+  if (needsRootfsBase(f, spec.target)) {
+    out.push({
+      field: 'image_formats.rootfs',
+      code: 'image_format_needs_rootfs',
+      message: NEEDS_ROOTFS_MESSAGE,
     })
   }
   // 根分区大小：只在前端“开覆盖”（存的是数字）时校范围；`null` = 不覆盖，永远合法
@@ -390,6 +430,9 @@ export function targetHints(target: string, f: ImageFormatsSpec, fs: string[] | 
     }
     if (f.grub_images && !f.grub_efi_images) {
       out.push('x86 上 ISO / 虚拟盘还要经过引导镜像这道二级开关：只勾了 BIOS 引导，所以只会产出不带 -efi. 的变体，UEFI 版不会生成。')
+    }
+    if (f.grub_images && f.grub_efi_images) {
+      out.push('x86 上 VMDK / qcow2 这类虚拟盘的底盘由 squashfs / ext4 负责，出 `-efi.`（UEFI）还是不带 `-efi.`（BIOS）的变体由上面两个引导开关决定：两个都勾着，两套变体都会产。')
     }
   }
   // 引导开关：按表说，不再把“非 x86/armsr”一律当路由器讲

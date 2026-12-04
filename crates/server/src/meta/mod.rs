@@ -693,7 +693,9 @@ impl MetaService {
             let st = self.raw_status(source, &db, version, &key)?;
             let fetched_at = st.as_ref().and_then(|v| v.get("fetched_at")).and_then(Value::as_i64).unwrap_or(0);
             let count: i64 = db.query_row(
-                "SELECT COUNT(*) FROM meta_packages WHERE source=?1 AND version=?2 AND arch=?3",
+                // 只数 feed 那一类：同一 arch 下还可能有按机型（target/kmods）的行，
+                // 把它们算进来会让"feed 索引已建"的判断在只抓过 kmods 的情况下成立。
+                "SELECT COUNT(*) FROM meta_packages WHERE source=?1 AND version=?2 AND arch=?3 AND scope='feed'",
                 params![source.slug(), version, arch],
                 |r| r.get(0),
             )?;
@@ -751,11 +753,15 @@ impl MetaService {
             }
         }
         if all.is_empty() {
-            return Err(ApiError::upstream(
+            let e = ApiError::upstream(
                 Code::UpstreamNotFound,
                 format!("{arch} 的所有 feed 都没取到包索引"),
                 Some(json!({ "failed": failed })),
-            ));
+            );
+            // 留一条带 error 的台账：界面要分得清「还没抓过」与「抓过但失败了」（决策 5）。
+            // 不写的后果：常用包区只会显示「索引还没建」，用户反复点「建索引」却不知道一直在失败。
+            self.note_fetch_failure(source, version, &key, json!({ "arch": arch }), &e).await;
+            return Err(e);
         }
 
         let ts = now_ts();
@@ -763,11 +769,14 @@ impl MetaService {
         {
             let db = self.db.lock().await;
             db.execute(
-                "DELETE FROM meta_packages WHERE source=?1 AND version=?2 AND arch=?3",
+                // 必须限定 scope：不限定的话，重建 feed 索引会把同一 arch 的 kmods / 机型专属包
+                // 一起删掉（现象：抓过一次 feed 之后，常用包里那 14 个 kmod 又变「不存在」）。
+                "DELETE FROM meta_packages WHERE source=?1 AND version=?2 AND arch=?3 AND scope='feed'",
                 params![source.slug(), version, arch],
             )?;
             let mut ins = db.prepare(
-                "INSERT OR REPLACE INTO meta_packages(source,version,arch,feed,name,version_str) VALUES(?1,?2,?3,?4,?5,?6)",
+                "INSERT OR REPLACE INTO meta_packages(source,version,arch,target,subtarget,scope,feed,name,version_str)
+                 VALUES(?1,?2,?3,'','', 'feed',?4,?5,?6)",
             )?;
             for (feed, n, v, _fmt) in &all {
                 ins.execute(params![source.slug(), version, arch, feed, n, v])?;
@@ -782,6 +791,350 @@ impl MetaService {
             "source": source.slug(), "version": version, "arch": arch, "count": total, "feeds": feeds, "indexed_at": ts,
             "failed_feeds": failed, "summary": per_feed, "cached": false
         }))
+    }
+
+    // ------------- 按机型的两类索引：targets/<t>/<sub>/packages 与 kmods -------------
+    //
+    // 为什么必须单独抓这两类（docs/常用包清单-ImmortalWrt官方包核实.md §八）：官方有三类仓库，
+    // 只抓 feed 的话库里永远没有 `kmod-*` 与 `autocore` —— 默认清单里 14（ImmortalWrt）/
+    // 12（OpenWrt）个 kmod 会被判成「这个包在当前版本 + 当前机型不存在」，
+    // 选包下拉也搜不到 kmod，而 ImageBuilder 其实装得上它们。
+    // 它们是**按 subtarget** 的（ramips 的 mt7620 与 mt7621 同为 mipsel_24kc，内容却不同），
+    // 所以入库与查询都带 target/subtarget 两列，不能只按 arch。
+
+    /// 抓某个仓库目录的索引：先试 opkg 的 `Packages.manifest`，404 再试 apk 的 `index.json`。
+    /// 顺序与 feed 索引一致 —— 不从版本号猜包格式（猜错的后果：24.10 只试 apk 拿到 404，
+    /// 报出来的却是「官方结构可能变了」）。
+    async fn fetch_repo_index(&self, source: Source, dir: &str) -> Result<(Vec<(String, String)>, &'static str), ApiError> {
+        let http = self.http_for(source);
+        if let Ok(body) = http.text(&format!("{dir}{}", pkgindex::IPK_INDEX_FILE)).await {
+            return Ok((pkgindex::parse_manifest(&body), "ipk"));
+        }
+        let body = http.bytes(&format!("{dir}{}", pkgindex::APK_INDEX_FILE)).await?;
+        let rows = pkgindex::parse_index_json(&body)
+            .map_err(|e| ApiError::upstream(Code::UpstreamParse, e, Some(json!({ "dir": dir, "source": source.slug() }))))?;
+        Ok((rows, "apk"))
+    }
+
+    /// 该子目标的 arch（只读库，**不**触发 profiles 抓取）。取不到就是空串：
+    /// 这两类索引按 target/subtarget 查，arch 只是顺手填上（`packages/` 那一类在 24.10 侧
+    /// 也照样存在，不该因为 profiles 没抓过就抓不了）。
+    async fn arch_if_known(&self, source: Source, version: &str, target: &str, subtarget: &str) -> String {
+        let db = self.db.lock().await;
+        db.query_row(
+            "SELECT arch_packages FROM meta_targets WHERE source=?1 AND version=?2 AND target=?3 AND subtarget=?4",
+            params![source.slug(), version, target, subtarget],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+    }
+
+    /// 写入某一 scope 的索引行。**只删同 scope 的旧行**：
+    /// 跨 scope 删的后果是「抓了一次 kmods，机型专属包被清掉」（或反过来），
+    /// 而且下一次抓 feed 又会把两者都清掉 —— 现象是常用包区的红标时有时无。
+    // 参数就是索引坐标（source/version/arch/target/subtarget/scope）+ 数据，与 meta_packages 的主键一一对应；
+    // 为少两个参数把它们拼成一个结构体，调用点反而要先拼一遍坐标。
+    #[allow(clippy::too_many_arguments)]
+    async fn store_scope_index(
+        &self,
+        source: Source,
+        version: &str,
+        arch: &str,
+        target: &str,
+        subtarget: &str,
+        scope: &str,
+        rows: &[(String, String)],
+    ) -> Result<usize, ApiError> {
+        let db = self.db.lock().await;
+        db.execute(
+            "DELETE FROM meta_packages WHERE source=?1 AND version=?2 AND target=?3 AND subtarget=?4 AND scope=?5",
+            params![source.slug(), version, target, subtarget, scope],
+        )?;
+        let mut ins = db.prepare(
+            "INSERT OR REPLACE INTO meta_packages(source,version,arch,target,subtarget,scope,feed,name,version_str)
+             VALUES(?1,?2,?3,?4,?5,?6,'',?7,?8)",
+        )?;
+        for (n, v) in rows {
+            ins.execute(params![source.slug(), version, arch, target, subtarget, scope, n, v])?;
+        }
+        Ok(rows.len())
+    }
+
+    /// 抓失败也要留一条带 `error` 的台账：界面要分得清「还没抓过」与「抓过但失败了」
+    /// （决策 5：未完成 ≠ 抓取失败）。不分的结果是用户对着一个说不清原因的灰按钮。
+    async fn note_fetch_failure(&self, source: Source, version: &str, kind: &str, extra: Value, e: &ApiError) {
+        let mut data = json!({ "fetched_at": now_ts(), "count": 0, "error": e.message() });
+        if let Value::Object(ref mut m) = data {
+            if let Value::Object(src) = extra {
+                for (k, v) in src {
+                    m.insert(k, v);
+                }
+            }
+        }
+        if let Err(err) = self.set_status(source, version, kind, data).await {
+            tracing::warn!(source = source.slug(), version, kind, error = %err, "写抓取失败台账失败（界面上会显示成「还没抓过」）");
+        }
+    }
+
+    /// 机型专属仓库 `targets/<t>/<sub>/packages/`（`autocore` 这类只在这里）。
+    pub async fn ensure_target_packages(
+        &self,
+        source: Source,
+        version: &str,
+        target: &str,
+        subtarget: &str,
+        force: bool,
+    ) -> Result<Value, ApiError> {
+        self.check_version(version)?;
+        self.check_component("target", target)?;
+        self.check_component("subtarget", subtarget)?;
+        let kind = format!("pkgindex-target:{target}/{subtarget}");
+        let cached = {
+            let db = self.db.lock().await;
+            let st = self.raw_status(source, &db, version, &kind)?;
+            let fetched_at = st.as_ref().and_then(|v| v.get("fetched_at")).and_then(Value::as_i64).unwrap_or(0);
+            let count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM meta_packages WHERE source=?1 AND version=?2 AND target=?3 AND subtarget=?4 AND scope='target'",
+                    params![source.slug(), version, target, subtarget],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            (!force && count > 0 && !self.is_stale(version, fetched_at)).then(|| json!({ "scope": "target", "count": count, "cached": true }))
+        };
+        if let Some(v) = cached {
+            return Ok(v);
+        }
+
+        let dir = format!("{}/targets/{target}/{subtarget}/packages/", targets_root(version));
+        let (rows, fmt) = match self.fetch_repo_index(source, &dir).await {
+            Ok((rows, fmt)) if !rows.is_empty() => (rows, fmt),
+            Ok(_) => {
+                let e = ApiError::upstream(
+                    Code::UpstreamNotFound,
+                    format!("{} 的 {target}/{subtarget} 机型专属索引里一个包都没有，官方结构可能变了", source.label()),
+                    Some(json!({ "dir": dir })),
+                );
+                self.note_fetch_failure(source, version, &kind, json!({ "target": target, "subtarget": subtarget }), &e).await;
+                return Err(e);
+            }
+            Err(e) => {
+                self.note_fetch_failure(source, version, &kind, json!({ "target": target, "subtarget": subtarget }), &e).await;
+                return Err(e);
+            }
+        };
+        let arch = self.arch_if_known(source, version, target, subtarget).await;
+        let ts = now_ts();
+        let total = self.store_scope_index(source, version, &arch, target, subtarget, "target", &rows).await?;
+        self.set_status(source, version, &kind, json!({ "fetched_at": ts, "count": total, "format": fmt })).await?;
+        tracing::info!(source = source.slug(), version, target, subtarget, packages = total, fmt, "机型专属包索引已入库");
+        Ok(json!({ "scope": "target", "count": total, "format": fmt, "indexed_at": ts, "cached": false }))
+    }
+
+    /// 内核模块仓库 `targets/<t>/<sub>/kmods/<内核目录>/`。
+    ///
+    /// 目录名带内核版本与构建哈希（实测 25.12.2/x86/64 是 `6.12.103-1-0413601b…`），
+    /// **每次 snapshots 都在变**，所以必须先列目录再挑一个：
+    /// - 正式版（x.y.z）：内容不变，库里有就直接用，连目录都不列；
+    /// - snapshots：每次列一次目录（一个几 KB 的 HTML），按决策 15 挑**版本号最大**的那个；
+    ///   挑出来的与台账里记的 `dir` 相同且没过期 → 不重抓索引
+    ///   （目录名变了就必须重抓，否则界面判「kmod 存在」用的还是旧内核那份清单）。
+    ///
+    /// 不做这件事的后果：snapshots 的 kmods 永远停在第一次抓到的那个内核上，
+    /// 界面判「kmod 存在」用的是旧内核的清单，构建时 make image 却按新内核装包 ——
+    /// 现象是"页面说没有的包其实装得上、页面说有的反而装不上"。
+    pub async fn ensure_kmods_index(
+        &self,
+        source: Source,
+        version: &str,
+        target: &str,
+        subtarget: &str,
+        force: bool,
+    ) -> Result<Value, ApiError> {
+        self.check_version(version)?;
+        self.check_component("target", target)?;
+        self.check_component("subtarget", subtarget)?;
+        let kind = format!("kmods:{target}/{subtarget}");
+        let cached = {
+            let db = self.db.lock().await;
+            let st = self.raw_status(source, &db, version, &kind)?;
+            let fetched_at = st.as_ref().and_then(|v| v.get("fetched_at")).and_then(Value::as_i64).unwrap_or(0);
+            let count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM meta_packages WHERE source=?1 AND version=?2 AND target=?3 AND subtarget=?4 AND scope='kmods'",
+                    params![source.slug(), version, target, subtarget],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            // 正式版：库里有行就算就绪（不联网列目录）
+            (!force && count > 0 && version != "snapshots" && !self.is_stale(version, fetched_at))
+                .then(|| json!({
+                    "scope": "kmods",
+                    "count": count,
+                    "cached": true,
+                    "kmods_dir": st.as_ref().and_then(|v| v.get("dir")).cloned().unwrap_or(Value::Null),
+                }))
+        };
+        if let Some(v) = cached {
+            return Ok(v);
+        }
+
+        let dir_rel = format!("{}/targets/{target}/{subtarget}/kmods/", targets_root(version));
+        let http = self.http_for(source);
+        let newest = match http.text(&dir_rel).await {
+            Ok(html) => match dirindex::pick_kernel_dir(&dirindex::dir_names(&html)) {
+                Some(n) => n,
+                None => {
+                    let e = ApiError::upstream(
+                        Code::UpstreamParse,
+                        format!("{} 的 {target}/{subtarget} 下 kmods/ 里没有内核版本目录，官方结构可能变了", source.label()),
+                        Some(json!({ "url": http.url(&dir_rel) })),
+                    );
+                    self.note_fetch_failure(source, version, &kind, json!({ "target": target, "subtarget": subtarget }), &e).await;
+                    return Err(e);
+                }
+            },
+            Err(e) => {
+                // 列目录失败也是"抓取失败"，同样要落台账（否则界面只能显示"还没抓过"，
+                // 用户会一直点"建索引"却看不到失败原因）
+                let e = ApiError::from(e);
+                self.note_fetch_failure(source, version, &kind, json!({ "target": target, "subtarget": subtarget }), &e).await;
+                return Err(e);
+            }
+        };
+
+        // snapshots：内核目录没变且没过期 → 不用重抓索引（每次只花一次列目录的请求）
+        let same_as_cached = {
+            let db = self.db.lock().await;
+            let st = self.raw_status(source, &db, version, &kind)?;
+            let count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM meta_packages WHERE source=?1 AND version=?2 AND target=?3 AND subtarget=?4 AND scope='kmods'",
+                    params![source.slug(), version, target, subtarget],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let fetched_at = st.as_ref().and_then(|v| v.get("fetched_at")).and_then(Value::as_i64).unwrap_or(0);
+            (!force
+                && count > 0
+                && st.as_ref().and_then(|v| v.get("dir")).and_then(Value::as_str) == Some(newest.as_str())
+                && !self.is_stale(version, fetched_at))
+                .then(|| json!({ "scope": "kmods", "count": count, "cached": true, "kmods_dir": newest.clone() }))
+        };
+        if let Some(v) = same_as_cached {
+            return Ok(v);
+        }
+
+        let (rows, fmt) = match self.fetch_repo_index(source, &format!("{dir_rel}{newest}/")).await {
+            Ok((rows, fmt)) if !rows.is_empty() => (rows, fmt),
+            Ok(_) => {
+                let e = ApiError::upstream(
+                    Code::UpstreamNotFound,
+                    format!("{} 的 {target}/{subtarget} kmods（{newest}）里没有包，官方结构可能变了", source.label()),
+                    Some(json!({ "dir": format!("{dir_rel}{newest}/") })),
+                );
+                self.note_fetch_failure(source, version, &kind, json!({ "target": target, "subtarget": subtarget, "dir": newest }), &e).await;
+                return Err(e);
+            }
+            Err(e) => {
+                self.note_fetch_failure(source, version, &kind, json!({ "target": target, "subtarget": subtarget, "dir": newest }), &e).await;
+                return Err(e);
+            }
+        };
+        let arch = self.arch_if_known(source, version, target, subtarget).await;
+        let ts = now_ts();
+        let total = self.store_scope_index(source, version, &arch, target, subtarget, "kmods", &rows).await?;
+        self.set_status(source, version, &kind, json!({ "fetched_at": ts, "count": total, "dir": newest, "format": fmt })).await?;
+        tracing::info!(source = source.slug(), version, target, subtarget, kmods_dir = %newest, packages = total, fmt, "内核模块索引已入库");
+        Ok(json!({ "scope": "kmods", "count": total, "kmods_dir": newest, "format": fmt, "indexed_at": ts, "cached": false }))
+    }
+
+    /// 三类索引一起确保（建索引接口、提交构建、配方 apply 都用它，别在各调用点各挑一两个）。
+    /// 后两类失败**不挡**调用方：`packages_exist` 会退化成「只按 feed 判」，
+    /// 而 `package_index_states` 如实标出哪一类失败，界面把那一类包标「未校验」（决策 16）。
+    /// 让一次 kmods 抓取失败把整条构建提交挡掉，代价比"少一类校验"大得多。
+    pub async fn ensure_all_package_indexes(
+        &self,
+        source: Source,
+        version: &str,
+        arch: &str,
+        target: &str,
+        subtarget: &str,
+        force: bool,
+    ) -> Vec<Value> {
+        let mut scopes = Vec::new();
+        match self.ensure_pkg_index(source, version, arch, force).await {
+            Ok(v) => scopes.push(json!({
+                "scope": "feed", "status": "ok",
+                "count": v.get("count").and_then(Value::as_i64).unwrap_or(0),
+                "cached": v.get("cached").and_then(Value::as_bool).unwrap_or(false),
+            })),
+            Err(e) => scopes.push(json!({ "scope": "feed", "status": "failed", "error": e.message() })),
+        }
+        match self.ensure_target_packages(source, version, target, subtarget, force).await {
+            Ok(v) => scopes.push(json!({
+                "scope": "target", "status": "ok",
+                "count": v.get("count").and_then(Value::as_i64).unwrap_or(0),
+                "cached": v.get("cached").and_then(Value::as_bool).unwrap_or(false),
+            })),
+            Err(e) => scopes.push(json!({ "scope": "target", "status": "failed", "error": e.message() })),
+        }
+        match self.ensure_kmods_index(source, version, target, subtarget, force).await {
+            Ok(v) => scopes.push(json!({
+                "scope": "kmods", "status": "ok",
+                "count": v.get("count").and_then(Value::as_i64).unwrap_or(0),
+                "cached": v.get("cached").and_then(Value::as_bool).unwrap_or(false),
+                "kmods_dir": v.get("kmods_dir").cloned().unwrap_or(Value::Null),
+            })),
+            Err(e) => scopes.push(json!({ "scope": "kmods", "status": "failed", "error": e.message() })),
+        }
+        scopes
+    }
+
+    /// 三类索引的**当前状态**（只读，不抓取）。常用包区用它决定：
+    /// feed 没就绪 → 整块置灰；kmods/targets 失败 → 不置灰，只把那一类包标「未校验」。
+    pub async fn package_index_states(&self, source: Source, version: &str, target: &str, subtarget: &str) -> Result<Value, ApiError> {
+        let arch = self.arch_if_known(source, version, target, subtarget).await;
+        let db = self.db.lock().await;
+        let kinds = [
+            ("feed", format!("pkgindex:{arch}"), "feed"),
+            ("target", format!("pkgindex-target:{target}/{subtarget}"), "target"),
+            ("kmods", format!("kmods:{target}/{subtarget}"), "kmods"),
+        ];
+        let mut out = serde_json::Map::new();
+        for (label, kind, scope) in kinds {
+            let count: i64 = if scope == "feed" {
+                db.query_row(
+                    "SELECT COUNT(*) FROM meta_packages WHERE source=?1 AND version=?2 AND arch=?3 AND scope='feed'",
+                    params![source.slug(), version, arch],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+            } else {
+                db.query_row(
+                    "SELECT COUNT(*) FROM meta_packages WHERE source=?1 AND version=?2 AND target=?3 AND subtarget=?4 AND scope=?5",
+                    params![source.slug(), version, target, subtarget, scope],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+            };
+            let st = self.raw_status(source, &db, version, &kind)?;
+            let status = if count > 0 {
+                "ok"
+            } else if st.as_ref().and_then(|v| v.get("error")).and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+                "failed"
+            } else {
+                "missing"
+            };
+            let mut entry = json!({ "status": status, "count": count });
+            if label == "kmods" {
+                entry["dir"] = st.as_ref().and_then(|v| v.get("dir")).cloned().unwrap_or(Value::Null);
+            }
+            out.insert(label.to_string(), entry);
+        }
+        Ok(Value::Object(out))
     }
 
     pub async fn arch_for(&self, source: Source, version: &str, target: &str, subtarget: &str) -> Result<String, ApiError> {
@@ -805,11 +1158,21 @@ impl MetaService {
     }
 
     /// 可选包搜索。`exclude` 传出厂包，避免同一个包既能"加"又已经在固件里。
+    ///
+    /// 查询范围是**三类索引的并集**：feed（按 arch）+ 机型专属 + kmods（按 target/subtarget）。
+    /// `target`/`subtarget` 传空串就退化成只按 arch 查（调用方还没定位到机型时的老行为）。
+    /// 结果里每个包带 `scope`，界面用它说明「这个 kmod 来自内核模块仓库」，
+    /// 也用它解释同名包为什么可能出现在两处（feed 与 kmods 各有一份时取 feed 那份）。
+    // 参数 = 包索引的坐标（source/version/arch/target/subtarget）+ 查询条件，
+    // 与 `search_devices` 同一形状（那里也这么标）。
+    #[allow(clippy::too_many_arguments)]
     pub async fn search_packages(
         &self,
         source: Source,
         version: &str,
         arch: &str,
+        target: &str,
+        subtarget: &str,
         q: &str,
         limit: i64,
         exclude: &[String],
@@ -822,32 +1185,54 @@ impl MetaService {
         let like = format!("%{needle}%");
         let prefix = format!("{needle}%");
 
+        // 并集条件：feed 那一类按 arch，另两类按 target/subtarget。
+        // 只按 arch 查的话 kmod-* 搜不到（它们不在任何 feed 里）；
+        // 只按 target/subtarget 查的话，同 arch 别的子目标的包会串进来（mt7620 与 mt7621 同为 mipsel_24kc）。
+        // GROUP BY name 去重：同一个名字理论上同时出现在 feed 与 kmods，
+        // 不去重的后果是下拉里出现两条一样的候选，点第二条时"已选"状态看着像没选中。
+        let scope_clause = "((arch=?3 AND scope='feed') OR (?4<>'' AND ?5<>'' AND target=?4 AND subtarget=?5 AND scope<>'feed'))";
         let db = self.db.lock().await;
         let mut stmt = db.prepare(
-            "SELECT name, version_str, feed FROM meta_packages
-             WHERE source=?1 AND version=?2 AND arch=?3 AND lower(name) LIKE ?4
-             ORDER BY (lower(name) LIKE ?5) DESC, length(name), name
-             LIMIT ?6",
+            &format!(
+                "SELECT name, v, feed, scope FROM (
+                   SELECT name, MIN(version_str) AS v, MIN(COALESCE(feed,'')) AS feed, MIN(scope) AS scope
+                   FROM meta_packages
+                   WHERE source=?1 AND version=?2 AND {scope_clause} AND lower(name) LIKE ?6
+                   GROUP BY name
+                 )
+                 ORDER BY (lower(name) LIKE ?7) DESC, (scope<>'feed'), length(name), name
+                 LIMIT ?8"
+            ),
         )?;
-        let rows: Vec<(String, String, String)> = stmt
-            .query_map(params![source.slug(), version, arch, like, prefix, limit], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        let rows: Vec<(String, String, String, String)> = stmt
+            .query_map(params![source.slug(), version, arch, target, subtarget, like, prefix, limit], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .filter_map(Result::ok)
             .collect();
         drop(stmt);
         let total: i64 = db.query_row(
-            "SELECT COUNT(*) FROM meta_packages WHERE source=?1 AND version=?2 AND arch=?3 AND lower(name) LIKE ?4",
-            params![source.slug(), version, arch, like],
+            &format!(
+                "SELECT COUNT(*) FROM (
+                   SELECT 1 FROM meta_packages
+                   WHERE source=?1 AND version=?2 AND {scope_clause} AND lower(name) LIKE ?6
+                   GROUP BY name
+                 )"
+            ),
+            params![source.slug(), version, arch, target, subtarget, like],
             |r| r.get(0),
         )?;
 
         let items: Vec<Value> = rows
             .into_iter()
-            .filter(|(n, _, _)| !exclude.iter().any(|e| e == n))
-            .map(|(n, v, feed)| json!({ "name": n, "version": v, "feed": feed }))
+            .filter(|(n, _, _, _)| !exclude.iter().any(|e| e == n))
+            .map(|(n, v, feed, scope)| json!({ "name": n, "version": v, "feed": feed, "scope": scope }))
             .collect();
-        Ok(json!({ "source": source.slug(), "version": version, "arch": arch, "query": q, "packages": items, "matched_total": total }))
+        Ok(json!({
+            "source": source.slug(), "version": version, "arch": arch,
+            "target": target, "subtarget": subtarget,
+            "query": q, "packages": items, "matched_total": total
+        }))
     }
 
     /// 该 (target, subtarget) 是否在这个版本的 targets 列表里
@@ -902,25 +1287,68 @@ impl MetaService {
     /// ImmortalWrt 38 个含 luci，OpenWrt 29 个不含 luci）—— 所以必须按源取，
     /// 拿错源的出厂包会让告警把「固件里其实没有 LuCI」判成正常。
     pub async fn factory_packages(&self, source: Source, version: &str, target: &str, subtarget: &str) -> Vec<String> {
+        self.factory_packages_for(source, version, target, subtarget, "").await
+    }
+
+    /// 出厂包判据（决策 9）：该 subtarget 的 `default_packages` +（给了 `profile` 时）该机型的
+    /// `device_packages`（机型专属驱动，如 ath79 的 `kmod-ath9k`）。
+    ///
+    /// 这是**近似**判据：真实出厂镜像里还有一层依赖闭包（实测 OpenWrt 25.12.6 x86/64
+    /// `default_packages` 只有 29 个，真实镜像 136 个包），所以标「已在出厂包」不等于
+    /// 「再选它就是多余的」，界面必须把这一点写出来。不写出来的后果：
+    /// 用户以为工具说"已经有"就真的不选，构建出来的固件少了本来不带的包。
+    /// 不按 profile 取 device_packages 也不行：把整个子目标的机型专属包并进来，
+    /// 会把「其实这台机型没有」的驱动标成"已在出厂包"，用户就加不上它了。
+    pub async fn factory_packages_for(
+        &self,
+        source: Source,
+        version: &str,
+        target: &str,
+        subtarget: &str,
+        profile: &str,
+    ) -> Vec<String> {
         let db = self.db.lock().await;
-        let raw: Option<String> = db
-            .query_row(
+        let parse = |raw: Option<String>| -> Vec<String> {
+            raw.and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()).unwrap_or_default()
+        };
+        let mut out = parse(
+            db.query_row(
                 "SELECT default_packages FROM meta_devices WHERE source=?1 AND version=?2 AND target=?3 AND subtarget=?4 LIMIT 1",
                 params![source.slug(), version, target, subtarget],
                 |r| r.get(0),
             )
-            .ok();
-        raw.and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-            .unwrap_or_default()
+            .ok(),
+        );
+        if !profile.is_empty() {
+            out.extend(parse(
+                db.query_row(
+                    "SELECT device_packages FROM meta_devices WHERE source=?1 AND version=?2 AND target=?3 AND subtarget=?4 AND profile_key=?5",
+                    params![source.slug(), version, target, subtarget, profile],
+                    |r| r.get(0),
+                )
+                .ok(),
+            ));
+        }
+        out.sort();
+        out.dedup();
+        out
     }
 
-    /// 某包在该 (source, version, arch) 是否存在（配方 apply / 构建提交都要用）。
-    /// `None` = 该源该 arch 还没建索引（调用方给「未校验」而不是「包不存在」）。
+    /// 某包在这里是否存在（配方 apply / 构建提交都要用）：
+    /// **feed（按 arch）∪ 机型专属 ∪ kmods（按 target/subtarget）** 三类索引的并集。
+    ///
+    /// `None` = 连 arch 级的 feed 索引都没有（调用方给「未校验」而不是「包不存在」）。
+    /// 只看 feed 索引的后果：默认清单里那 14（ImmortalWrt）/ 12（OpenWrt）个 `kmod-*`
+    /// 全被报成「这个包在当前版本 + 当前机型不存在」，而 ImageBuilder 其实装得上 ——
+    /// 用户会看到一片假红，然后开始怀疑整个工具。
+    /// `target`/`subtarget` 传空 = 只按 feed 判（机型未知时的保守行为）。
     pub async fn packages_exist(
         &self,
         source: Source,
         version: &str,
         arch: &str,
+        target: &str,
+        subtarget: &str,
         names: &[String],
     ) -> Result<Option<Vec<String>>, ApiError> {
         if names.is_empty() {
@@ -929,7 +1357,9 @@ impl MetaService {
         let db = self.db.lock().await;
         let indexed: i64 = db
             .query_row(
-                "SELECT COUNT(*) FROM meta_packages WHERE source=?1 AND version=?2 AND arch=?3",
+                // 「有没有索引」只看 feed 那一类：机型专属 / kmods 缺了只影响那几类包，
+                // 让整个查询退化成「未校验」会让只写了 `curl` 的用户也拿不到明确答案。
+                "SELECT COUNT(*) FROM meta_packages WHERE source=?1 AND version=?2 AND arch=?3 AND scope='feed'",
                 params![source.slug(), version, arch],
                 |r| r.get(0),
             )
@@ -937,19 +1367,35 @@ impl MetaService {
         if indexed == 0 {
             return Ok(None); // 没索引 → 无法判断，让调用方给"未校验"警告
         }
-        let mut missing = Vec::new();
-        for n in names {
-            let hit: Option<String> = db
-                .query_row(
-                    "SELECT name FROM meta_packages WHERE source=?1 AND version=?2 AND arch=?3 AND name=?4",
-                    params![source.slug(), version, arch, n],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if hit.is_none() {
-                missing.push(n.clone());
-            }
-        }
+        // 一条查询问完所有名字（默认清单 58 个名字逐名查 = 58 次往返，
+        // 提交构建的响应会因此慢一档，而这里本来是个毫秒级的查询）。
+        // 编号占位符从 ?6 起：?1 源、?2 版本、?3 arch、?4/?5 机型坐标。
+        // （rusqlite 按**顺序**绑定参数，中间跳过 ?6 会直接报"数据库操作失败"，
+        //  所以名字段必须紧接在坐标后面。）
+        let marks: Vec<String> = (6..6 + names.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "SELECT DISTINCT name FROM meta_packages
+             WHERE source=?1 AND version=?2 AND name IN ({})
+               AND ((arch=?3 AND scope='feed') OR (?4<>'' AND ?5<>'' AND target=?4 AND subtarget=?5 AND scope<>'feed'))",
+            marks.join(",")
+        );
+        let mut stmt = db.prepare(&sql)?;
+        // 坐标在前、名字在后，与上面的编号占位符顺序一致
+        let mut args: Vec<String> = vec![
+            source.slug().to_string(),
+            version.to_string(),
+            arch.to_string(),
+            target.to_string(),
+            subtarget.to_string(),
+        ];
+        args.extend(names.iter().cloned());
+        let found: std::collections::HashSet<String> = stmt
+            .query_map(rusqlite::params_from_iter(args.iter()), |r| r.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+        // 保持调用方传进来的顺序（告警文案要与用户输入的顺序一致）
+        let missing: Vec<String> = names.iter().filter(|n| !found.contains(*n)).cloned().collect();
         Ok(Some(missing))
     }
 

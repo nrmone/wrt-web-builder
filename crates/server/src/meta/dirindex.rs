@@ -91,6 +91,35 @@ pub fn is_valid_version(v: &str) -> bool {
     v == "snapshots" || is_release_dir_name(v)
 }
 
+/// kmods 下有多个内核版本目录时挑哪一个：**开头那串数字数值最大**的那个（决策 15）。
+/// 一个都挑不出来（空列表 / 全是非法名字）返回 `None`，调用方按"上游结构变了"处理。
+///
+/// 为什么不能直接字典序：目录名实测形如 `6.12.103-1-0413601b…`（版本号 + 构建序号 + 构建哈希），
+/// 字典序会把 `6.6.159-1` 排在 `6.12.103-1-…` **后面**（第 3 个字符 '6' > '1'）。
+/// 那样的后果是 snapshots 上一直用着一个旧内核的 kmod 清单：界面把其实装得上的
+/// `kmod-*` 标成「不存在」，把已经不在那个内核里的标成「存在」，
+/// 而真正构建时 `make image` 用的是新内核 —— 用户看到的是"页面说的和装出来的不一致"。
+pub fn pick_kernel_dir(names: &[String]) -> Option<String> {
+    names
+        .iter()
+        .filter(|n| is_safe_component(n))
+        .max_by(|a, b| kernel_dir_key(a).cmp(&kernel_dir_key(b)))
+        .cloned()
+}
+
+/// 排序键：开头连续的数字段（`6.12.103-1-x` → `[6,12,103]`），再带上整个目录名当次级键。
+/// `Vec<u64>` 的比较就是逐段比数值，`[6,12,103] > [6,6,159]`（第二段 12 > 6）——
+/// 这正是内核版本号该有的语义。取不出任何数字段的目录排最后（次级键仍能保证结果稳定）。
+fn kernel_dir_key(name: &str) -> (Vec<u64>, &str) {
+    let head: String = name.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let nums = head
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<u64>().unwrap_or(u64::MAX))
+        .collect();
+    (nums, name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,5 +204,24 @@ mod tests {
         assert_eq!(series_of("snapshots"), None);
         assert_eq!(series_of("24.10"), None);
         assert_eq!(series_of("24.10.7-rc1"), None);
+    }
+
+    /// 内核目录挑法。名字取自实测目录（24.10.7 x86/64 是 `6.6.159-1`，
+    /// 25.12.2 x86/64 是 `6.12.103-1-0413601b…`）。
+    #[test]
+    fn kernel_dir_picks_by_number_not_lexical_order() {
+        let pick = |names: &[&str]| pick_kernel_dir(&names.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        // 字典序会选 6.6.159，数值序必须选 6.12.103
+        assert_eq!(pick(&["6.6.159-1", "6.12.103-1-0413601b"]).as_deref(), Some("6.12.103-1-0413601b"));
+        // 同版本号比构建序号（-1 → -2），靠名字尾部的次级键
+        assert_eq!(pick(&["6.12.103-1-aaa", "6.12.103-2-bbb"]).as_deref(), Some("6.12.103-2-bbb"));
+        // 两位数与三位数：103 > 99
+        assert_eq!(pick(&["6.12.99-1", "6.12.103-1"]).as_deref(), Some("6.12.103-1"));
+        // 没有数字段的目录不能压过有版本号的那个，但单独出现时仍会被选中（别返回 None 卡死）
+        assert_eq!(pick(&["no-version", "6.6.1-1"]).as_deref(), Some("6.6.1-1"));
+        assert_eq!(pick(&["no-version"]).as_deref(), Some("no-version"));
+        // 空列表与非法名字（路径穿越）：None，调用方按结构变了处理
+        assert_eq!(pick(&[]).as_deref(), None);
+        assert_eq!(pick(&["../etc"]).as_deref(), None);
     }
 }

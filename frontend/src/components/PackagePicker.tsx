@@ -4,6 +4,7 @@ import { Check, ChevronsUpDown, Loader2, TriangleAlert, X } from 'lucide-react'
 import { api, ApiError } from '@/api/client'
 import type {
   MetaStatusResponse,
+  CommonPackagesStateResponse,
   PackageIndexResponse,
   PackageItem,
   PackageSearchResponse,
@@ -14,6 +15,7 @@ import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle }
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '@/components/ui/command'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { KMOD_HINT, isKernelModule, packageRuleErrors } from '@/lib/packages'
+import { INDEX_PARTIAL_HINT, chipAction, commonChips, commonStats, statsLine } from '@/lib/common-packages'
 import { useDebounced } from '@/lib/useDebounced'
 import { useApplyResult } from '@/state/applyResult'
 import { useDeviceDetail } from '@/state/device'
@@ -113,7 +115,7 @@ function CustomPackageCard({ source }: { source: Source }) {
     setVersions({})
   }, [spec.version, arch])
 
-  const index = usePkgIndex(source, spec.version, arch)
+  const index = usePkgIndex(source, spec.version, arch, spec.target, spec.subtarget)
 
   function add(pkg: PackageItem) {
     if (selected.includes(pkg.name)) return
@@ -230,8 +232,229 @@ function CustomPackageCard({ source }: { source: Source }) {
             ) : null}
           </div>
         ) : null}
+
+        {/* 「常用包」快捷区：清单来自设置页（每源一份），状态按当前机型判 */}
+        <CommonPackagesArea source={source} retryTick={index.tick} />
       </CardContent>
     </Card>
+  )
+}
+
+// ------------------------------------------------------------------ 「常用包」快捷区
+
+/**
+ * 常用包快捷区（plans/feat-common-packages.md §7）。
+ *
+ * 它解决的是一个很具体的重复劳动：每次构建都要在搜索框里把 `luci-app-ttyd`、
+ * `curl`、`kmod-nft-fullcone` 这几个包重新搜一遍、点一遍。清单本身在设置页维护
+ * （每源一份、不分版本），这里只负责"按当前机型显示哪些能点、点一下就加一个"。
+ *
+ * 两条判断规则（决策 5 / 16）值得写在代码旁边，因为它们决定了界面会不会骗人：
+ * - **feed（arch 级）索引没就绪 → 整块置灰**。这时候连"包在不在"都判不了，
+ *   把 58 个 chip 全点亮让用户乱点，等于让他承担"构建到 make image 阶段才失败"的代价。
+ * - **kmods / 机型专属索引挂了 → 不置灰**，只有那一类 chip 带「未校验」。
+ *   少一类索引就让整块锁死，用户看到的是"工具坏了"，而事实是"kmod 我判不了"。
+ *
+ * 一次只加一个（决策 14）：没有「全部添加」按钮。全加会把 58 个包塞进 `PACKAGES=`，
+ * 其中必然有几个与当前机型冲突（`autocore` 就不是每个机型都编），
+ * 而"哪些其实不该加"这件事后端也判不准（出厂包判据是近似的）。
+ */
+function CommonPackagesArea({ source, retryTick }: { source: Source; retryTick: number }) {
+  const { spec, patch } = useSpec()
+  const { ready, device } = useDeviceDetail()
+  const [note, setNote] = useState<string | null>(null)
+
+  const version = spec.version
+  const target = spec.target
+  const subtarget = spec.subtarget
+  // 出厂包判据里的"机型专属"那半份来自 profiles.json 的 device_packages，按 profile_key 取
+  const profileKey = device.data?.profile_key ?? ''
+  const selected = spec.packages
+  // 坐标 + profile 变了，旧答案必须整份作废：三类索引里有两类按子目标存，
+  // 换机型后还显示上一个子目标的判定，就是拿 mt7620 的结论去回答 mt7621。
+  const coordKey = `${source}|${version}|${target}|${subtarget}|${profileKey}`
+  // 一次抓取的结果与它属于哪组坐标绑在一起存，界面就不会读到"坐标已经变了但答案还是旧的"
+  const [fetched, setFetched] = useState<{ key: string; res: CommonPackagesStateResponse | null; err: string | null } | null>(null)
+
+  useEffect(() => {
+    // 机型没定位（没有 target/subtarget）时不取状态：三类索引里有两类是按子目标存的，
+    // 坐标不全时问出来的"不存在"是假红，所以连问都不问。
+    if (!ready || !version || !target || !subtarget) return
+    let cancelled = false
+    const ctrl = new AbortController()
+    api
+      .get<CommonPackagesStateResponse>(
+        '/packages/common-state',
+        { source, version, target, subtarget, profile: profileKey },
+        ctrl.signal,
+      )
+      .then((res) => {
+        if (cancelled) return
+        setFetched({ key: coordKey, res, err: null })
+      })
+      .catch((err: unknown) => {
+        if (cancelled || (err as Error)?.name === 'AbortError') return
+        const e = err as ApiError
+        setFetched({ key: coordKey, res: null, err: `${e?.code ?? 'unknown'}：${e?.message ?? String(err)}` })
+      })
+    return () => {
+      cancelled = true
+      ctrl.abort()
+    }
+    // retryTick：包索引预热结束时 +1。预热刚把索引建好，这一块的判据才从"未校验"变成"能判"；
+    // 不做这个联动，用户就得刷新整个页面才能看到常用包区解锁。
+  }, [ready, source, version, target, subtarget, profileKey, coordKey, retryTick])
+
+  const state = fetched?.key === coordKey ? fetched.res : null
+  const loadErr = fetched?.key === coordKey ? fetched.err : null
+  const feedStatus = state?.index?.feed?.status ?? 'missing'
+  // 还没拿到当前坐标的答案 = 一个都判不了 → 整块不能点（决策 5）
+  const blocked = state === null || feedStatus !== 'ok'
+  const chips = commonChips(state, selected, blocked)
+  const stats = commonStats(chips)
+  const partial = state
+    ? (['target', 'kmods'] as const).filter((k) => state.index?.[k]?.status !== 'ok')
+    : []
+  const conflicts = chips.filter((c) => c.conflict)
+
+  function clickChip(chip: (typeof chips)[number]) {
+    const act = chipAction(chip)
+    if (act.add) {
+      // 追加到末尾：顺序就是用户点击的顺序，构建日志里也按这个顺序读
+      patch({ packages: [...spec.packages, chip.name] })
+    }
+    setNote(act.note)
+  }
+
+  return (
+    <div className="space-y-1.5 border-t pt-3" data-testid="common-packages">
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="text-sm font-medium">常用包</p>
+        <span className="text-xs text-muted-foreground">
+          这份清单在设置页维护（每个源一份、不分版本），点一个加一个
+        </span>
+        <Button
+          variant="outline"
+          size="sm"
+          className="ml-auto h-auto px-2 py-0.5 text-xs"
+          data-testid="common-packages-refresh"
+          onClick={() => {
+            // 重新问一次状态：索引刚建好、或刚从设置页改了清单回来，都能靠它刷新，
+            // 不用刷整个页面（刷页面会把 spec 草稿一起丢掉）
+            if (!version || !target || !subtarget) return
+            api
+              .get<CommonPackagesStateResponse>('/packages/common-state', {
+                source,
+                version,
+                target,
+                subtarget,
+                profile: profileKey,
+              })
+              .then((res) => {
+                setFetched({ key: coordKey, res, err: null })
+              })
+              .catch((err: unknown) => setFetched({ key: coordKey, res: null, err: String((err as ApiError)?.message ?? err) }))
+          }}
+        >
+          刷新状态
+        </Button>
+      </div>
+
+      {loadErr ? (
+        <p className="text-xs text-destructive" data-testid="common-packages-error">
+          读不到常用包状态：{loadErr}
+        </p>
+      ) : null}
+
+      {!state && !loadErr ? (
+        <p className="text-xs text-muted-foreground" data-testid="common-packages-loading">
+          正在按当前机型判断这些常用包能不能加…
+        </p>
+      ) : null}
+
+      {blocked && state ? (
+        <p className="text-xs text-muted-foreground" data-testid="common-packages-blocked">
+          这个版本的包索引还没建好（当前状态 <span className="font-mono">{feedStatus}</span>），
+          现在无法判断某个包在不在，所以这一块先不能点。等包索引建好后点「刷新状态」。
+        </p>
+      ) : null}
+
+      {state?.list.empty ? (
+        <p className="text-xs text-muted-foreground" data-testid="common-packages-empty">
+          当前源的常用包清单是空的：去「设置 → 常用包清单」填，或在 <code>.env</code> 里配一份并重启容器。
+        </p>
+      ) : null}
+
+      {chips.length > 0 ? (
+        <div className="flex flex-wrap gap-1" data-testid="common-packages-chips">
+          {chips.map((c) => (
+            <button
+              key={c.name}
+              type="button"
+              onClick={() => clickChip(c)}
+              // 已选中的 chip 再点**不取消**（决策 14：删包走上面的 X），
+              // 但视觉上必须显示它是选中态，否则用户会以为"点了没生效"
+              aria-pressed={c.selected}
+              title={c.hint}
+              data-testid={`common-chip-${c.name}`}
+              data-state={c.state}
+              data-selected={c.selected}
+              data-badge={c.badge}
+              className={
+                c.selected
+                  ? 'inline-flex items-center gap-1 rounded-md border border-primary bg-primary/10 px-2 py-1 font-mono text-xs'
+                  : c.clickable
+                    ? 'inline-flex items-center gap-1 rounded-md border px-2 py-1 font-mono text-xs hover:bg-accent'
+                    : 'inline-flex cursor-not-allowed items-center gap-1 rounded-md border border-dashed px-2 py-1 font-mono text-xs text-muted-foreground opacity-60'
+              }
+            >
+              {c.selected ? <Check className="size-3" /> : null}
+              <span>{c.name}</span>
+              {c.badge ? <span className="text-[10px] text-muted-foreground">[{c.badge}]</span> : null}
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      <div className="space-y-1" data-testid="common-packages-note">
+        {state ? <p className="text-xs text-muted-foreground">{statsLine(stats)}</p> : null}
+        {note ? <p className="text-xs" data-testid="common-packages-last-action">{note}</p> : null}
+        {partial.length > 0 ? (
+          <p className="text-xs text-muted-foreground" data-testid="common-packages-partial">
+            {INDEX_PARTIAL_HINT}
+            （没就绪的：{partial.join('、')}）
+            {state?.index?.kmods?.dir ? (
+              <>
+                ，内核模块目前用的是内核目录 <span className="font-mono">{state.index.kmods.dir}</span>
+              </>
+            ) : null}
+          </p>
+        ) : null}
+        {state?.arch_error ? (
+          <p className="text-xs text-muted-foreground" data-testid="common-packages-arch-error">
+            {state.arch_error}
+          </p>
+        ) : null}
+        {conflicts.length > 0 ? (
+          <p className="text-xs" data-testid="common-packages-conflicts">
+            {conflicts.map((c) => `${c.name} 与出厂的 ${c.conflict} 冲突`).join('；')}
+            ：常用包这里只能加包，换掉它要在上面的「追加或移除」里手填
+            {conflicts.map((c) => (
+              <span key={c.conflict} className="font-mono">
+                -{c.conflict}
+              </span>
+            ))}{' '}
+            这类减包项。
+          </p>
+        ) : null}
+        {state ? (
+          <p className="text-xs text-muted-foreground">
+            「已在出厂」的判据是官方 profiles.json 的 <span className="font-mono">{state.factory_basis}</span>（{state.factory_count} 个），
+            是近似值：真实镜像还有一层依赖，所以灰显不代表"加了它一定没用"。
+          </p>
+        ) : null}
+      </div>
+    </div>
   )
 }
 
@@ -494,6 +717,8 @@ interface IndexState {
   /** 该 (version, arch) 以前没建过索引（meta-status 里没有 pkgindex:<arch> 条目） */
   firstTime: boolean
   note: string | null
+  /** 每次预热结束 +1：「常用包」区据此重取状态（索引刚建好，判据才从「未校验」变成「能判」） */
+  tick: number
 }
 
 /**
@@ -502,11 +727,16 @@ interface IndexState {
  * 先读一次 `GET /api/meta-status` 判断这个 arch 有没有建过（kind=`pkgindex:<arch>`），
  * 因为“首次”和“命中缓存”差的是 40 秒和 40 毫秒：提前知道才能一开始就写“首次建立索引”，
  * 而不是先说一句含糊的“准备中”、完事又改口。预热本身照旧发，前端不自己判断“该不该预热”。
+ * 机型坐标（target + subtarget）都拿到了就一起带上：后端会顺手抓**机型专属仓库**和
+ * **内核模块仓库**这两类小索引（实测 3.6 KB + 49 KB，不到 1 秒；跟 40 秒的 feed 索引不是一个量级）。
+ * 挂在同一个预热请求里、而不是单独做一套"正在抓取"的加载态，是因为为一次不到 1 秒的请求
+ * 做转圈只会让界面多一个看不清的东西；它失败时这里多说一句话就够了（决策 8）。
  */
-function usePkgIndex(source: Source, version: string, arch: string): IndexState {
+function usePkgIndex(source: Source, version: string, arch: string, target: string, subtarget: string): IndexState {
   const [running, setRunning] = useState(false)
   const [firstTime, setFirstTime] = useState(false)
   const [note, setNote] = useState<string | null>(null)
+  const [tick, setTick] = useState(0)
 
   useEffect(() => {
     if (!version || !arch) {
@@ -531,20 +761,33 @@ function usePkgIndex(source: Source, version: string, arch: string): IndexState 
       })
 
     setRunning(true)
+    const query: Record<string, string> = { source, version, arch }
+    // 两个坐标必须成对给出：后端只在它们同时非空时才去抓那两类按机型的索引
+    if (target && subtarget) {
+      query.target = target
+      query.subtarget = subtarget
+    }
     api
-      .post<PackageIndexResponse>('/packages/index', undefined, { source, version, arch }, ctrl.signal)
+      .post<PackageIndexResponse>('/packages/index', undefined, query, ctrl.signal)
       .then((res) => {
         if (cancelled) return
         // 分两条路读：后端 cached 命中时只回 {count, cached}，
         // 直接读 res.feeds.length 会抛 TypeError（被下面的 catch 变成“预热失败”报给用户）。
-        if (res.cached) {
+        // 带了机型坐标时后端走另一条分支：顶层没有 cached，缓存标志在 scopes[] 的 feed 那一项里。
+        const feedScope = (res.scopes ?? []).find((s) => s.scope === 'feed')
+        if (res.cached || feedScope?.cached) {
           setNote(null)
           return
         }
         const failed = res.failed_feeds ?? []
+        // 机型专属 / 内核模块索引抓取失败**不改 feed 索引的成败**：搜索照常可用，
+        // 只有 kmod 那一类在「常用包」区标「未校验」（决策 16）。
+        const badScopes = (res.scopes ?? []).filter((s) => s.scope !== 'feed' && s.status !== 'ok')
         setNote(
           failed.length > 0
             ? `部分 feed 抓取失败：${failed.map((f) => f.feed).join('、')}，候选可能不全`
+            : badScopes.length > 0
+              ? `包索引已建好（${res.count} 个包）；${badScopes.map((s) => (s.scope === 'kmods' ? '内核模块' : '机型专属'))}仓库抓取失败，那些包会标「未校验」`
             : `包索引已建好：${res.count} 个包 / ${res.feeds?.length ?? 0} 个 feed`,
         )
       })
@@ -554,13 +797,18 @@ function usePkgIndex(source: Source, version: string, arch: string): IndexState 
         setNote(e?.code === 'not_indexed' ? null : `包索引预热失败【${e?.code ?? 'unknown'}】：${e?.message ?? String(err)}`)
       })
       .finally(() => {
-        if (!cancelled) setRunning(false)
+        if (!cancelled) {
+          setRunning(false)
+          // 预热结束（成功或失败都算）：常用包区据此重取一次状态。
+          // 不联动的话，首次建完索引后用户看到的还是整块"索引没建好"，只能刷整页。
+          setTick((t) => t + 1)
+        }
       })
     return () => {
       cancelled = true
       ctrl.abort()
     }
-  }, [source, version, arch])
+  }, [source, version, arch, target, subtarget])
 
-  return { running, firstTime, note }
+  return { running, firstTime, note, tick }
 }

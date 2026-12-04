@@ -19,9 +19,13 @@ const MIGRATION_004: &str = include_str!("migrations/004_artifact_origin.sql");
 const MIGRATION_005: &str = include_str!("migrations/005_artifact_note.sql");
 const MIGRATION_006: &str = include_str!("migrations/006_settings.sql");
 const MIGRATION_007: &str = include_str!("migrations/007_source.sql");
+const MIGRATION_008: &str = include_str!("migrations/008_common_packages.sql");
+const MIGRATION_009: &str = include_str!("migrations/009_scope_packages.sql");
 /// 当前 schema 版本；以后加迁移就追加常量 + 一条 `if current < N` 分支。
 /// 注意分支要**逐级**跑（不能一次跳到最新版），否则从 v1 升上来会漏掉中间的 ALTER。
-const SCHEMA_VERSION: i32 = 7;
+///
+/// 8 = 008 常用包两列；9 = 009 包索引加 scope（feed / target / kmods）。
+const SCHEMA_VERSION: i32 = 9;
 
 pub async fn open_shared(path: &Path) -> Result<Db, ApiError> {
     if let Some(parent) = path.parent() {
@@ -72,6 +76,8 @@ fn migrate(conn: &Connection) -> Result<(), ApiError> {
         (5, "005_artifact_note.sql", MIGRATION_005),
         (6, "006_settings.sql", MIGRATION_006),
         (7, "007_source.sql", MIGRATION_007),
+        (8, "008_common_packages.sql", MIGRATION_008),
+        (9, "009_scope_packages.sql", MIGRATION_009),
     ] {
         if current < target {
             conn.execute_batch("BEGIN;")
@@ -297,5 +303,92 @@ mod tests {
             .query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='meta_versions'", [], |r| r.get(0))
             .unwrap();
         assert!(v.contains("UNIQUE (source, version_number)") || v.replace(' ', "").contains("UNIQUE(source,version_number)"), "meta_versions 的 UNIQUE 必须带源：{v}");
+    }
+
+    /// 008 的三态落点：两列必须允许 NULL。NULL = 从没设过（取 `.env`），`''` = 明确清空。
+    /// 写成 `NOT NULL DEFAULT ''` 的话这两个状态就压成一个，现象是
+    /// 「在设置页清空了清单，构建页的常用包区还是 .env 里那 58 个」，且没有任何地方能分辨。
+    #[test]
+    fn common_package_columns_are_nullable() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_conn(&conn).unwrap();
+        migrate(&conn).unwrap();
+        for col in ["iwrt_common_packages", "openwrt_common_packages"] {
+            let sql: String = conn
+                .query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='settings'", [], |r| r.get(0))
+                .unwrap();
+            assert!(sql.contains(col), "settings 缺列 {col}：{sql}");
+        }
+        // 只带 id 的一行：两列都必须是 NULL，而不是 ''（'' 会被当成"用户清空过"）
+        conn.execute("INSERT INTO settings(id,builder_mode,updated_at) VALUES(1,'local',?1)", params![now_ts()]).unwrap();
+        for col in ["iwrt_common_packages", "openwrt_common_packages"] {
+            let v: Option<String> = conn
+                .query_row(&format!("SELECT {col} FROM settings WHERE id=1"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, None, "{col} 新行必须是 NULL（从没设过），不是空串");
+        }
+        // '' 必须存得进去（= 明确清空）
+        conn.execute("UPDATE settings SET iwrt_common_packages='' WHERE id=1", []).unwrap();
+        let v: Option<String> = conn
+            .query_row("SELECT iwrt_common_packages FROM settings WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v.as_deref(), Some(""), "空串是有效值，不能被折叠成 NULL");
+    }
+
+    /// 009 的两条钉子：① 旧 feed 行搬成 scope='feed'、target/subtarget 为 ''；
+    /// ② 主键带 subtarget —— ramips 的 mt7620 与 mt7621 **同为 mipsel_24kc**，
+    /// 不带 subtarget 就会后抓的覆盖先抓的（现象：先选 mt7620 再选 mt7621，
+    /// mt7620 的 kmod 全报「不存在」，重抓一次又好了）。
+    #[test]
+    fn v8_database_upgrades_package_scope() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_conn(&conn).unwrap();
+        for sql in [MIGRATION_001, MIGRATION_002, MIGRATION_003, MIGRATION_004, MIGRATION_005, MIGRATION_006, MIGRATION_007, MIGRATION_008] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 8).unwrap();
+        conn.execute(
+            "INSERT INTO meta_packages(source,version,arch,feed,name,version_str) VALUES('immortalwrt','25.12.2','mips_24kc','packages','curl','8.23.0-r1')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0)).unwrap(), SCHEMA_VERSION);
+
+        let row: (String, String, String, String) = conn
+            .query_row(
+                "SELECT scope, feed, target, subtarget FROM meta_packages WHERE name='curl'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("feed".to_string(), "packages".to_string(), String::new(), String::new()), "旧 feed 行必须原样搬成 scope='feed'：{row:?}");
+
+        let pk_sql: String = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='meta_packages'", [], |r| r.get(0))
+            .unwrap();
+        for col in ["scope", "target", "subtarget"] {
+            assert!(pk_sql.contains(col), "meta_packages 主键缺列 {col}：{pk_sql}");
+        }
+        // 同 arch、同版本、同 scope、同名字，只换 subtarget：必须能共存
+        for sub in ["mt7620", "mt7621"] {
+            conn.execute(
+                "INSERT INTO meta_packages(source,version,arch,target,subtarget,scope,feed,name,version_str)
+                 VALUES('immortalwrt','snapshots','mipsel_24kc','ramips',?1,'kmods','','kmod-mt76','1-r1')",
+                params![sub],
+            )
+            .unwrap_or_else(|e| panic!("主键必须带 subtarget，{sub} 插不进：{e}"));
+        }
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM meta_packages WHERE scope='kmods'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2, "mt7620 与 mt7621 的 kmods 索引必须互不覆盖");
+
+        // 建新表的路子必须在失败时也不留下 _new 残表（正常路径跑完就该没有）
+        let leftover: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%_new'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(leftover, 0, "升级后不该残留 *_new 表/索引");
     }
 }

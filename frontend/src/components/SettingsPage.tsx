@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { ArrowLeft, PlugZap, Save } from 'lucide-react'
+import { ArrowLeft, Check, PlugZap, Save } from 'lucide-react'
 
-import type { SettingsResponse, SourceInfo, SourceTestResult, SshTestResult } from '@/api/types'
+import type { CommonPackagesEntry, SettingsResponse, SourceInfo, SourceTestResult, SshTestResult } from '@/api/types'
 import { api, ApiError } from '@/api/client'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -11,12 +11,14 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { useApi } from '@/lib/useApi'
+import { invalidTokens, tokensOf } from '@/lib/common-packages'
 import {
   SSH_TEST_FIX_HINT,
   diffPatch,
   draftErrors,
   draftFromSettings,
   sshTestDraft,
+  type CommonPackagesDraft,
   type SettingsDraft,
 } from '@/lib/settings'
 
@@ -403,6 +405,189 @@ export function SettingsPage({ onExit }: { onExit: () => void }) {
           </div>
         </CardContent>
       </Card>
+
+      {/* ── 卡片 6：常用包清单（两源各一份）── */}
+      <CommonPackagesCard
+        data={data}
+        draft={draft}
+        locked={locked}
+        problemIwrt={fieldIssue('iwrt_common_packages')}
+        problemOwrt={fieldIssue('openwrt_common_packages')}
+        setEntry={(key, e) =>
+          set(key === 'immortalwrt' ? { iwrt_common_packages: e } : { openwrt_common_packages: e })
+        }
+      />
+    </div>
+  )
+}
+
+/**
+ * 常用包清单卡片（plans/feat-common-packages.md §6）。
+ *
+ * 这里要小心的只有一件事：**「清空」和「恢复默认」是两回事**，界面上必须分开，
+ * 因为它们在 PATCH 里是两个不同的值（`""` 与 `null`）。
+ * 弄混的现象很具体：用户在框里删光了包名，本意是"我以后都不要这些包"，
+ * 结果保存成 `null`（= 回到 `.env` 那份），构建页第 4 步又把那 58 个包原样列出来。
+ *
+ * 「恢复默认」只填草稿、不自动保存：点了按钮就直接 PUT 会让"我到底改了什么"
+ * 在同一个动作里发生两次（填默认 + 落库），中途出错时用户分不清清单停在哪一步。
+ */
+function CommonPackagesCard({
+  data,
+  draft,
+  locked,
+  problemIwrt,
+  problemOwrt,
+  setEntry,
+}: {
+  data: SettingsResponse
+  draft: SettingsDraft
+  locked: boolean
+  problemIwrt?: string
+  problemOwrt?: string
+  setEntry: (key: 'immortalwrt' | 'openwrt', e: CommonPackagesDraft) => void
+}) {
+  const entries = data.common_packages
+  if (!entries) {
+    return (
+      <Card data-testid="settings-common-packages-card">
+        <CardHeader>
+          <CardTitle className="text-base">常用包清单</CardTitle>
+          <CardDescription>
+            后端没有回 `common_packages` 字段：这个后端的版本还没有这个功能（或数据库没升级到 v9）。
+            升级后刷新本页就能编辑，其它设置项不受影响。
+          </CardDescription>
+        </CardHeader>
+      </Card>
+    )
+  }
+  return (
+    <Card data-testid="settings-common-packages-card">
+      <CardHeader>
+        <CardTitle className="text-base">常用包清单</CardTitle>
+        <CardDescription>
+          构建页第 4 步「常用包」区显示的就是这两份清单。它是<b>不分版本</b>的全局清单
+          （ImmortalWrt 一份、OpenWrt 一份）：某个版本装不上的包会在构建页第 4 步标出来，
+          而不是在这里按版本各存一份 —— 按版本存的话，光 ImmortalWrt 就要维护几十份清单。
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <p className="text-xs text-muted-foreground">
+          名字用空格或换行分隔。保存时后端会统一<b>转小写、去掉重复、按层排序</b>
+          （<code>luci-*</code> → 其它 → <code>lib*</code> → <code>kmod-*</code>），
+          所以下面显示的顺序可能与输入时不同 —— 这是保存后的规范顺序，不是清单被改坏了。
+          一份清单里 <b>不能有以 <code>-</code> 开头的名字</b>（<code>-dnsmasq</code> 那种"减包"写法只属于构建页第 4 步的
+          「追加或移除」框，混进清单里会让这一行到底是加包还是删包说不清）。
+        </p>
+        <CommonPackagesField
+          entry={entries.immortalwrt}
+          draft={draft.iwrt_common_packages}
+          locked={locked}
+          problem={problemIwrt}
+          inputId="settings-common-iwrt"
+          onChange={(e) => setEntry('immortalwrt', e)}
+        />
+        <CommonPackagesField
+          entry={entries.openwrt}
+          draft={draft.openwrt_common_packages}
+          locked={locked}
+          problem={problemOwrt}
+          inputId="settings-common-owrt"
+          onChange={(e) => setEntry('openwrt', e)}
+        />
+        <Alert>
+          <AlertTitle>想用 <code>.env</code> 改默认清单？</AlertTitle>
+          <AlertDescription className="space-y-1">
+            <p>
+              清单的<b>初始默认值来自 <code>.env</code></b>（<code>{entries.immortalwrt.env_key}</code> 与
+              <code>{entries.openwrt.env_key}</code>）；
+              在本页改过一次之后，库里存的那份就<b>覆盖</b> <code>.env</code>，之后改 <code>.env</code> 不再影响它
+              （要点「恢复默认」才回到 <code>.env</code> 那份）。
+            </p>
+            <p>
+              改 <code>.env</code> 要 <code>docker compose up -d</code> 重启容器才生效，
+              而且 <code>env_file</code> <b>不支持反斜杠续行</b> —— 一份清单必须写在<b>一行</b>里，
+              写成多行会被 compose 拆成好几条无效变量。
+            </p>
+          </AlertDescription>
+        </Alert>
+      </CardContent>
+    </Card>
+  )
+}
+
+/** 一份清单：textarea + 条数 + 来源徽章 + 「恢复默认」。 */
+function CommonPackagesField({
+  entry,
+  draft,
+  locked,
+  problem,
+  inputId,
+  onChange,
+}: {
+  entry: CommonPackagesEntry
+  draft: CommonPackagesDraft
+  locked: boolean
+  problem?: string
+  inputId: string
+  onChange: (e: CommonPackagesDraft) => void
+}) {
+  const draftCount = tokensOf(draft.value).length
+  const bad = invalidTokens(draft.value)
+  // 来源徽章必须三态分开：只比"框里空不空"分不出「用户明确清空」与「.env 本来就没配」，
+  // 前者的正确下一步是"想恢复就点恢复默认"，后者是"去 .env 配一份"。
+  const badge = entry.cleared
+    ? { text: '已清空（构建页不显示任何常用包）', variant: 'destructive' as const }
+    : entry.from === 'db'
+      ? { text: '已自定义（覆盖 .env 默认）', variant: 'secondary' as const }
+      : entry.from === 'env'
+        ? { text: `用的是 ${entry.env_key} 默认`, variant: 'outline' as const }
+        : { text: '清单为空（.env 也没配）', variant: 'destructive' as const }
+  return (
+    <div className="space-y-1">
+      <div className="flex flex-wrap items-center gap-2">
+        <Label htmlFor={inputId}>{entry.label}（{entry.count} 个）</Label>
+        <span className="text-xs text-muted-foreground">草稿 {draftCount} 个</span>
+        <Badge variant={badge.variant} data-testid={`${inputId}-from`}>{badge.text}</Badge>
+        {draft.restore_default && (
+          <Badge variant="outline" data-testid={`${inputId}-restore-pending`}>保存后回到 .env 那份</Badge>
+        )}
+      </div>
+      <textarea
+        id={inputId}
+        data-testid={inputId}
+        className="min-h-24 w-full rounded-md border bg-background px-3 py-2 font-mono text-xs disabled:opacity-50"
+        value={draft.value}
+        disabled={locked}
+        placeholder="curl luci-app-ssr-plus kmod-nft-fullcone …（空格或换行分隔）"
+        onChange={(e) => onChange({ value: e.target.value, restore_default: false })}
+      />
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-auto px-2 py-0.5 text-xs"
+          data-testid={`${inputId}-restore`}
+          disabled={locked || draft.restore_default || !entry.restore_default_available}
+          // 「恢复默认」= PATCH 里发 null（库里回到未设状态），不是把 default 字符串塞进框里：
+          // 发字符串的话，库里存了一份和 .env 内容相同但来源不同的清单，
+          // 之后改 .env 就再也影响不到它，而界面上看不出任何区别。
+          onClick={() => onChange({ value: entry.default, restore_default: true })}
+        >
+          <Check /> 恢复 .env 默认{entry.default_count ? `（${entry.default_count} 个）` : ''}
+        </Button>
+        {!entry.restore_default_available && (
+          <span className="text-xs text-muted-foreground">
+            <code>{entry.env_key}</code> 没配默认清单，「恢复默认」等于清空；要恢复请先在 <code>.env</code> 里配一份并重启容器。
+          </span>
+        )}
+      </div>
+      {problem && <p className="text-xs text-destructive" data-testid={`${inputId}-error`}>{problem}</p>}
+      {!problem && bad.length > 0 && (
+        <p className="text-xs text-destructive" data-testid={`${inputId}-bad-tokens`}>
+          {bad.length} 个名字不合法：{bad.map((b) => `${b.token}（${b.reason}）`).join('；')}
+        </p>
+      )}
     </div>
   )
 }

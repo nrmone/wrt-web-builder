@@ -316,6 +316,9 @@ const ERR_HINTS: Record<string, string> = {
   packages_unresolvable:
     '这不是你的配置问题，也不是网络问题：官方 snapshots 的 target 与 arch 包索引不是同一次构建，机型默认包依赖的库在旧索引里不存在。重跑不会变好，等两侧索引日期追平后原样重跑（怎么确认见 README「官方包索引不一致」）。',
   make_image_failed: 'make image 失败。上面“第一条报错”就是根因，不是下面的 make 记账行。',
+  missing_build_tool:
+    '构建环境缺一个可执行命令（不是你的配置问题）：ImageBuilder 自己的脚本要调它，机器上没有就直接崩。'
+    + '改机型、改「包名」、换网络都不会有用；按下面报错里的「补法」补好环境（本机模式 = 重建镜像，SSH 构建机 = apt 装那条命令）后原样重跑。',
   packages_conflict:
     '这几个包互相冲突（典型：一个第三方归档里同时放了两个都提供同一虚拟包的实现，比如 mihomo-alpha 与 mihomo-meta）。'
     + '它们一起出现在要装的包列表里，apk 无解，重跑不会变好；去那条第三方包的「包名」里只留其中一个（没选中的包仍会留在本地仓库供依赖解析）。',

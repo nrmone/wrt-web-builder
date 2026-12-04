@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
+    "test": "node --test src/lib/*.test.ts",
     "test:unit": "node --test src/lib/*.test.ts"
   },
   "dependencies": {

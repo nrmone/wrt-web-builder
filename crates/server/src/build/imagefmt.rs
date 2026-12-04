@@ -168,6 +168,55 @@ pub fn boot_gating_fields(target: &str) -> Vec<&'static str> {
         .collect()
 }
 
+/// ── 「根文件系统底盘」门 ─────────────────────────────────────────
+/// 上游硬约束（Kconfig 行号见 内部设计记录 04 §9.8）：`GRUB_IMAGES` / `GRUB_EFI_IMAGES`
+/// 除了 `depends on TARGET_x86` 之外，还 `depends on TARGET_ROOTFS_EXT4FS || JFFS2
+/// || SQUASHFS (|| EROFS)`。
+///
+/// 机制：先按 squashfs / ext4 编出 `$(KDIR)/root.<fs>` 这个整盘底盘（块设备文件），
+/// 再由它拼 `combined` / `combined-efi`，再 `qemu-img convert` 成 qcow2/vdi/vmdk/vhdx，
+/// `mkisofs` 也从同一个底盘取引导内容。**这些都不是独立产物**：两档底盘都不勾时，
+/// 引导开关和虚拟盘开关都开着也一个文件都落不下来，而 `make image` 照常退出码 0
+/// （25.12.2 x86-64/generic 真机实测，构建 b20261204-102121-a8717d：产物只剩
+/// `kernel.bin` / `.manifest` / `.bom.cdx.json` / `sha256sums`）。
+///
+/// 能当底盘的两档根文件系统（有 `root.<fs>` 块设备文件）。
+pub const ROOTFS_BASE_FIELDS: [&str; 2] = ["target_rootfs_squashfs", "target_rootfs_ext4fs"];
+
+/// 派生格式：全部从 `root.squashfs` / `root.ext4` 派生，本身不产底盘。
+/// `target_rootfs_targz` **不在这里也不是底盘**（不是遗漏）：`Image/mkfs/targz` 只有
+/// `tar | gzip`（include/image.mk:333-337），产的是 `…-targz-rootfs.tar.gz`，没有块设备文件；
+/// 单独勾它依然合法（loongarch64 官方就有这一档），由产物兜底闸去说破它不是固件。
+pub const DERIVED_FIELDS: [&str; 5] = ["iso_images", "qcow2_images", "vdi_images", "vmdk_images", "vhdx_images"];
+
+/// 至少勾了一档底盘（squashfs 或 ext4）？
+pub fn has_rootfs_base(fmts: &ImageFormats) -> bool {
+    ROOTFS_BASE_FIELDS.iter().any(|f| flag(fmts, f))
+}
+
+/// 本次是否「勾了派生格式或本机型的整盘引导，但一档底盘都没勾」= 必然零产物。
+///
+/// 引导那一路复用 [`boot_gating_fields`]：只数**在本机型真门控产物**的引导开关，
+/// 所以 armsr / 路由器上那两个空操作开关不会单独触发这条规则（拦下来的代价是
+/// 挡住一个本来能出固件的配置）。派生那一路**不按机型放宽**：路由器上 ISO / 虚拟盘
+/// 的勾本来就不产任何文件（`boot_effect` 的 `NotInKconfig`），拦下不会误伤。
+pub fn needs_rootfs_base(fmts: &ImageFormats, target: &str) -> bool {
+    if has_rootfs_base(fmts) {
+        return false;
+    }
+    DERIVED_FIELDS.iter().any(|f| flag(fmts, f))
+        || boot_gating_fields(target).iter().any(|f| flag(fmts, f))
+}
+
+/// 「底盘」错误的固定文案。`spec::check()`（闸 1）与 `pipeline::stages()`（闸 2）共用这一份，
+/// 前端 `lib/imageformats.ts::NEEDS_ROOTFS_MESSAGE` 存一字不差的镜像（与空组文案同一约定）。
+pub const NEEDS_ROOTFS_MESSAGE: &str = "勾了 ISO / qcow2 / vdi / vmdk / vhdx 或整盘引导镜像，就必须至少勾一档根文件系统（squashfs 或 ext4）当底盘：\
+这些文件不是独立产物 —— ImageBuilder 先按 squashfs / ext4 编出 `root.squashfs` / `root.ext4`，再拼 `combined` / `combined-efi` 整盘，\
+再 `qemu-img convert` 成 vmdk / qcow2 / vdi / vhdx。两档都不勾就没有底盘：`make image` 会正常退出 0，\
+但产物目录里只剩 `kernel.bin` 和 manifest，一个能刷、能开的镜像都没有（25.12.2 x86-64/generic 真机实测，见构建 b20261204-102121-a8717d）。\n\
+要 VMware / VirtualBox 虚拟机镜像就勾 ext4（可写根分区，配合下面“根分区大小”）；要 squashfs 那条路就勾 squashfs。\n\
+`rootfs.tar.gz`（targz）不算底盘，它没有块设备文件。";
+
 /// 回读日志里对**引导开关**要补的那句「这个开关在本机型上到底管不管事」。
 ///
 /// 为什么必须补（实测 A 的真实现场）：日志里一句 `CONFIG_GRUB_EFI_IMAGES: 未启用` 在
@@ -1530,6 +1579,61 @@ CONFIG_TARGET_ROOTFS_EXT4FS=n
 
     /// 探测命令必须把 IB 的 host/bin 挂进 PATH（mkisofs/mcopy 常由包自带，
     /// 只探系统 PATH 会误杀）。
+    /// 底盘表的字段名必须都在 `FORMATS` 里（防「前端叫 ext4、表里写错一个字母」的漂移），
+    /// 并且 `targz` **既不在底盘也不在派生**：它是 `tar | gzip`，没有块设备文件（不是底盘），
+    /// 但单独勾它合法（loongarch64 官方就有 `…-targz-rootfs.tar.gz`），不能被这条规则拦。
+    #[test]
+    fn rootfs_base_and_derived_tables_are_inside_formats_and_exclude_targz() {
+        for field in ROOTFS_BASE_FIELDS.into_iter().chain(DERIVED_FIELDS) {
+            assert!(FORMATS.iter().any(|f| f.field == field), "{field} 得先在 FORMATS 里");
+        }
+        assert!(!ROOTFS_BASE_FIELDS.contains(&"target_rootfs_targz"));
+        assert!(!DERIVED_FIELDS.contains(&"target_rootfs_targz"), "targz 不算底盘也不算派生，单独勾合法");
+        // 两表不得重叠：一个字段既当底盘又当派生会让 needs_rootfs_base 永远真
+        for b in ROOTFS_BASE_FIELDS {
+            assert!(!DERIVED_FIELDS.contains(&b), "{b} 不该同时出现在两张表里");
+        }
+        // 格式组里除了这两张表的七个，只剩 targz（十个开关里引导组占两个）
+        let listed = ROOTFS_BASE_FIELDS.len() + DERIVED_FIELDS.len() + 1;
+        assert_eq!(FORMATS.iter().filter(|f| f.group == Group::Rootfs).count(), listed);
+    }
+
+    /// 判定矩阵（2026-12-04 线上那次就是第一行）：
+    /// 「勾了派生格式 / 本机型真门控的引导，但 squashfs 与 ext4 都没勾」= 必然零产物，必须判真。
+    #[test]
+    fn needs_rootfs_base_matrix() {
+        // 现场复刻：x86 只勾 grub_efi + vmdk（partsize 与本规则无关）
+        let broken = ImageFormats {
+            grub_images: false,
+            target_rootfs_squashfs: false,
+            vmdk_images: true,
+            ..Default::default()
+        };
+        assert!(needs_rootfs_base(&broken, "x86"), "本次线上组合必须判真");
+        // 补上 ext4 底盘 → 放行（这是给用户的修法）
+        let fixed = ImageFormats { target_rootfs_ext4fs: true, ..broken.clone() };
+        assert!(!needs_rootfs_base(&fixed, "x86"), "有底盘就该放行");
+        // squashfs 当底盘也算（qcow2 走 squashfs 那条路）
+        let sq = ImageFormats { grub_images: false, qcow2_images: true, target_rootfs_ext4fs: false, ..Default::default() };
+        assert!(!needs_rootfs_base(&sq, "x86"), "squashfs 也是底盘");
+
+        // 派生那一路不按机型放宽：路由器上 ISO / 虚拟盘本来就不产文件，拦下不误伤
+        assert!(needs_rootfs_base(&ImageFormats { grub_images: false, grub_efi_images: false, target_rootfs_squashfs: false, iso_images: true, ..Default::default() }, "ath79"));
+        assert!(needs_rootfs_base(&ImageFormats { grub_images: false, grub_efi_images: false, target_rootfs_squashfs: false, vdi_images: true, ..Default::default() }, "armsr"));
+
+        // 引导那一路只数真门控的开关：armsr / 路由器上两个引导开关是空操作，不单独触发
+        let router_boot_only = ImageFormats { target_rootfs_squashfs: false, target_rootfs_targz: true, ..Default::default() };
+        assert!(!needs_rootfs_base(&router_boot_only, "ath79"), "ath79 只勾 targz + 空操作引导：不该被这条规则拦（交给产物闸兜）");
+        assert!(!needs_rootfs_base(&router_boot_only, "armsr"), "armsr 的 combined-efi 是无条件的，引导开关不门控");
+        // x86 / loongarch64：引导开关真门控，两档底盘都没勾时同样判真
+        assert!(needs_rootfs_base(&router_boot_only, "x86"), "x86 上 EFI/BIOS 真门控 combined/ISO/虚拟盘");
+        assert!(needs_rootfs_base(&router_boot_only, "loongarch64"), "loongarch64 的整盘只有 EFI 那条路");
+
+        // 默认选择（squashfs 底盘）永远不触发
+        assert!(!needs_rootfs_base(&ImageFormats::default(), "x86"));
+        assert!(!needs_rootfs_base(&ImageFormats::default(), "ath79"));
+    }
+
     #[test]
     fn tools_probe_cmd_mirrors_make_path() {
         let f = ImageFormats { iso_images: true, vhdx_images: true, ..Default::default() };

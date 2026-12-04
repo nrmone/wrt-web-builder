@@ -44,6 +44,8 @@ fn env_cfg() -> Option<(Config, SshRunner)> {
         workdir: "/opt/wrtbuilder".into(),
         ib_cache_dir: "/opt/wrtbuilder/ib".into(),
         build_jobs: None,
+        iwrt_common_packages: String::new(),
+        openwrt_common_packages: String::new(),
         ssh: SshConfig {
             host,
             port: std::env::var("IWRT_SSH_PORT")

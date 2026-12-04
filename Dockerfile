@@ -115,6 +115,7 @@ RUN set -eux; \
       tar zstd bzip2 gzip xz-utils cpio unzip \
       make bash patch diffutils gawk which file perl python3 python3-distutils \
       qemu-utils genisoimage mtools \
+      git \
       rsync; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/*
@@ -123,10 +124,20 @@ RUN set -eux; \
 # 这份清单与运行时体检 build/envcheck.rs 的 TOOLS_PROBE 同根：那边查“运行环境不对”，
 # 这边查“镜像里就少了”。不写这一句的后果：依赖漏装只有到第 5、6 阶段才会暴露，
 # 而那时用户已经等了 5–10 分钟，报错（`tar: zstd: Cannot exec`）也看不出是镜像的问题。
+# git 是实测补的（构建 b20261203-213010-1af733，OpenWrt snapshots / airoha-an7583）：
+# ImageBuilder 的 `make image` 在组完镜像后还有一步写 profiles.json，
+# 上游 snapshots 的 `scripts/json_overview_image_info.py` 在那里调 `git rev-parse HEAD`。
+# 它只容忍“这个目录不是 git 仓库”（returncode 非 0），不容忍“机器上没有 git 这个程序”——
+# Python 的 subprocess.run 找不到可执行文件直接抛 FileNotFoundError，脚本崩 → profiles.json
+# 这个 make 目标失败 → 整条 make image 退出码 2。现象是镜像其实已经组完，
+# 却在最后一步只留一段 Python traceback，用户会以为是机型/选包/网络的问题。
+# 装了 git 之后 `git rev-parse HEAD` 在 IB 目录里返回 128，脚本自己吞掉，profiles.json 只少一个
+# git_commit 字段 —— 有命令就行，不需要那个目录是仓库。
 RUN set -eux; \
     for t in curl wget openssl tar zstd bzip2 gzip xz cpio unzip \
              make bash patch diff gawk awk which file perl python3 \
              qemu-img mkisofs mcopy rsync \
+             git \
              sha256sum md5sum find sed grep flock dpkg; do \
       command -v "$t" >/dev/null 2>&1 || { echo "运行镜像缺命令：$t"; exit 1; }; \
     done; \

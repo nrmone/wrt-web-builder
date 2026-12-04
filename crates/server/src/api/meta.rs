@@ -32,7 +32,8 @@ pub fn api_router() -> Router {
         .push(
             Router::with_path("packages")
                 .push(Router::with_path("search").get(search_packages))
-                .push(Router::with_path("index").post(index_packages)),
+                .push(Router::with_path("index").post(index_packages))
+                .push(Router::with_path("common-state").get(common_packages_state)),
         )
         .push(Router::with_path("prefetch").post(prefetch_profiles))
         .push(Router::with_path("meta-status").get(meta_status))
@@ -214,13 +215,20 @@ async fn search_packages(req: &mut Request, res: &mut Response) {
     if let Err(e) = meta.ensure_pkg_index(source, &version, &arch, false).await {
         return crate::app::fail(res, &e);
     }
+    // 机型专属 / kmods 两类索引顺带预热（实测两个请求合计 <1 s，见 plans/feat-common-packages.md 事实表）。
+    // 失败**不报错**：kmod 搜不到只是少一类候选，而 feed 索引已经成功；
+    // 把这两类的失败变成搜索接口的 4xx/5xx，用户会看到「搜索失败」而失去本来能搜的几千个包。
+    let _ = meta.ensure_target_packages(source, &version, &target, &subtarget, false).await;
+    let _ = meta.ensure_kmods_index(source, &version, &target, &subtarget, false).await;
     // 出厂包按源取：同名机型在两边的出厂包差别很大（24.10 ath79/generic 实测 38 vs 29 个），
     // 拿错源的清单会把「其实没装 LuCI」判成正常、把「本来就有」报成重复
     let factory = meta.factory_packages(source, &version, &target, &subtarget).await;
-    route(res, meta.search_packages(source, &version, &arch, &q, limit, &factory).await);
+    route(res, meta.search_packages(source, &version, &arch, &target, &subtarget, &q, limit, &factory).await);
 }
 
-/// 预热包索引：`POST /api/packages/index?version=&arch=`（可选 `force=1`）
+/// 预热包索引：`POST /api/packages/index?version=&arch=`（可选 `force=1`；
+/// 可选 `target` + `subtarget`：两个都给了就顺带抓机型专属与 kmods 两类索引，
+/// 响应里的 `scopes[]` 逐类说明结果）。不带机型坐标时保持旧行为（只抓 feed）。
 #[handler]
 async fn index_packages(req: &mut Request, res: &mut Response) {
     let source = match need_source(req) {
@@ -236,9 +244,184 @@ async fn index_packages(req: &mut Request, res: &mut Response) {
         Err(e) => return crate::app::fail(res, &e),
     };
     let force = matches!(query(req, "force").as_deref(), Some("1") | Some("true"));
-    match app().meta.ensure_pkg_index(source, &version, &arch, force).await {
-        Ok(v) => ok_created(res, &v),
-        Err(e) => crate::app::fail(res, &e),
+    let target = query(req, "target").unwrap_or_default();
+    let subtarget = query(req, "subtarget").unwrap_or_default();
+    // 只给一个不算数：这两类索引的路径就是 targets/<t>/<sub>/…，缺一半只能拼出一个 404 的 URL。
+    let with_scopes = !target.is_empty() && !subtarget.is_empty();
+    let meta = app().meta.clone();
+    let feed_raw = match meta.ensure_pkg_index(source, &version, &arch, force).await {
+        Ok(v) => v,
+        Err(e) => return crate::app::fail(res, &e),
+    };
+    if !with_scopes {
+        // 只传 arch 的旧调用方：响应**原样**是 ensure_pkg_index 的结果（含 feeds[] / failed_feeds[] /
+        // indexed_at）。把它改写成 {scope,status,count} 的话，前端「部分 feed 抓取失败」那句提示
+        // 就永远读不到数据了（现有走查钉过这条文案）。
+        return ok_created(res, &feed_raw);
+    }
+    let mut scopes = vec![json!({
+        "scope": "feed",
+        "status": "ok",
+        "count": feed_raw.get("count").and_then(Value::as_i64).unwrap_or(0),
+        "cached": feed_raw.get("cached").and_then(Value::as_bool).unwrap_or(false),
+    })];
+    // 这两类失败只记进 scopes，不变成整个接口的错误：feed 已经建好了，
+    // 报 5xx 会让前端把"索引已就绪"的提示也吞掉。
+    match meta.ensure_target_packages(source, &version, &target, &subtarget, force).await {
+        Ok(v) => scopes.push(json!({
+            "scope": "target", "status": "ok",
+            "count": v.get("count").and_then(Value::as_i64).unwrap_or(0),
+            "cached": v.get("cached").and_then(Value::as_bool).unwrap_or(false),
+        })),
+        Err(e) => scopes.push(json!({ "scope": "target", "status": "failed", "error": e.message() })),
+    }
+    match meta.ensure_kmods_index(source, &version, &target, &subtarget, force).await {
+        Ok(v) => scopes.push(json!({
+            "scope": "kmods", "status": "ok",
+            "count": v.get("count").and_then(Value::as_i64).unwrap_or(0),
+            "cached": v.get("cached").and_then(Value::as_bool).unwrap_or(false),
+            "kmods_dir": v.get("kmods_dir").cloned().unwrap_or(Value::Null),
+        })),
+        Err(e) => scopes.push(json!({ "scope": "kmods", "status": "failed", "error": e.message() })),
+    }
+    // 在 feed 那份结果上补 scopes：`count` 仍是 feed 的包数（老前端的提示照旧读它），
+    // 三类加起来放 `total`。丢了 feeds[] / failed_feeds[] 的话，"部分 feed 抓取失败"就没法显示。
+    let total: i64 = scopes.iter().filter_map(|s| s.get("count").and_then(Value::as_i64)).sum();
+    let mut out = feed_raw;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("target".to_string(), json!(target));
+        obj.insert("subtarget".to_string(), json!(subtarget));
+        obj.insert("scopes".to_string(), Value::Array(scopes));
+        obj.insert("total".to_string(), json!(total));
+    }
+    ok_created(res, &out);
+}
+
+/// 「可能与出厂包冲突」的经验对（决策 11）。
+///
+/// 注意这**不是**从索引里的 `Provides`/`Conflicts` 来的 —— ImmortalWrt 给工具的
+/// `index.json` 只有「包名 → 版本」，没有依赖字段（docs §二）。这两对来自
+/// docs/常用包清单-ImmortalWrt官方包核实.md §10.5 的实测：官方镜像默认带 `dnsmasq`，
+/// 想换成 `dnsmasq-full` 必须同时减掉 `dnsmasq`，否则两个包抢 53 端口。
+/// 硬编码的代价是多一处要人工维护的表；好处是不会因为上游索引少字段就整块失效。
+fn conflict_counterpart(name: &str) -> Option<&'static str> {
+    match name {
+        "dnsmasq-full" => Some("dnsmasq"),
+        "apk-openssl" => Some("apk-mbedtls"),
+        _ => None,
+    }
+}
+
+/// 「常用包」区每个名字在当前机型下的状态（**只读**：不改 spec、不抓取）。
+///
+/// 状态判定顺序（plans/feat-common-packages.md §5）：
+/// `invalid` → `factory`（已在出厂包）→ 查不到时按"该看哪一类索引"分：
+/// 那一类索引没就绪 → `unverified`（未校验），三类都 ok → `not_in_index` → 否则 `selectable`。
+///
+/// 「已填写」（这个名字已经在 spec.packages 里）**不在这里判**：spec 的当前内容以前端为准，
+/// 后端再判一次会出现"两个地方各自算已选"的并发不一致。
+#[handler]
+async fn common_packages_state(req: &mut Request, res: &mut Response) {
+    let source = match need_source(req) {
+        Ok(s) => s,
+        Err(e) => return crate::app::fail(res, &e),
+    };
+    let (version, target, subtarget) = match (need(req, "version"), need(req, "target"), need(req, "subtarget")) {
+        (Ok(v), Ok(t), Ok(s)) => (v, t, s),
+        (Ok(_), Ok(_), Err(e)) | (Ok(_), Err(e), _) | (Err(e), _, _) => return crate::app::fail(res, &e),
+    };
+    // profile 可选：给了就把该机型专属的 device_packages 也算进出厂包判据（决策 9）
+    let profile = query(req, "profile").unwrap_or_default();
+    let meta = app().meta.clone();
+    let cfg = app().runtime.cfg();
+    let raw = cfg.common_packages(source);
+    // arch 取不到（targets 列表还没刷新过）时**不报错**：整块标「未校验」并说明原因。
+    // 报错的后果是「常用包」区直接空掉，用户分不清"这里没配置"与"暂时判不了"。
+    let (arch, arch_error) = match meta.arch_for(source, &version, &target, &subtarget).await {
+        Ok(a) => (a, None),
+        Err(e) => (String::new(), Some(e.message().to_string())),
+    };
+
+    // 归档一次，顺便兜住"老库里存着非法名字"的情况：保存时已校验过，
+    // 这里再判一次是为了界面能明确指出是哪一行有问题，而不是整块空白。
+    let (names, bad) = crate::pkglist::normalize(raw);
+    let index = match meta.package_index_states(source, &version, &target, &subtarget).await {
+        Ok(v) => v,
+        Err(e) => return crate::app::fail(res, &e),
+    };
+    let factory = meta.factory_packages_for(source, &version, &target, &subtarget, &profile).await;
+    // Ok(None) = 连 arch 级 feed 索引都没有 → 整块「未校验」，一个"不存在"都不能说
+    let missing: Option<Vec<String>> = match meta.packages_exist(source, &version, &arch, &target, &subtarget, &names).await {
+        Ok(Some(m)) => Some(m),
+        Ok(None) => None,
+        Err(e) => return crate::app::fail(res, &e),
+    };
+    let missing_set: std::collections::HashSet<&str> = missing.iter().flatten().map(|s| s.as_str()).collect();
+    let scope_status = |scope: &str| -> &str {
+        index.get(scope).and_then(|v| v.get("status")).and_then(Value::as_str).unwrap_or("missing")
+    };
+
+    let mut items: Vec<Value> = Vec::new();
+    // 先列非法名字（兜底），再按归一化后的顺序列全部
+    for b in &bad {
+        items.push(json!({ "name": b.token, "state": "invalid", "reason": b.message() }));
+    }
+    for n in &names {
+        let conflict = conflict_counterpart(n).filter(|c| factory.iter().any(|f| f == c));
+        let state = if factory.iter().any(|f| f == n) {
+            "factory"
+        } else if missing.is_none() {
+            "unverified"
+        } else if !missing_set.contains(n.as_str()) {
+            "selectable"
+        } else {
+            // 查不到时，要看"这个名字该在哪一类索引里"：
+            // kmod-* 只在内核模块仓库里，autocore* 只在机型专属仓库里，其余看 feed。
+            // 那一类索引没就绪就只能标「未校验」—— 直接说「不存在」是假红。
+            let scope = expected_scope(n);
+            if scope_status(scope) == "ok" && scope_status("feed") == "ok" {
+                "not_in_index"
+            } else {
+                "unverified"
+            }
+        };
+        let mut item = json!({ "name": n, "state": state, "scope": expected_scope(n) });
+        if let Some(c) = conflict {
+            item["conflict"] = json!(c);
+        }
+        items.push(item);
+    }
+    ok_json(
+        res,
+        &json!({
+            "source": source.slug(),
+            "version": version,
+            "target": target,
+            "subtarget": subtarget,
+            "profile": profile,
+            // 生效清单（已归一化，前端只渲染，不再自己判三态）
+            "list": { "value": names.join(" "), "count": names.len(), "empty": names.is_empty() },
+            "index": index,
+            // arch 判不出来时（targets 列表未刷新）给一句人话，界面原样显示
+            "arch_error": arch_error,
+            // 出厂包判据是近似的，界面要按这个字段说明判据来源（决策 9）
+            "factory_basis": if profile.is_empty() { "default_packages" } else { "default_packages+device_packages" },
+            "factory_count": factory.len(),
+            "items": items,
+        }),
+    );
+}
+
+/// 这个名字**应该**在哪一类索引里找（决定"查不到"是「不存在」还是「未校验」）。
+/// `kmod-*` 只存在于 `targets/<t>/<sub>/kmods/`（docs §三.1：31 个 kmod 不在任何 feed 里）；
+/// `autocore` 只在机型专属仓库里，且不是每个机型都编（docs §6.1）。
+fn expected_scope(name: &str) -> &'static str {
+    if name.starts_with("kmod") {
+        "kmods"
+    } else if name.starts_with("autocore") {
+        "target"
+    } else {
+        "feed"
     }
 }
 

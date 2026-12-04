@@ -80,6 +80,18 @@ impl Source {
         }
     }
 
+    /// 该源「常用包」默认清单的环境变量名（plans/feat-common-packages 决策 18）。
+    ///
+    /// **沿用不对称前缀 `IWRT_` / `OWRT_`**，不改成统一前缀：
+    /// 统一前缀看着更整齐，代价是老 `.env` 里的 `IWRT_*` 整套失配 ——
+    /// 现象是换内网镜像的部署突然又去打官方站，而且没有任何报错。
+    pub fn common_packages_env_key(self) -> &'static str {
+        match self {
+            Self::Immortalwrt => "IWRT_COMMON_PACKAGES",
+            Self::Openwrt => "OWRT_COMMON_PACKAGES",
+        }
+    }
+
     /// 代码默认值（**唯一**一份；compose 与 `.env.example` 只写注释、不再抄一份，
     /// 抄了就会漂移：以前 `IWRT_DOWNLOAD_BASE` 的默认值在 compose 和代码里各写了一遍）。
     pub fn default_base(self) -> &'static str {
@@ -121,7 +133,9 @@ impl Source {
 /// 运行期配置。
 ///
 /// **只有这些还来自环境变量**（见 README / .env.example）：
-/// `IWRT_LISTEN`、`IWRT_DATA_DIR`、`IWRT_DOWNLOAD_BASE`、`OWRT_DOWNLOAD_BASE`。
+/// `IWRT_LISTEN`、`IWRT_DATA_DIR`、`IWRT_DOWNLOAD_BASE`、`OWRT_DOWNLOAD_BASE`，
+/// 以及两份常用包默认清单 `IWRT_COMMON_PACKAGES` / `OWRT_COMMON_PACKAGES`
+/// （它们只是**默认值**：用户可以在设置页改，改动存 app.db，见 `settings` 模块的三态说明）。
 /// 其余可调项（并发、缓存上限、保留个数、自动刷新、SSH…）已搬到 Web「设置」页，
 /// 落在 app.db 的 `settings` 表里，由 [`crate::settings::Runtime`] 在启动时读出来覆盖这里的默认值。
 /// 为什么必须能运行期改：`Config` 是启动快照，改库不改内存的话，
@@ -159,6 +173,15 @@ pub struct Config {
     pub repo_cache_max_gb: u64,
     /// 构建在本机跑还是 SSH 到远端跑（现由设置页改）
     pub builder_mode: BuilderMode,
+    /// ImmortalWrt 常用包的**`.env` 默认清单**（已归一化：小写、去重、分层排序）。
+    ///
+    /// 未设或空串就是 `""` —— **代码里没有兜底清单**（决策 3：`.env` 是唯一真源）。
+    /// 忘了在 compose 的 `environment:` 里透传，现象就是设置页「恢复默认」填出空清单，
+    /// 而不是"代码里那 58 个"。
+    /// 设置页保存后，运行期快照里放的是 app.db 的生效值（见 `settings::Runtime`）。
+    pub iwrt_common_packages: String,
+    /// OpenWrt 常用包的 `.env` 默认清单，语义同 [`Config::iwrt_common_packages`]。
+    pub openwrt_common_packages: String,
     /// 构建工作根目录：`builds/<id>/` 放每次构建的临时目录。
     ///
     /// **不再可配**：固定由数据目录派生（`derive_paths()`）。
@@ -243,6 +266,17 @@ pub fn warn_retired_env() {
 }
 
 impl Config {
+    /// 该源当前**生效**的常用包清单（已归一化，空格分隔）。
+    /// 三态（NULL = 取 `.env`、`''` = 明确清空、非空 = 已自定义）在 `settings::overlay` 里
+    /// 就已经合并完了，这里只按源取。不按源取的后果：OpenWrt 页面的「常用包」区
+    /// 显示的是 ImmortalWrt 那 58 个包，用户按它加完包才发现一半装不上。
+    pub fn common_packages(&self, source: Source) -> &str {
+        match source {
+            Source::Immortalwrt => &self.iwrt_common_packages,
+            Source::Openwrt => &self.openwrt_common_packages,
+        }
+    }
+
     pub fn from_env() -> Self {
         let base = normalized_base(Source::Immortalwrt);
         let owrt_base = normalized_base(Source::Openwrt);
@@ -265,6 +299,8 @@ impl Config {
             workdir: String::new(),
             ib_cache_dir: String::new(),
             build_jobs: None,
+            iwrt_common_packages: env_common_packages(Source::Immortalwrt).0,
+            openwrt_common_packages: env_common_packages(Source::Openwrt).0,
             ssh: SshConfig {
                 host: String::new(),
                 // 通用默认端口；以前代码里抄的是现网的 2223，那属于部署细节不该进默认值
@@ -364,6 +400,48 @@ fn normalized_base(source: Source) -> String {
             source.default_base().to_string()
         }
     }
+}
+
+/// 读该源的常用包默认清单（`.env` → 归一化）。**未设或空串 = `""`**（决策 3：没有代码兜底清单）。
+///
+/// 非法 token 的处理与下载基址不同：基址填错整个值都不能用，所以回落默认；
+/// 清单里通常是**一个**名字写坏了（中文逗号连出来的 `curl，htop`、或 `-dnsmasq`），
+/// 把整份清单丢掉太重，所以丢掉那一个 token 并把名字打进启动日志（决策 20）。
+/// `.env` 没有界面，日志是这类问题唯一的出口；不点名的后果是用户对着页面看
+/// 「默认清单少了几个包」，怎么都对不上自己写的那一行。
+///
+/// 为什么不在这里读数据库：这是**默认值**的来源，数据库里的用户覆盖值由
+/// [`crate::settings::Runtime`] 在启动时叠加，两边各管一层，就不会出现
+/// 「设置页保存了、重启又被 `.env` 冲掉」这种双向覆盖。
+fn env_common_packages(source: Source) -> (String, Vec<crate::pkglist::BadToken>) {
+    let key = source.common_packages_env_key();
+    let raw = std::env::var(key).unwrap_or_default();
+    let (names, bad) = crate::pkglist::normalize(&raw);
+    if !bad.is_empty() {
+        tracing::warn!(
+            key,
+            dropped = %bad.iter().map(|b| b.message()).collect::<Vec<_>>().join("；"),
+            kept = names.len(),
+            "常用包默认清单里有非法名字，已丢弃这些（其余照常生效）。设置页里保存同类输入会直接按字段报错",
+        );
+    }
+    if !raw.trim().is_empty() || !names.is_empty() {
+        tracing::info!(
+            key,
+            count = names.len(),
+            "已读取该源的常用包默认清单（改 .env 要重启容器才生效；设置页改则即时生效并覆盖它）",
+        );
+    }
+    (crate::pkglist::join(&names), bad)
+}
+
+/// 设置页「恢复默认」要回显的那份 `.env` 默认清单（现读环境变量）。
+///
+/// 为什么不直接用 `cfg.iwrt_common_packages`：那个字段是**生效值**，
+/// 用户存过 app.db 之后它就是数据库里的值，拿它当默认值会让「恢复默认」变成没反应。
+/// 环境在进程生命周期内不变（改 `.env` 必须重启容器），所以现读是稳定的。
+pub fn common_packages_default(source: Source) -> String {
+    env_common_packages(source).0
 }
 
 /// 返回规范化后的基址（无末尾斜杠），或说明哪里不合法。
@@ -562,5 +640,58 @@ mod tests {
         // 写错要能被 API 层变成字段错误，而不是悄悄吞掉
         assert_eq!(BuilderMode::parse_strict("shh"), None);
         assert_eq!(BuilderMode::parse_strict(""), None);
+    }
+
+    /// 决策 18：默认清单的键沿用不对称前缀 `IWRT_` / `OWRT_`。
+    /// 统一前缀看着整齐，代价是老 `.env` 整套失配（换内网镜像的部署突然又打官方站，还没有报错）。
+    #[test]
+    fn common_packages_env_keys_keep_the_asymmetric_prefix() {
+        assert_eq!(Source::Immortalwrt.common_packages_env_key(), "IWRT_COMMON_PACKAGES");
+        assert_eq!(Source::Openwrt.common_packages_env_key(), "OWRT_COMMON_PACKAGES");
+        // 与下载基址同一套前缀，别一个 IWRT_ 一个 OWRT_ 混着来
+        assert!(Source::Immortalwrt.env_key().starts_with("IWRT_"));
+        assert!(Source::Openwrt.env_key().starts_with("OWRT_"));
+    }
+
+    /// 决策 3：`.env` 是唯一真源，没有代码兜底清单。
+    /// 不钉这条的后果：有人"顺手"加一份 `const DEFAULT_PACKAGES`，
+    /// 现象是忘了在 compose 里透传时页面仍有清单，永远查不到"其实没传进来"。
+    #[test]
+    fn common_packages_default_is_empty_when_env_unset() {
+        let _guard = env_guard();
+        clear_retired_env();
+        std::env::remove_var("IWRT_COMMON_PACKAGES");
+        std::env::remove_var("OWRT_COMMON_PACKAGES");
+        let c = Config::from_env();
+        assert_eq!(c.iwrt_common_packages, "", "未设 = 空清单，不是代码里的某份清单");
+        assert_eq!(c.openwrt_common_packages, "");
+        assert_eq!(common_packages_default(Source::Immortalwrt), "");
+    }
+
+    /// 决策 19：读出来就归一化（小写 + 去重 + 分层排序）。
+    /// 大小写敏感会让清单里的 `Curl` 在索引里查不到 → 被误报成「这个包在当前版本不存在」。
+    #[test]
+    fn common_packages_from_env_are_normalized() {
+        let _guard = env_guard();
+        clear_retired_env();
+        std::env::set_var("IWRT_COMMON_PACKAGES", "Curl curl kmod-crypto-ccm luci-app-ttyd");
+        let c = Config::from_env();
+        assert_eq!(c.iwrt_common_packages, "luci-app-ttyd curl kmod-crypto-ccm");
+        std::env::remove_var("IWRT_COMMON_PACKAGES");
+    }
+
+    /// 决策 20：非法 token 丢弃 + 点名（`.env` 没有界面，日志是唯一出口）。
+    #[test]
+    fn common_packages_bad_tokens_are_reported_not_swallowed() {
+        let _guard = env_guard();
+        let (kept, bad) = env_common_packages(Source::Immortalwrt);
+        assert_eq!(kept, "");
+        assert!(bad.is_empty(), "未设时没有清单，也没有要点名的 token：{bad:?}");
+        std::env::set_var("OWRT_COMMON_PACKAGES", "curl -dnsmasq luci-app-ddns");
+        let (kept, bad) = env_common_packages(Source::Openwrt);
+        assert_eq!(kept, "luci-app-ddns curl", "其余包照常生效，只丢坏的那一个");
+        assert_eq!(bad.len(), 1);
+        assert_eq!(bad[0].token, "-dnsmasq", "点名的必须是原文（去掉 - 才看得出是删包写法）");
+        std::env::remove_var("OWRT_COMMON_PACKAGES");
     }
 }

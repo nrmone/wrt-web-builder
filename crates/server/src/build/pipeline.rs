@@ -186,6 +186,9 @@ pub enum ImageFailure {
     /// 包互斥（典型：一个第三方归档里放了两个都提供同一虚拟包的实现）：重跑必然一样，
     /// 要用户在「包名」里只留一个
     Conflict(ConflictFailure),
+    /// 构建机上缺可执行文件（实测缺 `git`）：跟用户填的配置一点关系没有，
+    /// 要的是补环境。确定性失败 → **不能**走网络抖动重试
+    MissingTool(MissingToolFailure),
     /// 网络抖动：原样重跑一次往往就好
     Transient(String),
     /// 认不出来：把第一条报错原样交给用户
@@ -263,7 +266,98 @@ fn repos_probe_command(repos_file: &str) -> String {
     )
 }
 
+/// 缺可执行文件的结构化结果：命令名 + 命中的那行原文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingToolFailure {
+    /// 缺的命令名（实测那条是 `git`）
+    pub tool: String,
+    /// 命中的那行原文，给用户当"第一条报错"
+    pub line: String,
+}
+
+/// 认出"这台机器上没有某个可执行文件"。只认两种写法：
+/// - Python：`FileNotFoundError: [Errno 2] No such file or directory: 'git'`（实测原文，
+///   构建 `b20261203-213010-1af733`）。`subprocess.run` 找不到程序时**直接抛异常**，
+///   跟 `check=` 无关 —— 上游 snapshots 的 `scripts/json_overview_image_info.py` 只考虑了
+///   "不是 git 仓库"（returncode 非 0），没考虑"没有 git 这个程序"。
+/// - shell：`bash: git: command not found`（`sh: 1: git: command not found` 同理）。
+///
+/// 为什么还要卡名字形状：`No such file or directory` 单独出现太常见，缺一个**数据文件**
+/// （某个 `.ipk`、某个配置路径）也长这样。PATH 上找不到的东西一定是**裸命令名**，
+/// 带 `/` 的是路径 → 那是缺文件，不是缺程序，不能报成"补个命令"。
+pub fn missing_build_tool(lines: &[String]) -> Option<MissingToolFailure> {
+    const PY_MARK: &str = "FileNotFoundError: [Errno 2] No such file or directory: '";
+    const SH_MARK: &str = ": command not found";
+    for l in lines {
+        if let Some(rest) = l.split_once(PY_MARK).map(|x| x.1) {
+            let name = rest.split('\'').next().unwrap_or("");
+            if is_bare_command_name(name) {
+                return Some(MissingToolFailure { tool: name.to_string(), line: l.trim().to_string() });
+            }
+        }
+        if let Some(head) = l.split_once(SH_MARK).map(|x| x.0) {
+            // `bash: git: command not found` → 最后一段冒号之前那个 token 就是命令名
+            let name = head.rsplit(':').next().unwrap_or("").trim();
+            if is_bare_command_name(name) {
+                return Some(MissingToolFailure { tool: name.to_string(), line: l.trim().to_string() });
+            }
+        }
+    }
+    None
+}
+
+/// 裸命令名：只由命令常见字符组成、不含 `/`。
+fn is_bare_command_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains('/')
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+'))
+}
+
+/// 缺可执行文件的结论段。为什么单独写：这类失败**跟用户填的配置无关**（机型、选包、网络都对不上号），
+/// 只给一段 Python traceback 的话，用户会去改一个本来没错的包名，或者怀疑自己选错机型。
+pub fn missing_tool_conclusion(f: &MissingToolFailure, mode: BuilderMode) -> String {
+    let tool = &f.tool;
+    let pkg = envcheck::apt_pkg_for(tool);
+    let fix = if mode == BuilderMode::Local {
+        format!(
+            "这个镜像里没带 `{tool}`：改 Dockerfile 运行层的 apt 清单（加 {pkg}）并重建镜像 —— \
+             那一层末尾有一圈 `command -v` 自检，下次打镜像就会因为漏装直接失败。别在跑着的容器里现补：\
+             这个容器没有 sudo，而且补上的东西一重建就没了"
+        )
+    } else {
+        format!("在这台构建机上执行：sudo apt-get update && sudo apt-get install -y {pkg}")
+    };
+    // 体检清单里现在只有 `git` 这一条会在 make 里被脚本调起的命令；别的命令缺了就是新情况，
+    // 不能假称"体检已经会拦"，那样用户会以为体检不可信。
+    let probe_note = if tool == "git" {
+        "体检（构建前那一步）已经把 `git` 当必需工具，缺它会在下载工具链之前就以 `missing_tool` 停住；\
+         这次却走到了 make，说明用的镜像/构建机跟体检时不是同一台（最常见是镜像还没重建）。\n"
+            .to_string()
+    } else {
+        format!(
+            "体检的探测清单里现在没有 `{tool}`，所以只能在 make 的输出里认出来。\
+             如果这条反复出现，就该把它加进体检清单（`build/envcheck.rs` 的 TOOLS_PROBE）。\n"
+        )
+    };
+    format!(
+        "这是**构建环境缺可执行文件**，不是你填的配置问题：与机型、选包、网络设置都无关，\
+         改「包名」框或换机型都不会有用。\n\
+         缺的命令：{tool}\n\
+         为什么会挂在这里：这个命令是被 ImageBuilder 自己的脚本调起的（snapshots 上是写 profiles.json 的 \
+         `scripts/json_overview_image_info.py` 调 `git rev-parse HEAD`）。Python 找不到可执行文件时直接抛 \
+         `FileNotFoundError`，脚本崩 → 那个 make 目标失败 → 整条 `make image` 退出码非 0。\
+         看到这段时镜像往往已经组完了，只是元数据那一步没走完，所以产物不可信、也没有跑 checksum。\n\
+         补法：{fix}\n\
+         {probe_note}补好环境后原样重跑即可，工具链缓存还在，不会再解压一次。"
+    )
+}
+
+/// 判定顺序：缺可执行文件放在**网络抖动之前**。缺程序是确定性的，
+/// 按"先判抖动再重跑"的老顺序会白跑约 3.5 分钟才得到同一个错（实测那次就是 1796304610 → 1796304822）。
 pub fn classify_image_failure(lines: &[String], requested: &[String]) -> ImageFailure {
+    if let Some(m) = missing_build_tool(lines) {
+        return ImageFailure::MissingTool(m);
+    }
     if let Some(sig) = transient_signal(lines) {
         return ImageFailure::Transient(sig);
     }
@@ -601,7 +695,8 @@ impl Fail {
 /// 需要清理的东西。各阶段边跑边填，收尾时不管成败都清一遍。
 #[derive(Default)]
 struct Cleanup {
-    /// `<IB>/packages` 里本次上传的包与生成的索引
+    /// 本次上传进 `<IB>/packages` 的包与生成的索引 —— 只是**数据**，收尾当「本次上传名单」
+    /// 喂给 `toolchain::purge_shared_ib_state`（它不看官方清单照删，前缀断言锁在 IB 根）
     deployed: Option<repo::Deployed>,
     /// 远端本次构建目录 `<workdir>/builds/<id>`
     build_dir: Option<String>,
@@ -842,6 +937,15 @@ impl BuildJob {
             ),
         )
         .await?;
+        // ── 1b. 「根文件系统底盘」兜底（必须在下载工具链之前）──────────
+        // 勾了 ISO / qcow2 / vdi / vmdk / vhdx 或本机型真门控的整盘引导，但 squashfs / ext4
+        // 一档都没勾 = 没有 `root.<fs>` 底盘，必然零产物而 `make image` 退出码 0
+        // （现场 b20261204-102121-a8717d）。提交校验（`spec::check`）已拦这条，这里兜的是
+        // 绕过前端的入口：老配方 / 老草稿 / 直接 POST `/api/builds`，以及已在队列里的历史 spec
+        // （它们不会重跑 `check()`）。放在这一步是刻意的：下载工具链最贵（实测 47.9 MB，慢线 40 分钟起）。
+        if imagefmt::needs_rootfs_base(&full.image_formats, &plain.target) {
+            return Err(Fail::new(STAGE_ENV, "image_format_needs_rootfs", imagefmt::NEEDS_ROOTFS_MESSAGE));
+        }
         // 官方包索引预检：必须在下载工具链**之前**。那一步最贵（实测 47.9 MB，慢线 40 分钟起），
         // 而两侧索引不同期几乎必挂在最后的装包上 —— 先比两个表头就能避开整轮白跑。
         let fresh = index_fresh::probe(&self.meta, source, &self.cfg, &plain.version, &plain.target, &plain.subtarget).await;
@@ -902,8 +1006,9 @@ impl BuildJob {
         // 躺着上一条构建的第三方包（会被当成包源装进镜像），`build_dir/target-*/root-*` 里
         // 可能躺着半截 rootfs（下一次 make 会在 `rm -rf $(TARGET_DIR)` 上挂在 `Directory not empty`）。
         // 机制与“不得删 linux-*”的理由见 `build::toolchain::purge_shared_ib_state`。
+        // 「本次上传名单」开头传空：这一次放的东西还不存在，这次只按官方清单补上一次的锅。
         cleanup.ib = Some(ib.clone());
-        match toolchain::purge_shared_ib_state(&*self.runner, &ib.dir, &ib.root).await {
+        match toolchain::purge_shared_ib_state(&*self.runner, &ib.dir, &ib.root, &[]).await {
             Ok(p) => {
                 if p.allowlist_missing {
                     bus.warn_line(
@@ -1156,8 +1261,26 @@ impl BuildJob {
         }
         // 官方条目缺产但原因是「用户把对应格式关了」→ 单独标注。
         // 不混进 ib_does_not_produce，也不去抓官方原件：用户明确不要这个格式。
-        for (name, sym) in &plan.disabled {
-            bus.warn_line(STAGE_ARTIFACT, "artifact_disabled_by_choice", format!("{name} 按你的镜像格式选择未生成（{sym} 没勾）—— 预期结果，不是失败"));
+        // 归因只点一个开关会出现「你勾的是 VMDK，看到的却是 EXT4FS」的误导（2026-12-04 现场），
+        // 所以追加整条门链的本次状态；两档底盘都没勾时再补一句根因（门链本身说不出「为什么勾了还不出」）。
+        let no_base = !imagefmt::has_rootfs_base(&full.image_formats);
+        for d in &plan.disabled {
+            let chain = d
+                .chain
+                .iter()
+                .map(|(sym, on)| format!("{} {}", sym, if *on { "已勾" } else { "未勾" }))
+                .collect::<Vec<_>>()
+                .join(" / ");
+            let base_hint = if no_base {
+                " —— 虚拟盘与整盘镜像要有 squashfs 或 ext4 当底盘，两档都没勾时勾了对应开关也不会有文件"
+            } else {
+                ""
+            };
+            bus.warn_line(
+                STAGE_ARTIFACT,
+                "artifact_disabled_by_choice",
+                format!("{name} 按你的镜像格式选择未生成（{sym} 没勾；本次门链：{chain}）—— 预期结果，不是失败{base_hint}", name = d.name, sym = d.symbol),
+            );
         }
         // 官方列未压缩名、IB 实际落盘同名 .gz（armsr 25.12.2 的 ext4 虚拟盘实测这样）。
         // 不点名的话用户会看到「qcow2 没产出」+「多了个 .gz」两条误导并排出现。
@@ -1173,11 +1296,32 @@ impl BuildJob {
             );
         }
         if plan.firmware().is_empty() {
+            // firmware() 只数「官方清单上、且真落盘」的行（artifact::Plan::firmware 的注释），
+            // 到这里的构建是「一个官方条目都没对齐」。把根因按状态分开说破，别让它看着像构建故障：
+            // ① 两档底盘都没勾（第 7 步 squashfs / ext4 全关）——没有 `root.<fs>` 底盘，
+            //    combined / ISO / 虚拟盘全都派生不出来，而 make 退出码 0；
+            // ② 有底盘但官方条目全被归 disabled_by_choice（勾的格式对不上这机型的官方清单，
+            //    例如 ath79 只勾 targz —— 产了 rootfs.tar.gz 也不是固件）；
+            // ③ 官方条目是 IB 根本不产的那类（如只列 initramfs-kernel.bin 的机型）——
+            //    救砖原件在后面回传一步才会附上，但它不含本次任何包与配置，不能救这道闸（内部决策记录 05 决定 2）。
+            let root_cause = if !imagefmt::has_rootfs_base(&full.image_formats) {
+                "\n根因：本次 squashfs 与 ext4 都没勾，没有任何根文件系统底盘 —— \
+                 combined / combined-efi 整盘、ISO、qcow2/vdi/vmdk/vhdx 都是从 root.squashfs / root.ext4 派生的，\
+                 没有底盘时这些开关怎么勾都不产文件（机制见 内部设计记录 04 §9.10）。\n修法：第 7 步勾 squashfs 或 ext4（虚拟盘 / ISO 至少要一档）"
+            } else if !plan.disabled.is_empty() {
+                "\n根因：官方清单上的条目全被你的镜像格式选择归成「按选择未生成」（见上面 artifact_disabled_by_choice 各行）—— \
+                 本次勾的格式对这机型官方清单没有任何一条能落盘（产物区里的文件都标了「官方清单没有此文件」）。\n修法：按上面点名的开关勾回对应格式（多数机型勾 squashfs 就够）"
+            } else if !plan.missing.is_empty() {
+                "\n根因：官方清单上这些条目是 ImageBuilder 根本不产出的那类（如只列 `…-initramfs-kernel.bin` 的机型）—— \
+                 官方原件只在「构建本来就算成功」时作为救砖参考附上（origin=official，里面没有你加的包与配置），不能算本机构建的固件。\n下一步：这个机型用本工具做不出「带你的修改」的固件；换机型，或换到 ImageBuilder 真能产官方条目的格式组合"
+            } else {
+                ""
+            };
             return Err(Fail::new(
                 STAGE_ARTIFACT,
                 "artifact_missing",
                 format!(
-                    "产物目录里没有官方清单上的任何文件。期望：{}；实际只有：{}",
+                    "产物目录里没有官方清单上的任何文件。期望：{}；实际只有：{}{root_cause}",
                     official.iter().map(|o| o.name.as_str()).collect::<Vec<_>>().join("、"),
                     if produced.is_empty() { "（空目录）".to_string() } else { produced.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join("、") }
                 ),
@@ -1282,8 +1426,14 @@ impl BuildJob {
             "image_formats": image_formats_effective,
             "artifacts": plan.rows.iter().filter(|r| r.present).map(|r| json!({"name": r.name, "kind": r.kind, "size": r.size, "sha256": r.sha256, "origin": r.origin})).collect::<Vec<_>>(),
             "missing_official_images": plan.missing,
-            // 按选择未生成的官方条目（name + 责任开关）：历史页与产物区都按它出「按你的选择未生成」
-            "disabled_official_images": plan.disabled.iter().map(|(n, s)| json!({"name": n, "symbol": s})).collect::<Vec<_>>(),
+            // 按选择未生成的官方条目（name + 责任开关 + 门链）：历史页与产物区都按它出「按你的选择未生成」。
+            // `symbol` 保留原样（前端 types.ts / HistoryPanel 依赖）；`gates` 是新增的整条门链本次状态，
+            // 用来把「你勾的是 VMDK、归因却是 EXT4FS」这类误导说全（见 artifact::gate_chain）。
+            "disabled_official_images": plan.disabled.iter().map(|d| json!({
+                "name": d.name,
+                "symbol": d.symbol,
+                "gates": d.chain.iter().map(|(sym, on)| json!({"symbol": sym, "enabled": on})).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
             "extra_image_artifacts": plan.extra_published,
             // 官方名 → 实际压缩名 的配对（present=false 的官方行 note=compressed_variant）
             "compressed_image_variants": plan.compressed.iter().map(|(n, f)| json!({"name": n, "file": f})).collect::<Vec<_>>(),
@@ -1439,6 +1589,23 @@ impl BuildJob {
                     code,
                 ));
             }
+            // 缺可执行文件：确定性的，不重试（重跑必然一样，而且每次都是 3 分钟起）
+            ImageFailure::MissingTool(f) => {
+                bus.error_line(
+                    STAGE_IMAGE,
+                    "missing_build_tool",
+                    format!("构建环境缺可执行文件：{}（与机型/选包/网络无关）", f.tool),
+                );
+                return Err(Fail::new(
+                    STAGE_IMAGE,
+                    "missing_build_tool",
+                    format!(
+                        "make image 失败（退出码 {code}）\n执行的命令：{cmd}\n第一条报错：{}\n{}",
+                        f.line,
+                        missing_tool_conclusion(&f, self.cfg.builder_mode)
+                    ),
+                ));
+            }
             ImageFailure::Transient(sig) => {
                 bus.warn_line(
                     STAGE_IMAGE,
@@ -1521,6 +1688,23 @@ impl BuildJob {
         }
         // 第二次仍失败：这时才按“依赖解不开”报，因为索引若在第二次拉到了，缺包就是真的缺
         match classify_image_failure(&lines2, requested) {
+            // 第一次像抖动、第二次才暴露缺命令的情况（少，但文案不能退化成 make_image_failed）
+            ImageFailure::MissingTool(f) => {
+                bus.error_line(
+                    STAGE_IMAGE,
+                    "missing_build_tool",
+                    format!("构建环境缺可执行文件：{}（与机型/选包/网络无关）", f.tool),
+                );
+                return Err(Fail::new(
+                    STAGE_IMAGE,
+                    "missing_build_tool",
+                    format!(
+                        "make image 失败（退出码 {code2}，已自动重试一次；首次报错：{first}）\n执行的命令：{cmd}\n第一条报错：{}\n{}{probe_tail}",
+                        f.line,
+                        missing_tool_conclusion(&f, self.cfg.builder_mode)
+                    ),
+                ));
+            }
             ImageFailure::Solver(f) => {
                 let note = fresh.and_then(|x| x.conclusion());
                 bus.error_line(STAGE_IMAGE, "packages_unresolvable", format!("依赖解不开（已自动重试一次）：缺 {}", f.missing.join("、")));
@@ -1648,9 +1832,6 @@ impl BuildJob {
 
     async fn cleanup(&self, build_id: &str, cleanup: &mut Cleanup) -> Vec<String> {
         let mut failed = Vec::new();
-        if let Some(d) = cleanup.deployed.take() {
-            failed.extend(d.cleanup(&*self.runner, &self.cfg.workdir).await);
-        }
         if let Some(dir) = cleanup.build_dir.take() {
             if let Err(e) = self.runner.rm_rf(&dir, &self.cfg.workdir).await {
                 failed.push(format!("{dir}：{e}"));
@@ -1658,8 +1839,17 @@ impl BuildJob {
         }
         // 共享 ib/ 缓存不能跟着 `builds/<id>` 一起“整体删掉就干净”——它是跨构建复用的。
         // 收尾再清一次，让下一次开局就是干净的（开头那次是补锅，这次是防锅）。
+        // 「本次上传名单」在这里当参数喂进去：它是唯一不看官方清单也能精确删掉本次上传文件的判据
+        // （老缓存缺 `.iwrt-ib-packages` 时，按清单的那半不敢删任何包，不喂名单就会真残留）。
+        // 前缀断言在 purge 内部锁在 IB 根 —— 以前这里是独立的 `Deployed::cleanup` 拿 workdir 当前缀，
+        // 而文件在 ib_cache（兄弟目录），每次都误报 residue_left，见 内部决策记录 05 决策记录。
+        let uploaded: Vec<String> = cleanup
+            .deployed
+            .take()
+            .map(|d| d.to_purge())
+            .unwrap_or_default();
         if let Some(ib) = cleanup.ib.as_ref() {
-            match toolchain::purge_shared_ib_state(&*self.runner, &ib.dir, &ib.root).await {
+            match toolchain::purge_shared_ib_state(&*self.runner, &ib.dir, &ib.root, &uploaded).await {
                 Ok(p) => {
                     for f in &p.failed {
                         failed.push(f.clone());
@@ -1673,6 +1863,14 @@ impl BuildJob {
                 }
                 Err(e) => failed.push(format!("共享 ImageBuilder 缓存清理：{}", e)),
             }
+        } else if !uploaded.is_empty() {
+            // 理论到不了这一步：deployed 在 IB 就绪之后才可能有（cleanup.ib 先填）。
+            // 真到说明流水线顺序被改坏了 —— 点名报告，别静默把上传的包留在共享缓存里。
+            failed.push(format!(
+                "本次上传的 {} 个第三方包文件没清（收尾拿不到 IB 根）：{}",
+                uploaded.len(),
+                uploaded.join("、")
+            ));
         }
         // 顺手把上次被 SIGKILL 打断留下的 builds/<id> 也扫掉：进程死在半路时收尾不会跑，
         // 那种目录会一直躺在构建机上并让体检每次报警
@@ -2091,6 +2289,103 @@ mod tests {
         let text = conflict_conclusion(&f, &["curl".into()]);
         assert!(text.contains("不全在第三方包名单里"), "{text}");
         assert!(text.contains("从可选包里去掉"), "要给得出下一步：{text}");
+    }
+
+    /// 真机原文（构建 `b20261203-213010-1af733`，OpenWrt snapshots / airoha-an7583 / nokia_xg-040g-mf-ubi）。
+    /// traceback 里被计划文档省略的那几行按 Python 3.11 subprocess 的常见形态补齐，判定只依赖抄得到的行。
+    /// 要钉住三件事：① 认出缺的是 `git`；② 不能被判成网络抖动（否则白跑约 3.5 分钟再重试）；
+    /// ③ 报错要说清"跟用户填的配置无关"并给出补法。
+    fn real_missing_git_log() -> Vec<String> {
+        [
+            "  Image: fit (airohaan7583)",
+            "  Image: itb (airohaan7583): openwrt-airoha-an7583-nokia_xg-040g-mf-ubi-itb.bin",
+            "Traceback (most recent call last):",
+            "  File \"/srv/wrtbuilder/ib/openwrt-snapshots-airoha-an7583/openwrt-imagebuilder-airoha-an7583.Linux-x86_64/scripts/json_overview_image_info.py\", line 95, in <module>",
+            "    git_commit = run(",
+            "  File \"/usr/lib/python3.11/subprocess.py\", line 507, in run",
+            "    with Popen(*popenargs, **kwargs) as process:",
+            "  File \"/usr/lib/python3.11/subprocess.py\", line 1901, in _execute_child",
+            "    raise child_exception_type(errno_num, err_msg, err_filename)",
+            "FileNotFoundError: [Errno 2] No such file or directory: 'git'",
+            "make[2]: *** [Makefile:308: /srv/wrtbuilder/builds/b1/out/profiles.json] Error 1",
+            "make[1]: *** [Makefile:202: _call_image] Error 2",
+            "make: *** [Makefile:382: image] Error 2",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+
+    #[test]
+    fn missing_git_is_named_and_not_retried() {
+        let lines = real_missing_git_log();
+        let f = missing_build_tool(&lines).expect("应当认出缺 git");
+        assert_eq!(f.tool, "git", "只要命令名，不要把整行当名字：{}", f.tool);
+        assert!(f.line.contains("FileNotFoundError"), "原文要带给用户：{}", f.line);
+        // 确定性失败：不能落进网络抖动那条分支（那条会先自证 + 重试两次才报错）
+        match classify_image_failure(&lines, &["luci".into()]) {
+            ImageFailure::MissingTool(m) => assert_eq!(m.tool, "git"),
+            other => panic!("应判成缺可执行文件，实际 {other:?}"),
+        }
+        // 本机模式：容器里没有 sudo，给 apt 命令等于递出去一句 `sudo: command not found`
+        let local = missing_tool_conclusion(&f, BuilderMode::Local);
+        assert!(local.contains("Dockerfile"), "本机模式指向 Dockerfile：{local}");
+        assert!(!local.contains("sudo apt-get install"), "本机模式不给 sudo：{local}");
+        // ssh 模式：给构建机上可直接复制的命令
+        let ssh = missing_tool_conclusion(&f, BuilderMode::Ssh);
+        assert!(ssh.contains("sudo apt-get install -y git"), "ssh 给可复制命令：{ssh}");
+        // 共同点：说清这不是用户配置的问题，否则他会去改一个本来没错的包名
+        for text in [local, ssh] {
+            assert!(text.contains("与机型、选包、网络设置都无关"), "{text}");
+            // git 已在体检清单里，所以要说明"为什么这次还是走到了 make"
+            assert!(text.contains("已经把 `git` 当必需工具"), "{text}");
+        }
+    }
+
+    /// 缺可执行文件排在抖动**之前**。顺序反了的后果很具体：
+    /// 日志里只要还留着一条网络特征，就会先自证 + 重试（每次约 3.5 分钟）才给出同一个错。
+    #[test]
+    fn missing_tool_wins_over_transient_signal() {
+        let mut lines = real_missing_git_log();
+        lines.insert(0, "wget: unable to connect to host: Connection refused".to_string());
+        assert!(transient_signal(&lines).is_some(), "这条日志里确实也有抖动特征");
+        assert!(
+            matches!(classify_image_failure(&lines, &[]), ImageFailure::MissingTool(_)),
+            "缺命令是确定性的，不能按抖动重试"
+        );
+    }
+
+    /// `No such file or directory` 单独出现太常见：缺一个**数据文件**（索引、.ipk）也长这样。
+    /// 名字带 `/` 就不能当命令名 —— 报成"补个命令"会把人引向完全错误的方向。
+    #[test]
+    fn a_missing_data_file_is_not_reported_as_a_missing_command() {
+        for l in [
+            "FileNotFoundError: [Errno 2] No such file or directory: '/srv/ib/x86-64/packages/packages.adb'",
+            "bash: /srv/wrtbuilder/ib/host/bin/mkisofs: command not found",
+            "FileNotFoundError: [Errno 2] No such file or directory: ''",
+        ] {
+            let lines = vec![l.to_string()];
+            assert!(missing_build_tool(&lines).is_none(), "不该报成缺命令：{l}");
+        }
+    }
+
+    /// shell 那支也要认：`sh -c` 里缺命令的形态是 `sh: 1: X: command not found`。
+    /// 拿它当真实风险的例子：路由器机型会在 IB 里编 .dts，撞到的是 `dtc`。
+    #[test]
+    fn shell_command_not_found_is_recognized() {
+        let lines: Vec<String> = [
+            "make[3]: *** [target/linux/airoha/image/Makefile:42: dtb] Error 127",
+            "sh: 1: dtc: command not found",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let f = missing_build_tool(&lines).expect("应当认出缺 dtc");
+        assert_eq!(f.tool, "dtc", "{:?}", f.tool);
+        // 不在体检清单里的命令不能假称"体检已经会拦"，也不能把没替换的占位符丢给用户
+        let text = missing_tool_conclusion(&f, BuilderMode::Ssh);
+        assert!(text.contains("TOOLS_PROBE"), "要说清下一步：{text}");
+        assert!(!text.contains("{tool}") && !text.contains("已经把 `git` 当必需工具"), "{text}");
     }
 
     /// 认不出的失败不要瞎猜，把原文交出去

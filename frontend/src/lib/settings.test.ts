@@ -37,6 +37,33 @@ const SAVED: SettingsResponse = {
     ssh_port: { min: 1, max: 65535, hint: '端口范围' },
     ssh_connect_timeout_secs: { min: 1, max: 300, hint: '超时会误报' },
   },
+  // 两份常用包清单：ImmortalWrt 已经在设置页存过（from=db），OpenWrt 还是 .env 那份
+  common_packages: {
+    immortalwrt: {
+      source: 'immortalwrt',
+      label: 'ImmortalWrt',
+      env_key: 'IWRT_COMMON_PACKAGES',
+      value: 'curl zsh kmod-nft-fullcone',
+      count: 3,
+      default: 'curl zsh',
+      default_count: 2,
+      from: 'db',
+      cleared: false,
+      restore_default_available: true,
+    },
+    openwrt: {
+      source: 'openwrt',
+      label: 'OpenWrt',
+      env_key: 'OWRT_COMMON_PACKAGES',
+      value: 'curl ddns-scripts',
+      count: 2,
+      default: 'curl ddns-scripts',
+      default_count: 2,
+      from: 'env',
+      cleared: false,
+      restore_default_available: true,
+    },
+  },
 }
 
 describe('diffPatch（PATCH 语义）', () => {
@@ -90,6 +117,45 @@ describe('diffPatch（PATCH 语义）', () => {
     d.auto_refresh = false
     assert.deepEqual(diffPatch(SAVED, d), { auto_refresh: false })
   })
+
+  /**
+   * 常用包清单的三态（决策 2/21）。这三条钉的是最容易搞反的地方：
+   * 清空必须发 `""`，恢复默认必须发 `null` —— 弄反的现象是
+   * "用户清空了清单，构建页却又把 .env 那 58 个包显示出来"，界面上看不出任何异常。
+   */
+  it('常用包：没动 → 不发；改了文本 → 发字符串；清空 → 发 ""；恢复默认 → 发 null', () => {
+    const untouched = draftFromSettings(SAVED)
+    assert.ok(!('iwrt_common_packages' in diffPatch(SAVED, untouched)), '没动过的清单绝不进 PATCH')
+    assert.ok(!('openwrt_common_packages' in diffPatch(SAVED, untouched)))
+
+    const edited = draftFromSettings(SAVED)
+    edited.iwrt_common_packages.value = 'curl zsh nano'
+    assert.deepEqual(diffPatch(SAVED, edited), { iwrt_common_packages: 'curl zsh nano' })
+
+    const cleared = draftFromSettings(SAVED)
+    cleared.iwrt_common_packages.value = ''
+    assert.deepEqual(diffPatch(SAVED, cleared), { iwrt_common_packages: '' }, '清空发 ""，发 null 就变成「恢复 .env 默认」')
+
+    const restored = draftFromSettings(SAVED)
+    restored.openwrt_common_packages.restore_default = true
+    assert.deepEqual(diffPatch(SAVED, restored), { openwrt_common_packages: null }, '「恢复默认」发 null（库里回到 NULL），不是把 default 字符串发回去')
+  })
+
+  it('两份清单互不串：只改 OpenWrt 时 ImmortalWrt 不出现在 PATCH 里', () => {
+    const d = draftFromSettings(SAVED)
+    d.openwrt_common_packages.value = 'curl tcpdump'
+    const body = diffPatch(SAVED, d)
+    assert.deepEqual(body, { openwrt_common_packages: 'curl tcpdump' })
+    assert.ok(!('iwrt_common_packages' in body))
+  })
+
+  it('老后端没有 common_packages 字段 → 草稿是空串，PATCH 也不会误发', () => {
+    const noField = { ...SAVED } as Partial<SettingsResponse>
+    delete noField.common_packages
+    const d = draftFromSettings(noField as SettingsResponse)
+    assert.equal(d.iwrt_common_packages.value, '')
+    assert.deepEqual(diffPatch(noField as SettingsResponse, d), {})
+  })
 })
 
 describe('draftErrors（前端预拦，判据仍以后端为准）', () => {
@@ -118,6 +184,24 @@ describe('draftErrors（前端预拦，判据仍以后端为准）', () => {
 
     const local = { ...ssh, builder_mode: 'local' as const }
     assert.deepEqual(draftErrors(local, SAVED.limits), [])
+  })
+
+  it('常用包：非法名字按字段点名（含 -开头与中文逗号），合法清单不报错', () => {
+    const d = draftFromSettings(SAVED)
+    d.iwrt_common_packages.value = 'curl -dnsmasq luci，zsh a/b'
+    const errs = draftErrors(d, SAVED.limits)
+    const e = errs.find((x) => x.field === 'iwrt_common_packages')
+    assert.ok(e, `该报错：${JSON.stringify(errs)}`)
+    // 要点名到具体名字，否则用户对着 58 个名字找不到哪一个错
+    assert.ok(e!.message.includes('-dnsmasq') && e!.message.includes('a/b'), e!.message)
+    assert.ok(e!.message.includes('不能以 - 开头'), e!.message)
+    assert.ok(!errs.some((x) => x.field === 'openwrt_common_packages'), '另一份清单不受影响')
+  })
+
+  it('常用包：空清单是合法值（明确清空），不报错', () => {
+    const d = draftFromSettings(SAVED)
+    d.iwrt_common_packages.value = '   '
+    assert.deepEqual(draftErrors(d, SAVED.limits), [])
   })
 })
 

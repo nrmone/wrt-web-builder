@@ -46,6 +46,8 @@ fn env() -> Option<(Config, SshRunner)> {
         workdir: "/opt/wrtbuilder".into(),
         ib_cache_dir: "/opt/wrtbuilder/ib".into(),
         build_jobs: None,
+        iwrt_common_packages: String::new(),
+        openwrt_common_packages: String::new(),
         ssh: SshConfig {
             host,
             port: std::env::var("IWRT_SSH_PORT")
@@ -274,8 +276,13 @@ async fn symlink_named_ipk_is_never_deployed_and_residue_is_cleaned() {
         deployed.files
     );
 
-    let failed = deployed.cleanup(&runner, &cfg.workdir).await;
-    assert!(failed.is_empty(), "清理失败：{failed:?}");
+    // 收尾清理走统一的 purge（前缀断言锁在 IB 根，见 toolchain::purge_shared_ib_state）；
+    // fake-ib 没有 sidecar 清单 → allowlist_missing，本次名单仍要照删。
+    let p = toolchain::purge_shared_ib_state(&runner, d.ib_root.as_str(), d.ib_root.as_str(), &deployed.to_purge())
+        .await
+        .unwrap();
+    assert!(p.failed.is_empty(), "清理失败：{:?}", p.failed);
+    assert!(p.allowlist_missing, "fake-ib 没有 .iwrt-ib-packages，该报缺清单");
     assert!(
         !runner
             .remote_exists(&format!("{}/{}", d.ib_packages, UCI_IPK))

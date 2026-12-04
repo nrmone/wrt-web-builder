@@ -68,6 +68,8 @@ async fn settings_api_defaults_patching_and_locking() {
         workdir: format!("{}/builder", data_dir.display()),
         ib_cache_dir: format!("{}/ib_cache", data_dir.display()),
         build_jobs: None,
+        iwrt_common_packages: String::new(),
+        openwrt_common_packages: String::new(),
         ssh: SshConfig { host: String::new(), port: 22, user: String::new(), password: String::new(), connect_timeout_secs: 15 },
     };
     let runtime = Arc::new(Runtime::with_cfg(cfg.clone()));

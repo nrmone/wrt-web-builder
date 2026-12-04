@@ -197,6 +197,12 @@ export interface PackageItem {
   name: string
   /** 版本串；24.10 是 ipk 风格、25.12 是 apk 风格，只用于展示 */
   version: string
+  /**
+   * 来自哪一类官方仓库：`feed`（packages/<arch>/）、`target`（targets/<t>/<sub>/packages/）、
+   * `kmods`（targets/<t>/<sub>/kmods/<内核>/）。`kmod-*` 只在 kmods 里，
+   * 老版本后端不回这个字段，所以按可选处理。
+   */
+  scope?: 'feed' | 'target' | 'kmods' | string
 }
 
 export interface PackageSearchResponse {
@@ -225,6 +231,86 @@ export interface PackageIndexResponse {
   /** 抓取失败的 feed，元素是对象不是字符串 */
   failed_feeds?: { feed: string; error?: string }[]
   summary?: { packages: number; feeds: number }[]
+  /**
+   * 请求里带了 `target` + `subtarget` 时才回：三类索引各自的结果。
+   * 只读这里就能分清"feed 建好了但 kmods 挂了"（界面据此只标未校验，不置灰）。
+   */
+  scopes?: PackageScopeResult[]
+  /** 带了 target/subtarget 时才回：三类索引包数之和（`count` 仍只是 feed 的包数） */
+  total?: number
+}
+
+export interface PackageScopeResult {
+  scope: 'feed' | 'target' | 'kmods' | string
+  status: 'ok' | 'failed' | string
+  count: number
+  cached?: boolean
+  error?: string
+  /** kmods 用的是哪个内核目录（snapshots 每次会变，显示出来才知道判据来自哪） */
+  kmods_dir?: string | null
+}
+
+// ---------- 常用包（清单 + 每机型状态） ----------
+/**
+ * 设置页里一份清单的回显（后端 `GET/PUT /api/settings` 的 `common_packages.<source>`）。
+ * 三态在这里分得清清楚楚：`from=env` 从没设过、`from=db` 已自定义、
+ * `cleared=true` 明确清空过。**只比 value 空不空分不出后两种**，
+ * 于是"用户清空了"会被显示成"用的是 .env 默认"。
+ */
+export interface CommonPackagesEntry {
+  source: string
+  label: string
+  /** 该源对应的 .env 键（界面上写出来，改 `.env` 时不用翻文档） */
+  env_key: string
+  /** 当前生效清单（空格分隔，已去重小写排序） */
+  value: string
+  count: number
+  /** `.env` 里那份（「恢复默认」填这个；没配就是空） */
+  default: string
+  default_count: number
+  from: 'env' | 'db' | 'empty'
+  cleared: boolean
+  /** false = `.env` 没配默认，「恢复默认」按了等于清空，按钮要禁用并说明 */
+  restore_default_available: boolean
+}
+
+/** `GET /api/packages/common-state` —— 清单里每个名字在当前机型下的状态。 */
+export interface CommonPackagesStateResponse {
+  source: string
+  version: string
+  target: string
+  subtarget: string
+  profile: string
+  list: { value: string; count: number; empty: boolean }
+  /** 三类索引各自就绪没有：feed 没就绪 → 整块置灰；另两类挂了 → 只标未校验 */
+  index: Record<'feed' | 'target' | 'kmods', CommonPackagesIndexState>
+  /** arch 都取不到（targets 列表还没刷新）时的一句人话，界面原样显示 */
+  arch_error?: string | null
+  /** 出厂包判据来源（近似判据，界面要写出来） */
+  factory_basis: string
+  factory_count: number
+  items: CommonPackagesStateItem[]
+}
+
+export interface CommonPackagesIndexState {
+  status: 'ok' | 'missing' | 'failed' | string
+  count: number
+  /** kmods 那一类会带：用的哪个内核目录 */
+  dir?: string | null
+}
+
+export interface CommonPackagesStateItem {
+  name: string
+  /**
+   * `invalid` 名字非法 / `factory` 已在出厂包 / `not_in_index` 三类索引都 ok 但查不到 /
+   * `unverified` 对应那一类索引没就绪 / `selectable` 可以加。
+   */
+  state: 'invalid' | 'factory' | 'not_in_index' | 'unverified' | 'selectable' | string
+  scope?: 'feed' | 'target' | 'kmods' | string
+  /** 与出厂包里的某个包冲突（硬编码经验对，不是索引里的 Conflicts 字段） */
+  conflict?: string
+  /** 仅 `invalid`：为什么不合法 */
+  reason?: string
 }
 
 // ---------- 构建 spec（配方与构建同构） ----------
@@ -479,8 +565,10 @@ export interface BuildSummary {
   missing_official_images?: string[]
   /** 第 7 步：那次构建**回读 .config 后真正生效**的 10 个开关（字段名同 spec.image_formats） */
   image_formats?: ImageFormatsSpec
-  /** 官方清单里有、但按选择没生成的条目（name + 责任开关） */
-  disabled_official_images?: { name: string; symbol: string }[]
+  /** 官方清单里有、但按选择没生成的条目（name + 责任开关）。
+   *  `gates` 是这条产物在生产线上每道门的本次状态（底盘 → 格式开关 → 引导二级门），
+   *  新增字段：老构建没有，按 undefined 处理；只有 `symbol` 一个归因看着像“勾的被忽略”时用门链说全。 */
+  disabled_official_images?: { name: string; symbol: string; gates?: { symbol: string; enabled: boolean }[] }[]
   /** 本次造出来、官方清单里没有的镜像类文件（已放开下载） */
   extra_image_artifacts?: string[]
   official_reference_artifacts?: string[]
@@ -605,6 +693,11 @@ export interface SettingsResponse {
   limits: Record<string, SettingsLimit>
   /** 两个下载源（只读回显 + 逐源测试连接的入口）；PUT 里带 download_base 会被拒绝 */
   sources?: SourceInfo[]
+  /**
+   * 两份「常用包」清单（ImmortalWrt / OpenWrt 各一份，互不串）。
+   * 后端没升级时可能没有这个字段，所以按可选处理（卡片会显示"后端未提供"而不是崩）。
+   */
+  common_packages?: { immortalwrt: CommonPackagesEntry; openwrt: CommonPackagesEntry }
 }
 
 /** POST /api/settings/ssh-test —— 永不 500，连不上是数据不是故障。 */

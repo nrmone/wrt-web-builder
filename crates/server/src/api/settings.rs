@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 use crate::app::{app, body_json, fail, ok_json};
 use crate::config::{Config, Source};
 use crate::error::{ApiError, Code};
-use crate::settings::{limits_json, SettingsPatch, SshTestDraft};
+use crate::settings::{common_packages_json, limits_json, stored_common_packages, SettingsPatch, SshTestDraft};
 
 pub fn router() -> Router {
     Router::with_path("settings")
@@ -88,35 +88,45 @@ async fn get_settings(res: &mut Response) {
         Ok(v) => v,
         Err(e) => return fail(res, &e),
     };
+    match settings_json(&cfg, locked).await {
+        Ok(v) => ok_json(res, &v),
+        Err(e) => fail(res, &e),
+    }
+}
+
+/// GET 与 PUT **共用**的设置回显（以前两处各写一份 JSON，加字段时很容易只加一处；
+/// 现象是「保存成功后那块设置又变回旧值」—— PUT 的响应把前端刚更新的本地状态冲掉了）。
+pub(crate) async fn settings_json(cfg: &Config, locked: bool) -> Result<Value, ApiError> {
+    // 常用包的三态只能从库里那一列读（生效值分不出 NULL 与 ''）
+    let stored = stored_common_packages(&app().db).await?;
     let pw_set = !cfg.ssh.password.is_empty();
-    ok_json(
-        res,
-        &json!({
-            "builder_mode": cfg.builder_mode.as_str(),
-            "ssh": {
-                "host": cfg.ssh.host,
-                "port": cfg.ssh.port,
-                "user": cfg.ssh.user,
-                // 口令**不回明文**：只回是否已设 + 固定长度掩码（长度都算泄漏）
-                "password_set": pw_set,
-                "password_mask": if pw_set { "••••••••" } else { "" },
-                "connect_timeout_secs": cfg.ssh.connect_timeout_secs,
-            },
-            "ib_max_gb": cfg.ib_max_gb,
-            "repo_cache_max_gb": cfg.repo_cache_max_gb,
-            "keep_build_artifacts": cfg.keep_build_artifacts,
-            "build_jobs": cfg.build_jobs,
-            "auto_refresh": cfg.auto_refresh,
-            "refresh_interval_hours": cfg.refresh_interval_hours,
-            "snapshots_ttl_hours": cfg.snapshots_ttl_hours,
-            // 只读派生路径（页面展示用；PUT 不接受，改了也会被忽略）
-            "workdir": cfg.workdir,
-            "ib_cache_dir": cfg.ib_cache_dir,
-            "sources": sources_json(&cfg),
-            "locked": locked,
-            "limits": limits_json(),
-        }),
-    );
+    Ok(json!({
+        "builder_mode": cfg.builder_mode.as_str(),
+        "ssh": {
+            "host": cfg.ssh.host,
+            "port": cfg.ssh.port,
+            "user": cfg.ssh.user,
+            // 口令**不回明文**：只回是否已设 + 固定长度掩码（长度都算泄漏）
+            "password_set": pw_set,
+            "password_mask": if pw_set { "••••••••" } else { "" },
+            "connect_timeout_secs": cfg.ssh.connect_timeout_secs,
+        },
+        "ib_max_gb": cfg.ib_max_gb,
+        "repo_cache_max_gb": cfg.repo_cache_max_gb,
+        "keep_build_artifacts": cfg.keep_build_artifacts,
+        "build_jobs": cfg.build_jobs,
+        "auto_refresh": cfg.auto_refresh,
+        "refresh_interval_hours": cfg.refresh_interval_hours,
+        "snapshots_ttl_hours": cfg.snapshots_ttl_hours,
+        // 两份常用包清单（value / default / from / cleared / env_key / count）
+        "common_packages": common_packages_json(cfg, stored),
+        // 只读派生路径（页面展示用；PUT 不接受，改了也会被忽略）
+        "workdir": cfg.workdir,
+        "ib_cache_dir": cfg.ib_cache_dir,
+        "sources": sources_json(cfg),
+        "locked": locked,
+        "limits": limits_json(),
+    }))
 }
 
 #[handler]
@@ -165,33 +175,12 @@ async fn put_settings(req: &mut Request, res: &mut Response) {
         // 保存成功后把新快照原样回给前端（与 GET 同形状），省一次重取
         Ok(cfg) => {
             tracing::info!(builder_mode = cfg.builder_mode.as_str(), "设置已保存（下一条构建起生效；体检立刻用新值）");
-            let pw_set = !cfg.ssh.password.is_empty();
-            ok_json(
-                res,
-                &json!({
-                    "builder_mode": cfg.builder_mode.as_str(),
-                    "ssh": {
-                        "host": cfg.ssh.host,
-                        "port": cfg.ssh.port,
-                        "user": cfg.ssh.user,
-                        "password_set": pw_set,
-                        "password_mask": if pw_set { "••••••••" } else { "" },
-                        "connect_timeout_secs": cfg.ssh.connect_timeout_secs,
-                    },
-                    "ib_max_gb": cfg.ib_max_gb,
-                    "repo_cache_max_gb": cfg.repo_cache_max_gb,
-                    "keep_build_artifacts": cfg.keep_build_artifacts,
-                    "build_jobs": cfg.build_jobs,
-                    "auto_refresh": cfg.auto_refresh,
-                    "refresh_interval_hours": cfg.refresh_interval_hours,
-                    "snapshots_ttl_hours": cfg.snapshots_ttl_hours,
-                    "workdir": cfg.workdir,
-                    "ib_cache_dir": cfg.ib_cache_dir,
-                    "sources": sources_json(&cfg),
-                    "locked": false,
-                    "limits": limits_json(),
-                }),
-            );
+            // locked 固定 false：刚才那次 PUT 能通过"有构建在跑"这道闸，
+            // 说明这一刻没有 running 的构建（再查一次反而会让响应里出现自相矛盾的 true）
+            match settings_json(&cfg, false).await {
+                Ok(v) => ok_json(res, &v),
+                Err(e) => fail(res, &e),
+            }
         }
         Err(e) => fail(res, &e),
     }

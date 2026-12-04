@@ -7,6 +7,7 @@
 //! - [`api`]     salvo handler
 //! - [`spec`]    构建配置（配方与构建共用同一结构）
 //! - [`error`]   统一错误 → JSON
+//! - [`pkglist`] 常用包清单的归一化（切分 → 校验 → 小写 → 去重 → 分层排序），纯函数
 //! - [`runner`]  跑命令/传文件的抽象：本机（`local`）与 SSH 远程（`ssh`）两种实现
 //! - [`app`]     进程内共享状态 + JSON 响应辅助
 //! - [`web`]     内嵌的前端静态资源 + SPA fallback（P4）
@@ -18,6 +19,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod meta;
+pub mod pkglist;
 pub mod runner;
 pub mod settings;
 pub mod spec;

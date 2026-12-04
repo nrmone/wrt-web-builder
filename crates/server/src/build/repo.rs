@@ -776,6 +776,9 @@ pub struct RepoDirs {
     pub unpacked: String,
     /// `<IB>/packages` —— 最终放包的地方（IB 会在这里重建索引）
     pub ib_packages: String,
+    /// ImageBuilder 根目录。存下来是为了让 `Deployed` 记住「这些文件是相对哪个根放的」——
+    /// 清理时的前缀断言跟着路径走，以后再挪目录布局（workdir 与 ib_cache 曾是父子、现是兄弟）也不会脱钩。
+    pub ib_root: String,
 }
 
 impl RepoDirs {
@@ -786,6 +789,7 @@ impl RepoDirs {
             unpacked: format!("{root}/unpacked"),
             root,
             ib_packages: format!("{ib_root}/packages"),
+            ib_root: ib_root.trim_end_matches('/').to_string(),
         }
     }
 
@@ -806,8 +810,15 @@ impl RepoDirs {
 }
 
 /// 已经放进 `<IB>/packages/` 的东西，**用完必须清**（`内部决策记录 05`：残留会让下一次构建把别人的包烘进自己固件）。
+///
+/// 它自己不动手删 —— 删除并入 `toolchain::purge_shared_ib_state` 那一次清理（收尾时把
+/// [`Deployed::to_purge`] 作为「本次上传名单」传进去）。以前这里有个逐文件 `rm_rf` 的 `cleanup`，
+/// 前缀由调用方随手传（结果把 workdir 当前缀去删 `ib_cache` 下的文件，每次误报 `residue_left`）；
+/// 前缀守卫统一锁在 purge 的 `ib_root` 里之后，这类脱钩只会发生一次、并且当场进 `failed`。
 #[derive(Debug, Clone, Default)]
 pub struct Deployed {
+    /// 这些文件当初是按哪个 IB 根放进去的（清理断言的参照）
+    pub ib_root: String,
     /// 绝对路径
     pub files: Vec<String>,
     /// IB 自己生成的索引文件（我们上传的包会让它重建，留下的也是我们的痕迹）
@@ -815,15 +826,10 @@ pub struct Deployed {
 }
 
 impl Deployed {
-    /// 删除上传的包与生成的索引。逐个 rm，某个删不掉不影响其余。
-    pub async fn cleanup(&self, runner: &dyn Runner, work_prefix: &str) -> Vec<String> {
-        let mut failed = Vec::new();
-        for f in self.files.iter().chain(self.indexes.iter()) {
-            if let Err(e) = runner.rm_rf(f, work_prefix).await {
-                failed.push(format!("{f}：{e}"));
-            }
-        }
-        failed
+    /// 收尾该删的全部路径（上传的包 + 生成的索引），交给 `toolchain::purge_shared_ib_state`
+    /// 的一次 `rm -f`；越界路径由那边的前缀断言挡下并计入 `failed`，不在这里删。
+    pub fn to_purge(&self) -> Vec<String> {
+        self.files.iter().chain(self.indexes.iter()).cloned().collect()
     }
 }
 
@@ -1327,7 +1333,10 @@ pub async fn deploy(
     d: &RepoDirs,
     files: &[String],
 ) -> Result<Deployed, RepoError> {
-    let mut deployed = Deployed::default();
+    let mut deployed = Deployed {
+        ib_root: d.ib_root.clone(),
+        ..Deployed::default()
+    };
     for f in files {
         let name = f.rsplit('/').next().unwrap_or(f).to_string();
         let dst = format!("{}/{}", d.ib_packages, name);

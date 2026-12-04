@@ -378,6 +378,24 @@ impl BuildSpec {
             );
         }
 
+        // 「根文件系统底盘」门（机制与上游 Kconfig 依赖见 `build::imagefmt` 的底盘一节）：
+        // ISO / qcow2 / vdi / vmdk / vhdx 与本机型的整盘引导都不是独立产物，
+        // squashfs / ext4 一档都不勾时必然零产物，而 `make image` 退出码 0。
+        // 不拦的现场（b20261204-102121-a8717d）：页面「校验通过」、构建报成功，
+        // 产物只有 kernel.bin / manifest / bom / sha256sums —— 跑完 10 分钟才发现没有任何固件。
+        // **不自动替用户补勾**（与无效引导开关只置灰不改 spec 同一做法）：静默改写会出现
+        // “我没动过配方，勾怎么变了”。
+        // field 复用 `image_formats.rootfs`：前端错误挂在「镜像格式」分组下（面板无需改）；
+        // 两条规则在前端按 field 建 Map，同 field 只会显示一条，这里刻意保持互斥的常见形态
+        // （勾了派生格式就不会触发上面的空组）。
+        if crate::build::imagefmt::needs_rootfs_base(f, &self.target) {
+            err(
+                "image_formats.rootfs",
+                "image_format_needs_rootfs",
+                crate::build::imagefmt::NEEDS_ROOTFS_MESSAGE.into(),
+            );
+        }
+
         // 根分区大小（第 7 步的尺寸框）：只对「开覆盖」（Some）校范围，`None` = 不覆盖、不报错。
         // 为什么必须在这里而不只在前端拦（两类实测过的坑）：
         // - 0 / 空：`ptgen: Invalid size in partition 1!` + `make_ext4fs: Need size of filesystem`，
@@ -883,6 +901,66 @@ mod tests {
         s.target = "x86".into();
         s.image_formats.grub_images = false;
         assert!(s.check().is_valid(), "只留 GRUB EFI 应该能提交：{:?}", s.check().errors);
+    }
+
+    /// 「勾了派生格式/真门控引导却没勾 squashfs/ext4 底盘」= 必然零产物，提交时就打回。
+    /// 三条用例钉死（机制见 `build::imagefmt` 底盘一节，现场见构建 b20261204-102121-a8717d）：
+    /// 1. 线上那次原样构造（x86/64/generic + `grub_efi`+`vmdk`，`partsize=512`）→ 必须 error 且 code 正确；
+    /// 2. 同一份补上 `target_rootfs_ext4fs=true` → 0 条（这就是给用户的修法）；
+    /// 3. ath79 只勾 `targz`（引导开关在该机型是空操作、targz 不算派生）→ 0 条，不误伤。
+    #[test]
+    fn derived_format_without_rootfs_base_is_rejected_at_submit() {
+        let mut s = ok_spec();
+        s.target = "x86".into();
+        s.subtarget = "64".into();
+        s.profile_key = "generic".into();
+        s.image_formats = ImageFormats {
+            grub_images: false,
+            grub_efi_images: true,
+            vmdk_images: true,
+            target_rootfs_squashfs: false,
+            target_rootfs_partsizes: Some(512),
+            ..Default::default()
+        };
+        let c = s.check();
+        let hit = c.errors.iter().find(|e| e.code == "image_format_needs_rootfs");
+        let Some(e) = hit else {
+            panic!("vmdk 无底盘必须被打回，实际 errors={:?}", c.errors);
+        };
+        assert_eq!(e.field, "image_formats.rootfs", "错误要挂在「镜像格式」分组下");
+        for frag in ["squashfs", "ext4", "rootfs.tar.gz"] {
+            assert!(e.message.contains(frag), "文案要点名 squashfs/ext4/targz 的边界：{frag}");
+        }
+        // 与 imagefmt::NEEDS_ROOTFS_MESSAGE 一字不差（前端镜像同一条，靠这份常量对齐）
+        assert_eq!(e.message, crate::build::imagefmt::NEEDS_ROOTFS_MESSAGE);
+
+        let mut fixed = s.clone();
+        fixed.image_formats.target_rootfs_ext4fs = true;
+        let c2 = fixed.check();
+        assert!(
+            c2.errors.iter().all(|e| e.code != "image_format_needs_rootfs"),
+            "ext4 底盘补上就该放行：{:?}",
+            c2.errors
+        );
+        assert!(c2.is_valid(), "整份 spec 不该再有别的错：{:?}", c2.errors);
+
+        // ath79 只勾 targz（squashfs/ext4 都关）：该机型引导开关不门控、targz 不是派生格式
+        // → 这条规则不触发；能不能出固件交给产物闸说破（本轮有意不拦这种提交）。
+        let mut targz = ok_spec();
+        targz.image_formats = ImageFormats {
+            grub_images: false,
+            grub_efi_images: false,
+            target_rootfs_squashfs: false,
+            target_rootfs_targz: true,
+            target_rootfs_partsizes: None,
+            ..Default::default()
+        };
+        let c3 = targz.check();
+        assert!(
+            c3.errors.iter().all(|e| e.code != "image_format_needs_rootfs"),
+            "ath79 只勾 targz 不该被底盘门误伤：{:?}",
+            c3.errors
+        );
     }
 
     /// 引导组只在**这个机型的 Makefile 真拿它当门**时判。三条都是源码事实

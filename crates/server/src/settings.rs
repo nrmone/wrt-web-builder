@@ -18,10 +18,11 @@ use std::sync::{Arc, RwLock};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
-use crate::config::{BuilderMode, Config, SshConfig};
+use crate::config::{self, BuilderMode, Config, Source, SshConfig};
 use crate::config::defaults;
 use crate::db::{now_ts, Db};
 use crate::error::{ApiError, Code};
+use crate::pkglist;
 use crate::runner::local::LocalRunner;
 use crate::runner::ssh::SshRunner;
 use crate::runner::Runner;
@@ -106,6 +107,17 @@ pub struct SettingsPatch {
     pub auto_refresh: Option<bool>,
     pub refresh_interval_hours: Option<Option<i64>>,
     pub snapshots_ttl_hours: Option<Option<i64>>,
+    /// 常用包清单（ImmortalWrt）。三态，语义与其它字段**不一样**，别拿 `text()` 解析：
+    /// - 缺字段 = 不改
+    /// - `null` = 写 NULL = 从没设过 / 回到 `.env` 默认（设置页的「恢复默认」）
+    /// - `""`   = 明确清空 = 生效清单为空，**不会**回落到 `.env` 那份
+    ///
+    /// 为什么不能像 `ssh_host` 那样把空串压成 NULL：那会把「用户清空」与「从没设过」
+    /// 压成同一个状态，现象是清空之后构建页仍显示 `.env` 的 58 个包，
+    /// 而且没有任何地方能区分「你清的」和「.env 里就是空的」。
+    pub iwrt_common_packages: Option<Option<String>>,
+    /// 常用包清单（OpenWrt），三态同上。
+    pub openwrt_common_packages: Option<Option<String>>,
 }
 
 impl SettingsPatch {
@@ -136,6 +148,24 @@ impl SettingsPatch {
         let text = |key: &str| -> Option<String> {
             obj.get(key).and_then(|x| x.as_str()).map(|s| s.to_string())
         };
+        // 三态文本：缺字段 / 显式 null / 给值（含空串）三种都要分开，
+        // 且非字符串非 null 要**报错**而不是当没传（否则前端误发数组时，
+        // 你会看到「保存成功」但清单没变）。
+        let text_or_clear = |key: &str| -> Result<Option<Option<String>>, ApiError> {
+            match obj.get(key) {
+                None => Ok(None),
+                Some(Value::Null) => Ok(Some(None)),
+                Some(Value::String(s)) => Ok(Some(Some(s.clone()))),
+                Some(other) => Err(ApiError::bad(format!(
+                    "字段 {key} 需要字符串或 null，收到 {}",
+                    match other {
+                        Value::Number(_) => "数字",
+                        Value::Bool(_) => "布尔",
+                        _ => "其它类型",
+                    }
+                ))),
+            }
+        };
         let flag = |key: &str| -> Option<bool> { obj.get(key).and_then(|x| x.as_bool()) };
 
         Ok(Self {
@@ -152,6 +182,8 @@ impl SettingsPatch {
             auto_refresh: flag("auto_refresh"),
             refresh_interval_hours: num("refresh_interval_hours")?,
             snapshots_ttl_hours: num("snapshots_ttl_hours")?,
+            iwrt_common_packages: text_or_clear("iwrt_common_packages")?,
+            openwrt_common_packages: text_or_clear("openwrt_common_packages")?,
         })
     }
 
@@ -170,6 +202,8 @@ impl SettingsPatch {
             && self.auto_refresh.is_none()
             && self.refresh_interval_hours.is_none()
             && self.snapshots_ttl_hours.is_none()
+            && self.iwrt_common_packages.is_none()
+            && self.openwrt_common_packages.is_none()
     }
 
     /// 对 patch 自身校验（范围、模式拼写）。返回按字段的问题清单，不改动任何东西。
@@ -182,6 +216,19 @@ impl SettingsPatch {
                     "invalid_mode",
                     "只能是 local（构建就在本容器里跑）或 ssh（另一台构建机）",
                 ));
+            }
+        }
+        // 常用包：非法 token **按 field 报错，不静默删**（决策 13）。
+        // 静默删的后果：用户写 `curl，htop`（中文逗号），保存"成功"了，
+        // 构建页少一个按钮、构建时也没这个包，而日志里一个字都没有。
+        // `.env` 那条路相反：那边丢弃 + 启动日志点名（见 config::env_common_packages）。
+        for (field, raw) in [
+            ("iwrt_common_packages", &self.iwrt_common_packages),
+            ("openwrt_common_packages", &self.openwrt_common_packages),
+        ] {
+            let Some(Some(v)) = raw else { continue };
+            for bad in pkglist::normalize(v).1 {
+                out.push(SettingProblem::new(field, "invalid_package_token", bad.message()));
             }
         }
         for (field, v) in [
@@ -252,6 +299,19 @@ fn apply_to(cfg: &mut Config, p: &SettingsPatch) {
     if let Some(v) = p.snapshots_ttl_hours {
         cfg.snapshots_ttl_hours = v.unwrap_or(defaults::SNAPSHOT_TTL_HOURS);
     }
+    // 常用包：给值 → 存归一化结果（小写、去重、分层排序）；
+    // null → 回到 .env 默认（现读环境变量，见 config::common_packages_default）。
+    // 这里能直接 normalize 是因为调用方（Runtime::apply）先跑过 validate，非法 token 到不了这一步。
+    if let Some(Some(v)) = &p.iwrt_common_packages {
+        cfg.iwrt_common_packages = pkglist::join(&pkglist::normalize(v).0);
+    } else if let Some(None) = p.iwrt_common_packages {
+        cfg.iwrt_common_packages = config::common_packages_default(Source::Immortalwrt);
+    }
+    if let Some(Some(v)) = &p.openwrt_common_packages {
+        cfg.openwrt_common_packages = pkglist::join(&pkglist::normalize(v).0);
+    } else if let Some(None) = p.openwrt_common_packages {
+        cfg.openwrt_common_packages = config::common_packages_default(Source::Openwrt);
+    }
     // workdir / ib_cache_dir 永远来自数据目录派生，设置页碰不到它们
     cfg.derive_paths();
 }
@@ -263,7 +323,8 @@ async fn overlay(db: &Db, mut cfg: Config) -> Result<Config, ApiError> {
         g.query_row(
             "SELECT builder_mode, ssh_host, ssh_port, ssh_user, ssh_password, ssh_connect_timeout_secs,
                     ib_max_gb, repo_cache_max_gb, keep_build_artifacts, build_jobs,
-                    auto_refresh, refresh_interval_hours, snapshots_ttl_hours
+                    auto_refresh, refresh_interval_hours, snapshots_ttl_hours,
+                    iwrt_common_packages, openwrt_common_packages
              FROM settings WHERE id=1",
             [],
             |r| {
@@ -281,15 +342,19 @@ async fn overlay(db: &Db, mut cfg: Config) -> Result<Config, ApiError> {
                     r.get::<_, Option<i64>>(10)?,
                     r.get::<_, Option<i64>>(11)?,
                     r.get::<_, Option<i64>>(12)?,
+                    r.get::<_, Option<String>>(13)?,
+                    r.get::<_, Option<String>>(14)?,
                 ))
             },
         )
         .optional()
         .map_err(|e| ApiError::internal(format!("读取设置失败：{e}")))?
     };
-    // 13 列按 SELECT 顺序：mode, host, port, user, password, connect_timeout,
-    //                    ib, repo, keep, jobs, auto_refresh, refresh_hours, ttl
-    let Some((mode, host, port, user, pass, timeout, ib, repo, keep, jobs, auto, hours, ttl)) = row else {
+    // 15 列按 SELECT 顺序：mode, host, port, user, password, connect_timeout,
+    //                    ib, repo, keep, jobs, auto_refresh, refresh_hours, ttl,
+    //                    iwrt_common, owrt_common
+    let Some((mode, host, port, user, pass, timeout, ib, repo, keep, jobs, auto, hours, ttl, iwrt_common, owrt_common)) = row
+    else {
         cfg.derive_paths();
         return Ok(cfg);
     };
@@ -331,6 +396,17 @@ async fn overlay(db: &Db, mut cfg: Config) -> Result<Config, ApiError> {
         None => defaults::AUTO_REFRESH, // 没存过 = 代码默认（开）
         Some(n) => n != 0,
     };
+    // 常用包的三态：**只有非 NULL 才覆盖**。NULL = 从没设过 → 保留 .env 那份；
+    // 空串是有效值（用户明确清空），必须原样覆盖 —— 用 `filter(|s| !s.is_empty())`
+    // 之类的写法就会把「清空」变成「回落 .env 默认」，那是本功能最难的 bug。
+    // 库里存的清单也归一化一遍（决策 4：首次从 .env 取值也重排）：
+    // 不重排的话，旧值在排序规则改动前后会显示成两种顺序，看着像清单被人动过。
+    if let Some(v) = iwrt_common {
+        cfg.iwrt_common_packages = pkglist::join(&pkglist::normalize(&v).0);
+    }
+    if let Some(v) = owrt_common {
+        cfg.openwrt_common_packages = pkglist::join(&pkglist::normalize(&v).0);
+    }
     cfg.derive_paths();
     Ok(cfg)
 }
@@ -453,6 +529,21 @@ async fn persist(db: &Db, patch: &SettingsPatch, merged: &Config) -> Result<(), 
     if let Some(v) = patch.snapshots_ttl_hours {
         push("snapshots_ttl_hours", int_or_null(v));
     }
+    // 常用包：写 merged 里已归一化的值，**空串原样写空串**（不能走 text_or_null，
+    // 那会把「明确清空」写成 NULL = 「从没设过」，构建页就又显示 .env 那份了）。
+    // null → 写 NULL，下一次取值回到 .env。
+    if let Some(v) = &patch.iwrt_common_packages {
+        push("iwrt_common_packages", match v {
+            Some(_) => RV::Text(merged.iwrt_common_packages.clone()),
+            None => RV::Null,
+        });
+    }
+    if let Some(v) = &patch.openwrt_common_packages {
+        push("openwrt_common_packages", match v {
+            Some(_) => RV::Text(merged.openwrt_common_packages.clone()),
+            None => RV::Null,
+        });
+    }
 
     let g = db.lock().await;
     g.execute(
@@ -484,6 +575,66 @@ fn int_or_null(v: Option<i64>) -> rusqlite::types::Value {
         Some(n) => rusqlite::types::Value::Integer(n),
         None => rusqlite::types::Value::Null,
     }
+}
+
+/// 读 settings 行里常用包那两列：**列缺失 / 行不存在 / 列 NULL 都是 `None`**（= 从没设过）。
+///
+/// 为什么要单独读一遍而不是只看 `Config` 里的生效值：生效值把三态压扁成一串名字，
+/// 分不出「NULL（用 .env）」与「`''`（用户明确清空）」—— 界面要显示「已清空」徽章、
+/// 「恢复默认」按钮要不要置灰，都只有库里那一列能回答。
+pub async fn stored_common_packages(db: &Db) -> Result<(Option<String>, Option<String>), ApiError> {
+    let g = db.lock().await;
+    let row = g
+        .query_row(
+            "SELECT iwrt_common_packages, openwrt_common_packages FROM settings WHERE id=1",
+            [],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .map_err(|e| ApiError::internal(format!("读取常用包设置失败：{e}")))?;
+    Ok(row.unwrap_or((None, None)))
+}
+
+/// 单个源的常用包回显（GET / PUT 共用，见 [`common_packages_json`]）。
+fn common_packages_entry(source: Source, effective: &str, stored: Option<&String>) -> Value {
+    let default = config::common_packages_default(source);
+    // 三态：NULL（stored=None）= 用 .env；''（含只有空白）= 明确清空；其余 = 已自定义。
+    let cleared = stored.map(|s| s.trim().is_empty()).unwrap_or(false);
+    let from = match stored {
+        None => "env",
+        Some(s) if s.trim().is_empty() => "empty",
+        Some(_) => "db",
+    };
+    // .env 也没配 → 默认就是空（决策 3），此时 from 说 "env" 等于什么都没说，
+    // 直接标 "empty"，界面文案就是「清单为空，去设置页或用 IWRT_COMMON_PACKAGES 配」。
+    let from = if from == "env" && default.is_empty() { "empty" } else { from };
+    let count = effective.split_whitespace().count();
+    let default_count = default.split_whitespace().count();
+    json!({
+        "source": source.slug(),
+        "label": source.label(),
+        "env_key": source.common_packages_env_key(),
+        "value": effective,
+        "count": count,
+        "default": default,
+        "default_count": default_count,
+        "from": from,
+        // 「已清空」必须显式给：界面只比 value 是否为空分不出「你清的」和「.env 就是空的」
+        "cleared": cleared,
+        // 恢复默认能不能按：.env 没配时默认是空清单，按了等于清空，得说明而不是无声
+        "restore_default_available": default_count > 0,
+    })
+}
+
+/// GET / PUT 共用的 `common_packages` 回显（两处各写一遍一定会漂）。
+///
+/// `value` = 当前生效清单（DB 非 NULL 用 DB，否则用 .env 归一化结果）；
+/// `default` = .env 归一化结果；`from` / `cleared` 来自库里那一列的三态。
+pub fn common_packages_json(cfg: &Config, stored: (Option<String>, Option<String>)) -> Value {
+    json!({
+        "immortalwrt": common_packages_entry(Source::Immortalwrt, &cfg.iwrt_common_packages, stored.0.as_ref()),
+        "openwrt": common_packages_entry(Source::Openwrt, &cfg.openwrt_common_packages, stored.1.as_ref()),
+    })
 }
 
 /// 按当前模式现造执行器（以前这段 match 在 main.rs 里，启动时被烤死：
@@ -742,5 +893,124 @@ mod tests {
         let p = patch_json(json!({ "builder_mode": "shh" }));
         let probs = p.validate();
         assert!(probs.iter().any(|x| x.field == "builder_mode"), "{probs:?}");
+    }
+
+    // ---------------- 常用包清单：三态与归一化（决策 2 / 4 / 13 / 21） ----------------
+
+    /// 读回库里那两列（三态的真相只在库里）。
+    async fn stored(d: &Db) -> (Option<String>, Option<String>) {
+        stored_common_packages(d).await.unwrap()
+    }
+
+    /// 三态在**库**上的落点。这是本功能最容易静默错的地方：
+    /// 把「清空」和「从没设过」压成一个状态，现象就是
+    /// 「设置页清空了，构建页的常用包区还是 .env 里那 58 个」，而且没有任何地方能分辨。
+    #[tokio::test]
+    async fn common_packages_are_tri_state_in_db() {
+        let d = db::open_memory().unwrap();
+        let mut base = Config::from_env();
+        base.iwrt_common_packages = "env-a env-b".into();
+        base.openwrt_common_packages = "owrt-a".into();
+
+        // ① 没有 settings 行 → 原样用 .env（base）
+        let cfg = overlay(&d, base.clone()).await.unwrap();
+        assert_eq!(cfg.iwrt_common_packages, "env-a env-b", "没有 settings 行 = 从没设过 → 取 .env");
+
+        // ② 行在、两列 NULL → 同样是「从没设过」
+        {
+            let g = d.lock().await;
+            g.execute("INSERT INTO settings(id,builder_mode,updated_at) VALUES(1,'local',1)", []).unwrap();
+        }
+        let cfg = overlay(&d, base.clone()).await.unwrap();
+        assert_eq!(cfg.iwrt_common_packages, "env-a env-b", "NULL 列必须等于「从没设过」，不是空清单");
+
+        // ③ '' → 明确清空 = 生效清单为空，**不回落** .env
+        {
+            let g = d.lock().await;
+            g.execute("UPDATE settings SET iwrt_common_packages='' WHERE id=1", []).unwrap();
+        }
+        let cfg = overlay(&d, base.clone()).await.unwrap();
+        assert_eq!(cfg.iwrt_common_packages, "", "'' 被当成「没设过」的话，用户清空后又会看到 .env 那份");
+        assert_eq!(cfg.openwrt_common_packages, "owrt-a", "另一列不受影响");
+
+        // ④ 非空 → 已自定义，并且**重排 + 去重 + 小写**（决策 4：库里存的旧值也重排）
+        {
+            let g = d.lock().await;
+            g.execute("UPDATE settings SET iwrt_common_packages='zsh curl CURL kmod-b luci-x' WHERE id=1", []).unwrap();
+        }
+        let cfg = overlay(&d, base.clone()).await.unwrap();
+        assert_eq!(cfg.iwrt_common_packages, "luci-x curl zsh kmod-b", "层序 luci→其它→lib→kmod，且小写去重");
+    }
+
+    /// PATCH 语义 + 非法 token 按 field 报错（不静默删）+ 清空/恢复默认各自的落点。
+    #[tokio::test]
+    async fn common_packages_patch_normalizes_and_keeps_tri_state() {
+        let d = db::open_memory().unwrap();
+        let r = Runtime::load(&d).await.unwrap();
+        let before = r.cfg().iwrt_common_packages.clone();
+
+        // 非法 token：按 field 报错，**不落库、不换快照**
+        let e = r.apply(&d, &patch_json(json!({ "iwrt_common_packages": "Curl curl a/b" }))).await.unwrap_err();
+        let body = e.to_json();
+        let errs = body["error"]["detail"]["errors"].as_array().unwrap().clone();
+        assert!(errs.iter().any(|x| x["field"] == "iwrt_common_packages" && x["code"] == "invalid_package_token"), "{body}");
+        assert!(errs.iter().any(|x| x["message"].as_str().unwrap_or("").contains("a/b")), "要点名具体哪个名字：{body}");
+        assert_eq!(r.cfg().iwrt_common_packages, before, "校验失败不能改动任何状态");
+        assert_eq!(stored(&d).await, (None, None), "校验失败不能落库");
+
+        // 给值：保存后回显**重排后的结果**（决策 4），库里存的也是重排后的
+        let after = r.apply(&d, &patch_json(json!({ "iwrt_common_packages": "zsh curl CURL" }))).await.unwrap();
+        assert_eq!(after.iwrt_common_packages, "curl zsh");
+        assert_eq!(stored(&d).await.0.as_deref(), Some("curl zsh"));
+
+        // 只提交另一项时这两列不动（PATCH 语义）
+        r.apply(&d, &patch_json(json!({ "keep_build_artifacts": 3 }))).await.unwrap();
+        assert_eq!(stored(&d).await.0.as_deref(), Some("curl zsh"), "没提交的列绝不被动");
+
+        // 空串 = 明确清空：库里存 ''（不是 NULL），生效清单为空
+        let after = r.apply(&d, &patch_json(json!({ "iwrt_common_packages": "" }))).await.unwrap();
+        assert_eq!(after.iwrt_common_packages, "");
+        assert_eq!(stored(&d).await.0.as_deref(), Some(""), "清空必须是 ''，写成 NULL 就变成「从没设过」");
+
+        // null = 恢复默认：库里回到 NULL，生效值回到 .env 那份
+        let after = r.apply(&d, &patch_json(json!({ "iwrt_common_packages": null }))).await.unwrap();
+        assert_eq!(stored(&d).await.0, None, "null 必须写 NULL");
+        assert_eq!(after.iwrt_common_packages, config::common_packages_default(Source::Immortalwrt), "null = 回到 .env 默认");
+    }
+
+    /// 非字符串非 null 的输入在 `from_json` 就要报错。
+    /// 当成「没提交」的话，前端误发数组时用户会看到「保存成功」但清单没变。
+    #[test]
+    fn common_packages_wrong_type_is_rejected_not_ignored() {
+        for bad in [json!({"openwrt_common_packages": 5}), json!({"iwrt_common_packages": ["curl"]}), json!({"iwrt_common_packages": true})] {
+            let e = SettingsPatch::from_json(&bad).unwrap_err();
+            assert!(e.message().contains("需要字符串或 null"), "{bad} → {}", e.message());
+        }
+    }
+
+    /// GET / PUT 共用的回显形状：value / default / from / cleared / env_key。
+    /// 前端那张卡只认这一份，两处各写一定会漂。
+    #[tokio::test]
+    async fn common_packages_json_reports_tri_state_and_default() {
+        let mut cfg = Config::from_env();
+        cfg.iwrt_common_packages = "curl zsh".into();
+
+        // 从没设过（列 NULL）→ from = env / empty（.env 也没配时），cleared = false
+        let j = common_packages_json(&cfg, (None, None));
+        assert_eq!(j["immortalwrt"]["value"], "curl zsh");
+        assert_eq!(j["immortalwrt"]["count"], 2);
+        assert_eq!(j["immortalwrt"]["env_key"], "IWRT_COMMON_PACKAGES");
+        assert_eq!(j["immortalwrt"]["cleared"], false);
+
+        // 明确清空 → cleared = true，且 from = empty（界面据此显示「已清空」而不是「已自定义」）
+        let j = common_packages_json(&cfg, (Some(String::new()), None));
+        assert_eq!(j["immortalwrt"]["cleared"], true);
+        assert_eq!(j["immortalwrt"]["from"], "empty");
+
+        // 已自定义
+        let j = common_packages_json(&cfg, (Some("curl zsh".into()), Some("a".into())));
+        assert_eq!(j["immortalwrt"]["from"], "db");
+        assert_eq!(j["immortalwrt"]["cleared"], false);
+        assert_eq!(j["openwrt"]["from"], "db");
     }
 }
