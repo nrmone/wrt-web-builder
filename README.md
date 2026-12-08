@@ -30,7 +30,7 @@ open http://localhost:8118
 
 `.env` 里没有任何必填项；数据目录与发布端口由 `IWRT_DATA_HOST` / `IWRT_WEB_PORT` 决定（默认是 Unraid 的 appdata 和 8118）。那条 `mkdir -p && chmod 777` 不是可选的，原因见「最容易误判的报错」第一条。
 
-第一次构建的**第一个阶段就是构建环境体检**：出网、CA、架构、磁盘、`zstd`/`make`/`git` 等工具、目录可写性、官方包索引是否同期 —— 不合格直接在日志里报出来，不会下载到一半才失败。只想看一眼：`curl -s localhost:8118/api/env-check | jq .`（永远 200，没通过是 `ok=false`）。
+第一次构建的**第一个阶段就是构建环境体检**：出网、CA、架构、磁盘、`zstd`/`make`/`git` 等工具、目录可写性、官方包索引是否同期 —— 不合格直接在日志里报出来，不会下载到一半才失败。只想看一眼：`curl -s 'localhost:8118/api/env-check?source=immortalwrt' | jq .`（体检没过是 `ok=false`；**`source=` 不能漏**，除了 `/api/health` 这类少数接口，所有 `/api` 都要带它，漏了只会拿到 `invalid_request`，看不到体检结果）。
 
 ## 部署 B：从 Docker Hub 拉取
 
