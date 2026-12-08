@@ -173,6 +173,24 @@ COPY --from=backend /app/target/release/wrt-web-builder /usr/local/bin/wrt-web-b
 ENV IWRT_LISTEN=0.0.0.0:8080 \
     IWRT_DATA_DIR=/data
 
+# 溯源：Hub 上一个 tag 对应哪条 commit，光看 `docker inspect` 就该能答出来。
+# 不加的后果：半年后手上只有 latest，别人报 bug 你说不出这个 latest 是拿哪份源码编的，
+# 只能按 build 时间猜；「这个二进制对应哪份源码」在这种工具上不该靠猜。
+# GIT_REV 由发布脚本传（docker build --build-arg GIT_REV=$(git rev-parse HEAD)）：
+# 部署目录里只有同步过去的源码、没有 .git，宿主机上跑 git rev-parse 会直接报错，
+# 所以 commit 号只能从有仓库的那一侧传进来。
+# 默认 unknown（不是空串也不是 0.2.0 那种占位 sha）：手工 `docker compose up -d --build`
+# 出的镜像会老实标 unknown，而不是编出一个看着像真的、其实对不上的 commit 号。
+# 放在这里而不是更早：LABEL 之后的指令都不产生层，改这两个参数不会作废前面那叠 apt 层缓存。
+ARG GIT_REV=unknown
+ARG IMG_VERSION=0.2.0
+LABEL org.opencontainers.image.title="wrt-web-builder" \
+      org.opencontainers.image.description="Self-hosted web tool to build OpenWrt / ImmortalWrt firmware with ImageBuilder" \
+      org.opencontainers.image.source="https://github.com/nrmone/wrt-web-builder" \
+      org.opencontainers.image.licenses="AGPL-3.0-only" \
+      org.opencontainers.image.version="${IMG_VERSION}" \
+      org.opencontainers.image.revision="${GIT_REV}"
+
 USER wrt
 WORKDIR /data
 

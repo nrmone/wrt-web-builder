@@ -32,15 +32,31 @@ open http://localhost:8118
 
 第一次构建的**第一个阶段就是构建环境体检**：出网、CA、架构、磁盘、`zstd`/`make`/`git` 等工具、目录可写性、官方包索引是否同期 —— 不合格直接在日志里报出来，不会下载到一半才失败。只想看一眼：`curl -s localhost:8118/api/env-check | jq .`（永远 200，没通过是 `ok=false`）。
 
-## 部署 B：从 Docker Hub 拉取（还没发布）
+## 部署 B：从 Docker Hub 拉取
 
-> 占位：镜像还没推上去。发布后这一节会补全 `docker run` 的卷挂载、`user:` 与端口（与 `compose.yaml` 一致）；现在要用请走部署 A。
+镜像：**[`nrmone/wrt-web-builder`](https://hub.docker.com/r/nrmone/wrt-web-builder)**。每次发版同时打 `:<版本>` 与 `:latest`，**部署建议写死版本号**：数据迁移只向前跑、没有自动回滚通道，退版本要先备份数据目录（见「关于这个仓库」）；只写 `latest` 的话，某次推上去的版本不对，你连回退到哪个 tag 都得猜。
 
 ```bash
-docker pull nrmone/wrt-web-builder:0.2.0     # 每次发布同时打 :latest
+mkdir -p /mnt/user/appdata/wrt-web-builder && chmod 777 /mnt/user/appdata/wrt-web-builder
+docker pull nrmone/wrt-web-builder:0.2.0
+docker run -d --name wrt-web-builder --restart unless-stopped \
+  -p 8118:8080 -u 99:100 \
+  -v /mnt/user/appdata/wrt-web-builder:/data \
+  nrmone/wrt-web-builder:0.2.0
+open http://localhost:8118
 ```
 
-镜像只有 **linux/amd64**（官方 ImageBuilder 只有 x86_64）：ARM 的 NAS、树莓派、Apple Silicon 上 pull 下来会 `exec format error`。
+镜像里已经默认 `IWRT_LISTEN=0.0.0.0:8080`、`IWRT_DATA_DIR=/data`（就是上面那个 `-p` 与 `-v` 的对侧），所以 `docker run` 不用再传环境变量：可调项全在页面右上角的「设置」里（存数据目录的 `app.db`）。
+
+三条与 `compose.yaml` 一致的约定：
+
+- `-p 8118:8080`：容器里固定监听 8080，只有宿主端口会变。宿主机上 8118 已被占用（或想沿用旧端口）时换成 `-p 8119:8080`；不换的后果是 `Bind for 0.0.0.0:8118 failed: port is already allocated`。
+- `-u 99:100` 与那条 `chmod 777` 成对：单独改一边，启动就退出、反复重启（原因见「最容易误判的报错」第一条）。不想用 99:100 就去掉 `-u`，回到镜像默认的 1000:100，并把数据目录 `chown -R 1000:100`。
+- 数据目录只能有一个：换机器时要带着 `app.db`（连 `-wal` / `-shm`）一起搬。
+
+用 compose 的话，把 `image:` 换成 `nrmone/wrt-web-builder:0.2.0` 再 `docker compose pull`：compose 不会自动 pull 已存在的 tag，不显式 pull 的后果是升级到一半发现跑的还是旧版。`build:` 段建议留着，哪天 Hub 不可用时还能自己编（就是部署 A）。
+
+镜像只有 **linux/amd64**（官方只发 x86_64 的 ImageBuilder）：ARM 的 NAS、树莓派、Apple Silicon 上 pull 下来会 `exec format error`。想改代码、换运行层依赖、或不信第三方编译结果，就走部署 A。
 
 ## 不用 Docker，直接跑二进制
 
