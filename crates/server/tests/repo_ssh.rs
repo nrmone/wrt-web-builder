@@ -338,7 +338,7 @@ async fn cached_ib_root_is_where_packages_go() {
             .remote_exists(&format!("{}/scripts/ipkg-make-index.sh", ib.root))
             .await
             .unwrap(),
-        "缺 scripts/ipkg-make-index.sh，内部设计记录 04 §4.3 的结论要重新验证"
+        "缺 scripts/ipkg-make-index.sh —— 「索引交给 IB」这个依据不再成立"
     );
     let _ = CollectProgress::default();
 }

@@ -18,11 +18,17 @@
 import { execSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import { BASE, focusShot, openPage, report, shot } from './helpers.mjs'
 
-const REPO = process.env.IWRT_REPO ?? '/workspace/ImmortalWrt-web-builder'
+// 仓库根从脚本自身位置往上推（同 13-settings.mjs），不写死绝对路径。
+// 注意：这条走查按设计要**冷缓存**（restartServerCold 会 rm -rf <REPO>/data/ib_cache），
+// 默认值跟上改名之后，不带 IWRT_REPO 直接跑就是清本仓的工具链缓存 —— 这是它本来的意图。
+const here = dirname(fileURLToPath(import.meta.url))
+const REPO = process.env.IWRT_REPO ?? resolve(here, '../..')
 const SERVER_CMD = process.env.IWRT_SERVER_CMD ?? './target/debug/wrt-web-builder'
 const API = process.env.E2E_API ?? 'http://127.0.0.1:8080'
 const SERVER_LOG = '/tmp/iwrt-server-e2e11.log'

@@ -1307,7 +1307,7 @@ impl BuildJob {
             let root_cause = if !imagefmt::has_rootfs_base(&full.image_formats) {
                 "\n根因：本次 squashfs 与 ext4 都没勾，没有任何根文件系统底盘 —— \
                  combined / combined-efi 整盘、ISO、qcow2/vdi/vmdk/vhdx 都是从 root.squashfs / root.ext4 派生的，\
-                 没有底盘时这些开关怎么勾都不产文件（机制见 内部设计记录 04 §9.10）。\n修法：第 7 步勾 squashfs 或 ext4（虚拟盘 / ISO 至少要一档）"
+                 没有底盘时这些开关怎么勾都不产文件。\n修法：第 7 步勾 squashfs 或 ext4（虚拟盘 / ISO 至少要一档）"
             } else if !plan.disabled.is_empty() {
                 "\n根因：官方清单上的条目全被你的镜像格式选择归成「按选择未生成」（见上面 artifact_disabled_by_choice 各行）—— \
                  本次勾的格式对这机型官方清单没有任何一条能落盘（产物区里的文件都标了「官方清单没有此文件」）。\n修法：按上面点名的开关勾回对应格式（多数机型勾 squashfs 就够）"
@@ -1946,7 +1946,7 @@ fn ssh_code(k: crate::runner::RunErrorKind) -> &'static str {
 /// 让 wget 自己在原地重试（几秒）比整条流水线重跑一次（几分钟）便宜太多，
 /// 所以这里给它 5 次机会、每次 25 s 超时、失败间隔 10 s。
 /// 配置文件放在构建目录而不是 `~/.wgetrc`：不碰构建机的用户环境，删构建目录就一起没了。
-pub const WGETRC_CONTENT: &str = "# 由 wrt-web-builder 生成，见 内部设计记录 04\ntries = 5\ntimeout = 25\nwaitretry = 10\ndns_timeout = 20\nretry_connrefused = on\n";
+pub const WGETRC_CONTENT: &str = "# 由 wrt-web-builder 生成\ntries = 5\ntimeout = 25\nwaitretry = 10\ndns_timeout = 20\nretry_connrefused = on\n";
 
 /// `make image` 实际要装的额外包 = 用户填的可选包 + 从第三方包文件里读出来的包名。
 ///

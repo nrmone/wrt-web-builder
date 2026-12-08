@@ -184,3 +184,63 @@ async fn missing_directory_is_marked_not_failed() {
     assert!(!p.exists());
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+/// 造一条指定**源**的成功构建记录（`seed()` 不写 source，走的是库默认值 immortalwrt）。
+async fn seed_src(db: &db::Db, cfg: &Config, id: &str, source: &str, created_at: i64) {
+    let dir = artifact::local_dir(cfg, id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{id}-sysupgrade.bin")), vec![7u8; 4096]).unwrap();
+    let g = db.lock().await;
+    g.execute(
+        "INSERT INTO builds (id, source, created_at, started_at, finished_at, status, version, target, subtarget, profile_key, spec_json, queue_pos, artifacts_kept, summary)
+         VALUES (?1,?2,?3,?3,?3,'succeeded','24.10.7','ath79','generic','8dev_carambola2','{}',?3,1,'{}')",
+        rusqlite::params![id, source, created_at],
+    )
+    .unwrap();
+    g.execute(
+        "INSERT INTO artifacts (build_id,name,kind,filesystem,size,sha256,path,present) VALUES (?1,?2,'sysupgrade','squashfs',4096,'aa',?3,1)",
+        rusqlite::params![id, format!("{id}-sysupgrade.bin"), format!("{}/out", dir.display())],
+    )
+    .unwrap();
+}
+
+/// **保留名额按源各算一份**：在 OpenWrt 页连着构建 N 次，不能把 ImmortalWrt 页的产物删光。
+///
+/// 这条是事故回归：两源合着数的时候，用户在 ImmortalWrt 页只会看到
+/// 一堆"产物已清理"，而他在 OpenWrt 页的操作看起来完全正常 —— 最难往
+/// "是保留策略干的"上想。所以这里不只断言数量，还断言**另一源的目录还在**。
+#[tokio::test]
+async fn keep_quota_is_per_source() {
+    let base = std::env::temp_dir().join(format!("iwrt-retention-src-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let c = cfg(&base, 1);
+    let d = db::open_memory().unwrap();
+
+    // ImmortalWrt 两条、OpenWrt 三条，keep=1 → 每源各留最新一个
+    seed_src(&d, &c, "iw-old", "immortalwrt", 1_700_000_001).await;
+    seed_src(&d, &c, "iw-new", "immortalwrt", 1_700_000_002).await;
+    seed_src(&d, &c, "ow-old", "openwrt", 1_700_000_003).await;
+    seed_src(&d, &c, "ow-mid", "openwrt", 1_700_000_004).await;
+    seed_src(&d, &c, "ow-new", "openwrt", 1_700_000_005).await;
+
+    let r = retention::prune_local(&c, &d, 1).await.unwrap();
+    // 被删的是两源各自较老的那些，与"全库 newest-1"的结果不同
+    let mut deleted = r.deleted.clone();
+    deleted.sort();
+    assert_eq!(deleted, vec!["iw-old", "ow-mid", "ow-old"], "{r:?}");
+    assert!(r.failed.is_empty(), "{r:?}");
+
+    // 每源最新的产物目录都还在（这就是事故的那一半：另一页的固件被误删）
+    for id in ["iw-new", "ow-new"] {
+        assert!(artifact::local_dir(&c, id).exists(), "{id} 的产物被误删了");
+        assert!(kept(&d, id).await, "{id} 应保持 artifacts_kept=1");
+    }
+    // 记录与日志一律不动（保留策略只删文件）
+    for id in ["iw-old", "ow-old", "ow-mid"] {
+        let n: i64 = d.lock().await.query_row("SELECT COUNT(*) FROM builds WHERE id=?1", rusqlite::params![id], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "{id} 的构建记录不该被删");
+        assert!(!kept(&d, id).await, "{id} 应标成 artifacts_kept=0");
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}

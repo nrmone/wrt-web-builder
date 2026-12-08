@@ -193,7 +193,7 @@ pub struct Config {
     /// `make image -j<N>` 的 N。`None` = 跑 `nproc`。
     /// 容器加了 CPU/内存限制时要把这个压下来：默认读的宿主机核数。（现由设置页改）
     pub build_jobs: Option<usize>,
-    /// SSH 连接参数（现由设置页改，口令明文存 app.db —— README §五/§七）
+    /// SSH 连接参数（现由设置页改，口令明文存 app.db —— 见 README「构建在哪跑」）
     pub ssh: SshConfig,
 }
 
@@ -442,6 +442,51 @@ fn env_common_packages(source: Source) -> (String, Vec<crate::pkglist::BadToken>
 /// 环境在进程生命周期内不变（改 `.env` 必须重启容器），所以现读是稳定的。
 pub fn common_packages_default(source: Source) -> String {
     env_common_packages(source).0
+}
+
+/// 包名中文显示数据源（上游 `nrmone/wrt-packages-i18n`）基址的环境变量键。
+/// 沿用 `IWRT_` 前缀，但它是**全局一份**（不分源）：上游按包名索引，
+/// 同名包在 ImmortalWrt / OpenWrt 两边语义相同，没必要也不应该分源存。
+pub const PKG_I18N_BASE_ENV_KEY: &str = "IWRT_PKG_I18N_BASE";
+
+/// 包名中文显示数据源的代码默认值（jsDelivr CDN 上的 gh 仓库）。**唯一一份**：
+/// compose 与 `.env.example` 只写注释、不抄值（抄了就会漂移，同 [`Source::default_base`] 的理由）。
+/// 大陆访问不稳时可在 `.env` 换镜像（如 `https://gcore.jsdelivr.net/gh/nrmone/wrt-packages-i18n`），
+/// 用 `curl -I <base>@latest/SCHEMA_VERSION` 验证可达；详见 README「包名中文名」。
+pub const PKG_I18N_BASE_DEFAULT: &str = "https://cdn.jsdelivr.net/gh/nrmone/wrt-packages-i18n";
+
+/// 包名中文显示数据源本次运行实际生效的基址（无末尾斜杠）。
+/// 读 [`PKG_I18N_BASE_ENV_KEY`]，未设 / 空 / 不合法都回落 [`PKG_I18N_BASE_DEFAULT`]。
+///
+/// 比 [`validate_base`] 多一条：**不能含 `@`**。抓取端把下载地址拼成 `<base>@<tag>/data/packages.tsv`，
+/// base 自己带 `@` 会拼出 `…@v1@2026.12.6/…` 这种谁也看不懂的 URL。
+/// 不合法时打 error 并回落默认 —— 与下载基址同一口径：填错地址不该让服务起不来，
+/// 但必须点名（日志是唯一出口，页面状态卡也会显示 `last_error`）。
+pub fn pkg_i18n_base() -> String {
+    let raw = env_str(PKG_I18N_BASE_ENV_KEY, PKG_I18N_BASE_DEFAULT);
+    if raw.contains('@') {
+        tracing::error!(
+            key = PKG_I18N_BASE_ENV_KEY,
+            value = %raw,
+            reason = "基址不能带 @（版本标签会以 base@tag 拼接）",
+            fallback = PKG_I18N_BASE_DEFAULT,
+            "包名中文显示数据源地址不合法，已改用默认值",
+        );
+        return PKG_I18N_BASE_DEFAULT.to_string();
+    }
+    match validate_base(&raw) {
+        Ok(base) => base,
+        Err(why) => {
+            tracing::error!(
+                key = PKG_I18N_BASE_ENV_KEY,
+                value = %raw,
+                reason = %why,
+                fallback = PKG_I18N_BASE_DEFAULT,
+                "包名中文显示数据源地址不合法，已改用默认值",
+            );
+            PKG_I18N_BASE_DEFAULT.to_string()
+        }
+    }
 }
 
 /// 返回规范化后的基址（无末尾斜杠），或说明哪里不合法。
@@ -693,5 +738,28 @@ mod tests {
         assert_eq!(bad.len(), 1);
         assert_eq!(bad[0].token, "-dnsmasq", "点名的必须是原文（去掉 - 才看得出是删包写法）");
         std::env::remove_var("OWRT_COMMON_PACKAGES");
+    }
+
+    /// 包名中文显示数据源基址：未设用默认、末尾斜杠剥掉、含 `@` 或协议不对都回落默认。
+    #[test]
+    fn pkg_i18n_base_normalizes_and_falls_back() {
+        let _guard = env_guard();
+        std::env::remove_var(PKG_I18N_BASE_ENV_KEY);
+        assert_eq!(pkg_i18n_base(), PKG_I18N_BASE_DEFAULT, "未设时用代码默认");
+
+        std::env::set_var(PKG_I18N_BASE_ENV_KEY, "https://gcore.jsdelivr.net/gh/nrmone/wrt-packages-i18n/");
+        assert_eq!(
+            pkg_i18n_base(),
+            "https://gcore.jsdelivr.net/gh/nrmone/wrt-packages-i18n",
+            "末尾斜杠要剥掉（抓取端拼 base@tag 时多个斜杠会出 //）",
+        );
+
+        std::env::set_var(PKG_I18N_BASE_ENV_KEY, "https://cdn.jsdelivr.net/gh/nrmone/wrt-packages-i18n@v1");
+        assert_eq!(pkg_i18n_base(), PKG_I18N_BASE_DEFAULT, "含 @ 必须回落（会拼出双 @ 的坏 URL）");
+
+        std::env::set_var(PKG_I18N_BASE_ENV_KEY, "ftp://example.com/x");
+        assert_eq!(pkg_i18n_base(), PKG_I18N_BASE_DEFAULT, "非 http(s) 协议回落");
+
+        std::env::remove_var(PKG_I18N_BASE_ENV_KEY);
     }
 }

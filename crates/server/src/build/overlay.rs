@@ -356,7 +356,7 @@ pub fn render(spec: &BuildSpec, root_pw_hash: Option<&str>) -> Overlay {
         push(
             "ipv6_off",
             format!(
-                "\n# 禁用 IPv6（两层：uci 语义层 + 设备层；见 内部决策记录 05）\n\
+                "\n# 禁用 IPv6（两层：uci 语义层 + 设备层）\n\
                  # 1) 语义层：删 ula_prefix、wan6 置 none；再枚举所有 interface 删 ip6assign、\n\
                  #    置 delegate=0（不取上游前缀也不往下发），dhcpv6 形态的接口一律停用，\n\
                  #    所有 dhcp 段关 ra/dhcpv6/ndp（odhcpd 不发 RA、不分配 v6）。\n\

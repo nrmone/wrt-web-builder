@@ -9,6 +9,7 @@ use crate::build::pipeline::SecretVault;
 use crate::build::queue::Wakeup;
 use crate::db::Db;
 use crate::error::ApiError;
+use crate::i18n::PkgI18nService;
 use crate::meta::MetaService;
 use crate::settings::Runtime;
 
@@ -22,8 +23,12 @@ pub struct App {
     pub runtime: Arc<Runtime>,
     pub db: Db,
     pub meta: Arc<MetaService>,
+    /// 包名中文显示数据源（plans/feat-pkg-i18n-cn-display.md）。中文名只用于显示。
+    pub i18n: Arc<PkgI18nService>,
     /// 正在刷新版本/targets（避免重复触发）
     pub refreshing: Arc<AtomicBool>,
+    /// 正在抓包名中文数据源（手动更新与定时刷新共用一把锁，撞车时手动接口回 409）
+    pub i18n_updating: Arc<AtomicBool>,
     /// 正在预取全部机型（"按厂商选机型"入口用）
     pub prefetching: Arc<AtomicBool>,
     /// 正在体检（体检要跑十几条远端命令，不让用户狂点）

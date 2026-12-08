@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Check, ChevronsUpDown, Loader2, TriangleAlert, X } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, ChevronsUpDown, Loader2, TriangleAlert, X } from 'lucide-react'
 
 import { api, ApiError } from '@/api/client'
 import type {
@@ -16,6 +16,9 @@ import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, Command
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { KMOD_HINT, isKernelModule, packageRuleErrors } from '@/lib/packages'
 import { INDEX_PARTIAL_HINT, chipAction, commonChips, commonStats, statsLine } from '@/lib/common-packages'
+import { i18nWarningMessage, noteTitle, zhText } from '@/lib/pkg-i18n'
+import { usePkgI18nStatus, usePkgZhLookup } from '@/lib/usePkgI18n'
+import { useCollapsedFlag } from '@/lib/ui-prefs'
 import { useDebounced } from '@/lib/useDebounced'
 import { useApplyResult } from '@/state/applyResult'
 import { useDeviceDetail } from '@/state/device'
@@ -50,9 +53,61 @@ import { useSpec } from '@/state/spec'
 export function PackagePicker({ source }: { source: Source }) {
   return (
     <>
+      <PkgI18nWarningBar />
       <FactoryPackageCard />
       <CustomPackageCard source={source} />
     </>
+  )
+}
+
+// ------------------------------------------------------------------ 中文名数据源告警条
+
+/**
+ * 中文名抓取失败时的显式告警（用户点名要的"别静默"）。
+ *
+ * 为什么值得占一条横幅：中文名拿不到时界面回退英文，**功能完全正常** —— 如果什么都不说，
+ * 用户只会觉得"中文名怎么没了"，不知道是数据源挂了、还是自己没配 .env、还是上游改格式了。
+ * 这条横幅把后端的 `last_error` 原文端出来，并给一个「重试」手动触发抓取。
+ *
+ * 它读的是 `GET /api/packages/i18n/status` 的 `last_error`：非空才渲染，成功抓取后自动消失。
+ * 正常时（有版本、没报错）整条不出现，不制造"狼来了"。
+ */
+function PkgI18nWarningBar() {
+  const status = usePkgI18nStatus()
+  const [retrying, setRetrying] = useState(false)
+  // version 一起传：告警条要区分"从没抓到（只显示英文）"和"有旧数据但更新失败（显示旧中文）"，
+  // 后者若误说"回退英文"会让用户困惑。status.data 里本来就带着 version。
+  const msg = i18nWarningMessage({ lastError: status.data?.last_error, version: status.data?.version })
+  if (!msg) return null
+
+  // 重试按钮的 disabled 还要看 status.updating：后端可能正在后台抓（启动/定时刷新），
+  // 这时再点手动更新会吃 409，不如直接把按钮灰掉。
+  return (
+    <div
+      className="flex items-start gap-1.5 rounded-md border border-[var(--warn)]/40 bg-[var(--warn)]/10 px-2 py-1.5 text-xs"
+      data-testid="pkg-i18n-warn"
+    >
+      <TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-warn-foreground" />
+      <span className="min-w-0 flex-1">{msg}</span>
+      <Button
+        variant="outline"
+        size="sm"
+        className="h-auto shrink-0 px-2 py-0.5 text-xs"
+        disabled={retrying || status.data?.updating === true}
+        onClick={() => {
+          setRetrying(true)
+          api
+            .post('/packages/i18n/update')
+            .then(() => status.refresh())
+            // 重试也失败不弹错：refresh 会把最新的 last_error 带回来，横幅文案会更新
+            .catch(() => status.refresh())
+            .finally(() => setRetrying(false))
+        }}
+        data-testid="pkg-i18n-retry"
+      >
+        {retrying ? '更新中…' : '重试'}
+      </Button>
+    </div>
   )
 }
 
@@ -109,6 +164,9 @@ function CustomPackageCard({ source }: { source: Source }) {
   const factoryNames = useMemo(() => new Set(factory.map((p) => p.name)), [factory])
   const selected = spec.packages
   const kmodSelected = selected.filter(isKernelModule)
+  // 已选包只是名字列表（spec.packages 按后端契约不存 zh），中文名要拿名字去批量问一次。
+  // 查不到（miss / 后端没升级 / 网络失败）就是空 map，chip 只显示英文原名，不影响任何功能。
+  const zhMap = usePkgZhLookup(selected)
 
   // 坐标一变，上一个 arch 的版本串就没意义了（同一个包名在两个 arch 下版本可能不同）
   useEffect(() => {
@@ -156,7 +214,13 @@ function CustomPackageCard({ source }: { source: Source }) {
       </CardHeader>
 
       <CardContent className="space-y-3">
-        <div className="space-y-1.5">
+        {/* 「常用包」快捷区排在最前：它的用法就是"先点几个，再去搜索框补漏"，
+            放在最后要滚过一屏已选 chip 才看到（plans/feat-ui-collapse-common-pkgs-and-sticky-save §1）。
+            换序只动 JSX 顺序与分隔线：常用包区自己拉 /api/packages/common-state，
+            与搜索框的 /api/packages/search 互不依赖。 */}
+        <CommonPackagesArea source={source} retryTick={index.tick} />
+
+        <div className="space-y-1.5 border-t pt-3">
           <p className="text-sm font-medium">添加到固件的包</p>
           <PackageCombobox
             source={source}
@@ -183,6 +247,9 @@ function CustomPackageCard({ source }: { source: Source }) {
                 // 名字本身不合法（-htop / 带空格）：这种值会让构建"成功但结果不对"，标红说清为什么
                 const bad = packageRuleErrors([name])[0]
                 const danger = gone || Boolean(bad)
+                // 中文名（lookup 查的，miss 是 null）：只内联显示，note 走 hover title
+                const zh = zhText(zhMap[name]?.zh)
+                const note = noteTitle(zhMap[name]?.note)
                 return (
                   <li key={name}>
                     <span
@@ -194,8 +261,12 @@ function CustomPackageCard({ source }: { source: Source }) {
                       data-testid={`pkg-chip-${name}`}
                       data-missing={gone}
                       data-rule={bad?.code ?? ''}
+                      title={note ?? undefined}
                     >
-                      <span>{name}</span>
+                      <span>
+                        {name}
+                        {zh ? <span className="ml-1 font-sans text-muted-foreground">{zh}</span> : null}
+                      </span>
                       {versions[name] ? <span className="text-muted-foreground">{versions[name]}</span> : null}
                       {gone ? <span className="text-destructive">官方已无此包</span> : null}
                       {bad ? (
@@ -232,9 +303,6 @@ function CustomPackageCard({ source }: { source: Source }) {
             ) : null}
           </div>
         ) : null}
-
-        {/* 「常用包」快捷区：清单来自设置页（每源一份），状态按当前机型判 */}
-        <CommonPackagesArea source={source} retryTick={index.tick} />
       </CardContent>
     </Card>
   )
@@ -258,11 +326,18 @@ function CustomPackageCard({ source }: { source: Source }) {
  * 一次只加一个（决策 14）：没有「全部添加」按钮。全加会把 58 个包塞进 `PACKAGES=`，
  * 其中必然有几个与当前机型冲突（`autocore` 就不是每个机型都编），
  * 而"哪些其实不该加"这件事后端也判不准（出厂包判据是近似的）。
+ *
+ * 它在卡片里排在「添加到固件的包」之前（清单是入口，搜索框是补漏）。
+ * 整块可折叠：默认展开，折叠状态按源记在 localStorage（`lib/ui-prefs`）。
+ * 折叠只影响显示，不影响取数 —— common-state 照旧请求，
+ * 否则"折叠时索引建好了"再展开会看到一片空白；折叠态下标题行保留
+ * 一行统计摘要（`statsLine`）+「刷新状态」，收起来也不至于什么信号都没了。
  */
 function CommonPackagesArea({ source, retryTick }: { source: Source; retryTick: number }) {
   const { spec, patch } = useSpec()
   const { ready, device } = useDeviceDetail()
   const [note, setNote] = useState<string | null>(null)
+  const [collapsed, setCollapsed] = useCollapsedFlag(source)
 
   const version = spec.version
   const target = spec.target
@@ -327,12 +402,31 @@ function CommonPackagesArea({ source, retryTick }: { source: Source; retryTick: 
   }
 
   return (
-    <div className="space-y-1.5 border-t pt-3" data-testid="common-packages">
+    <div className="space-y-1.5" data-testid="common-packages">
       <div className="flex flex-wrap items-center gap-2">
-        <p className="text-sm font-medium">常用包</p>
-        <span className="text-xs text-muted-foreground">
-          这份清单在设置页维护（每个源一份、不分版本），点一个加一个
-        </span>
+        {/* 整行标题都是点击区：只放一个小箭头的点击面积太小 */}
+        <button
+          type="button"
+          onClick={() => setCollapsed(!collapsed)}
+          aria-expanded={!collapsed}
+          aria-controls="common-packages-body"
+          data-testid="common-packages-toggle"
+          className="-ml-1 flex items-center gap-1 rounded px-1 text-sm font-medium hover:bg-accent"
+        >
+          {collapsed ? <ChevronRight className="size-4" /> : <ChevronDown className="size-4" />}
+          常用包
+        </button>
+        {collapsed ? (
+          state ? (
+            <span className="text-xs text-muted-foreground" data-testid="common-packages-summary">
+              {statsLine(stats)}
+            </span>
+          ) : null
+        ) : (
+          <span className="text-xs text-muted-foreground">
+            这份清单在设置页维护（每个源一份、不分版本），点一个加一个
+          </span>
+        )}
         <Button
           variant="outline"
           size="sm"
@@ -360,100 +454,107 @@ function CommonPackagesArea({ source, retryTick }: { source: Source; retryTick: 
         </Button>
       </div>
 
-      {loadErr ? (
-        <p className="text-xs text-destructive" data-testid="common-packages-error">
-          读不到常用包状态：{loadErr}
-        </p>
-      ) : null}
+      {collapsed ? null : (
+        <div id="common-packages-body" className="space-y-1.5">
+        {loadErr ? (
+          <p className="text-xs text-destructive" data-testid="common-packages-error">
+            读不到常用包状态：{loadErr}
+          </p>
+        ) : null}
 
-      {!state && !loadErr ? (
-        <p className="text-xs text-muted-foreground" data-testid="common-packages-loading">
-          正在按当前机型判断这些常用包能不能加…
-        </p>
-      ) : null}
+        {!state && !loadErr ? (
+          <p className="text-xs text-muted-foreground" data-testid="common-packages-loading">
+            正在按当前机型判断这些常用包能不能加…
+          </p>
+        ) : null}
 
-      {blocked && state ? (
-        <p className="text-xs text-muted-foreground" data-testid="common-packages-blocked">
-          这个版本的包索引还没建好（当前状态 <span className="font-mono">{feedStatus}</span>），
-          现在无法判断某个包在不在，所以这一块先不能点。等包索引建好后点「刷新状态」。
-        </p>
-      ) : null}
+        {blocked && state ? (
+          <p className="text-xs text-muted-foreground" data-testid="common-packages-blocked">
+            这个版本的包索引还没建好（当前状态 <span className="font-mono">{feedStatus}</span>），
+            现在无法判断某个包在不在，所以这一块先不能点。等包索引建好后点「刷新状态」。
+          </p>
+        ) : null}
 
-      {state?.list.empty ? (
-        <p className="text-xs text-muted-foreground" data-testid="common-packages-empty">
-          当前源的常用包清单是空的：去「设置 → 常用包清单」填，或在 <code>.env</code> 里配一份并重启容器。
-        </p>
-      ) : null}
+        {state?.list.empty ? (
+          <p className="text-xs text-muted-foreground" data-testid="common-packages-empty">
+            当前源的常用包清单是空的：去「设置 → 常用包清单」填，或在 <code>.env</code> 里配一份并重启容器。
+          </p>
+        ) : null}
 
-      {chips.length > 0 ? (
-        <div className="flex flex-wrap gap-1" data-testid="common-packages-chips">
-          {chips.map((c) => (
-            <button
-              key={c.name}
-              type="button"
-              onClick={() => clickChip(c)}
-              // 已选中的 chip 再点**不取消**（决策 14：删包走上面的 X），
-              // 但视觉上必须显示它是选中态，否则用户会以为"点了没生效"
-              aria-pressed={c.selected}
-              title={c.hint}
-              data-testid={`common-chip-${c.name}`}
-              data-state={c.state}
-              data-selected={c.selected}
-              data-badge={c.badge}
-              className={
-                c.selected
-                  ? 'inline-flex items-center gap-1 rounded-md border border-primary bg-primary/10 px-2 py-1 font-mono text-xs'
-                  : c.clickable
-                    ? 'inline-flex items-center gap-1 rounded-md border px-2 py-1 font-mono text-xs hover:bg-accent'
-                    : 'inline-flex cursor-not-allowed items-center gap-1 rounded-md border border-dashed px-2 py-1 font-mono text-xs text-muted-foreground opacity-60'
-              }
-            >
-              {c.selected ? <Check className="size-3" /> : null}
-              <span>{c.name}</span>
-              {c.badge ? <span className="text-[10px] text-muted-foreground">[{c.badge}]</span> : null}
-            </button>
-          ))}
+        {chips.length > 0 ? (
+          <div className="flex flex-wrap gap-1" data-testid="common-packages-chips">
+            {chips.map((c) => (
+              <button
+                key={c.name}
+                type="button"
+                onClick={() => clickChip(c)}
+                // 已选中的 chip 再点**不取消**（决策 14：删包走上面的 X），
+                // 但视觉上必须显示它是选中态，否则用户会以为"点了没生效"
+                aria-pressed={c.selected}
+                title={c.hint}
+                data-testid={`common-chip-${c.name}`}
+                data-state={c.state}
+                data-selected={c.selected}
+                data-badge={c.badge}
+                className={
+                  c.selected
+                    ? 'inline-flex items-center gap-1 rounded-md border border-primary bg-primary/10 px-2 py-1 font-mono text-xs'
+                    : c.clickable
+                      ? 'inline-flex items-center gap-1 rounded-md border px-2 py-1 font-mono text-xs hover:bg-accent'
+                      : 'inline-flex cursor-not-allowed items-center gap-1 rounded-md border border-dashed px-2 py-1 font-mono text-xs text-muted-foreground opacity-60'
+                }
+              >
+                {c.selected ? <Check className="size-3" /> : null}
+                <span>
+                  {c.name}
+                  {zhText(c.zh) ? <span className="ml-1 font-sans text-muted-foreground">{zhText(c.zh)}</span> : null}
+                </span>
+                {c.badge ? <span className="text-[10px] text-muted-foreground">[{c.badge}]</span> : null}
+              </button>
+            ))}
+          </div>
+        ) : null}
+
+        <div className="space-y-1" data-testid="common-packages-note">
+          {state ? <p className="text-xs text-muted-foreground">{statsLine(stats)}</p> : null}
+          {note ? <p className="text-xs" data-testid="common-packages-last-action">{note}</p> : null}
+          {partial.length > 0 ? (
+            <p className="text-xs text-muted-foreground" data-testid="common-packages-partial">
+              {INDEX_PARTIAL_HINT}
+              （没就绪的：{partial.join('、')}）
+              {state?.index?.kmods?.dir ? (
+                <>
+                  ，内核模块目前用的是内核目录 <span className="font-mono">{state.index.kmods.dir}</span>
+                </>
+              ) : null}
+            </p>
+          ) : null}
+          {state?.arch_error ? (
+            <p className="text-xs text-muted-foreground" data-testid="common-packages-arch-error">
+              {state.arch_error}
+            </p>
+          ) : null}
+          {conflicts.length > 0 ? (
+            <p className="text-xs" data-testid="common-packages-conflicts">
+              {conflicts.map((c) => `${c.name} 与出厂的 ${c.conflict} 冲突`).join('；')}
+              ：常用包这里只能加包，换掉它要在上面的「追加或移除」里手填
+              {conflicts.map((c) => (
+                <span key={c.conflict} className="font-mono">
+                  -{c.conflict}
+                </span>
+              ))}{' '}
+              这类减包项。
+            </p>
+          ) : null}
+          {state ? (
+            <p className="text-xs text-muted-foreground">
+              「已在出厂」的判据是官方 profiles.json 的 <span className="font-mono">{state.factory_basis}</span>（{state.factory_count} 个），
+              是近似值：真实镜像还有一层依赖，所以灰显不代表"加了它一定没用"。
+            </p>
+          ) : null}
         </div>
-      ) : null}
-
-      <div className="space-y-1" data-testid="common-packages-note">
-        {state ? <p className="text-xs text-muted-foreground">{statsLine(stats)}</p> : null}
-        {note ? <p className="text-xs" data-testid="common-packages-last-action">{note}</p> : null}
-        {partial.length > 0 ? (
-          <p className="text-xs text-muted-foreground" data-testid="common-packages-partial">
-            {INDEX_PARTIAL_HINT}
-            （没就绪的：{partial.join('、')}）
-            {state?.index?.kmods?.dir ? (
-              <>
-                ，内核模块目前用的是内核目录 <span className="font-mono">{state.index.kmods.dir}</span>
-              </>
-            ) : null}
-          </p>
-        ) : null}
-        {state?.arch_error ? (
-          <p className="text-xs text-muted-foreground" data-testid="common-packages-arch-error">
-            {state.arch_error}
-          </p>
-        ) : null}
-        {conflicts.length > 0 ? (
-          <p className="text-xs" data-testid="common-packages-conflicts">
-            {conflicts.map((c) => `${c.name} 与出厂的 ${c.conflict} 冲突`).join('；')}
-            ：常用包这里只能加包，换掉它要在上面的「追加或移除」里手填
-            {conflicts.map((c) => (
-              <span key={c.conflict} className="font-mono">
-                -{c.conflict}
-              </span>
-            ))}{' '}
-            这类减包项。
-          </p>
-        ) : null}
-        {state ? (
-          <p className="text-xs text-muted-foreground">
-            「已在出厂」的判据是官方 profiles.json 的 <span className="font-mono">{state.factory_basis}</span>（{state.factory_count} 个），
-            是近似值：真实镜像还有一层依赖，所以灰显不代表"加了它一定没用"。
-          </p>
-        ) : null}
-      </div>
+        </div>
+      )}
     </div>
   )
 }
@@ -466,7 +567,7 @@ function FactoryPackages({
   loading,
 }: {
   total: number
-  factory: { name: string; source: string }[]
+  factory: { name: string; source: string; zh?: string | null; note?: string | null }[]
   loading: boolean
 }) {
   const [expanded, setExpanded] = useState(false)
@@ -495,7 +596,7 @@ function FactoryPackages({
           <ul className="flex flex-wrap gap-1" data-testid="factory-group-list-device">
             {deviceOwn.map((p) => (
               <li key={`${p.source}:${p.name}`}>
-                <FactoryChip name={p.name} title="机型专属包" />
+                <FactoryChip name={p.name} zh={p.zh} note={p.note} groupTitle="机型专属包" />
               </li>
             ))}
           </ul>
@@ -508,7 +609,7 @@ function FactoryPackages({
         <ul className="flex max-h-56 flex-wrap gap-1 overflow-y-auto" data-testid="factory-group-list-image">
           {shownImage.map((p) => (
             <li key={`${p.source}:${p.name}`}>
-              <FactoryChip name={p.name} title="镜像默认包" />
+              <FactoryChip name={p.name} zh={p.zh} note={p.note} groupTitle="镜像默认包" />
             </li>
           ))}
           {loading ? <li className="text-xs text-muted-foreground">读取机型详情…</li> : null}
@@ -523,14 +624,22 @@ function FactoryPackages({
   )
 }
 
-function FactoryChip({ name, title }: { name: string; title: string }) {
+/**
+ * 出厂包 chip（灰显、只读）。中文名内联在包名后，note 走 hover title。
+ *
+ * title 的取值：有 note 用 note（上游的补充说明），没有就退回分组标签（"机型专属包"等）——
+ * 分组标签是原来就有的 hover 信息，note 多半为空，直接换成 note 会让大多数 chip 失去 hover 提示。
+ */
+function FactoryChip({ name, zh, note, groupTitle }: { name: string; zh?: string | null; note?: string | null; groupTitle: string }) {
+  const zhVal = zhText(zh)
   return (
     <span
       className="inline-block rounded border border-transparent bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground"
       data-testid={`factory-pkg-${name}`}
-      title={title}
+      title={noteTitle(note) ?? groupTitle}
     >
       {name}
+      {zhVal ? <span className="ml-1 font-sans">{zhVal}</span> : null}
     </span>
   )
 }
@@ -678,7 +787,11 @@ function PackageCombobox({
                       data-testid={`package-option-${p.name}`}
                     >
                       <Check className={picked ? 'opacity-100' : 'opacity-0'} />
-                      <span className="min-w-0 flex-1 truncate font-mono text-sm">{p.name}</span>
+                      {/* 中文名内联在包名后（miss 是 null 就不渲染），note 走 hover title */}
+                      <span className="min-w-0 flex-1 truncate font-mono text-sm" title={noteTitle(p.note) ?? undefined}>
+                        {p.name}
+                        {zhText(p.zh) ? <span className="ml-1.5 font-sans text-xs text-muted-foreground">{zhText(p.zh)}</span> : null}
+                      </span>
                       <span className="ml-2 shrink-0 font-mono text-xs text-muted-foreground">{p.version}</span>
                       {isKernelModule(p.name) ? (
                         <Badge variant="secondary" className="ml-2 shrink-0 gap-1 text-[10px]" data-testid="package-kmod-badge">

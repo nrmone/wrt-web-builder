@@ -17,7 +17,7 @@
 #                 服务，SSH 握手会挂到设置里的 ssh_connect_timeout_secs（这里 60 s），这段就是 running 窗口。
 #   MODE=local —— 真的在本机跑一次构建（`make image` 会跑几分钟，running 窗口天然够长），
 #                 用来证明本机模式被杀后也是 running → interrupted，且明文口令不落 DB/日志//tmp。
-#                 前提：这台机器是 x86_64、能出网、构建依赖齐（README「二」那张表）。
+#                 前提：这台机器是 x86_64、能出网、构建依赖齐（Dockerfile 运行层 apt 装的那一串）。
 # 需要 uv（只是拿标准库的 sqlite3 查一下库，不装任何包）。
 #
 # 为什么用"哑 TCP 服务"而不是把端口写错：端口写错会立刻 Connection refused，

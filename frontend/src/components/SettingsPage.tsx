@@ -12,6 +12,8 @@ import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { useApi } from '@/lib/useApi'
 import { invalidTokens, tokensOf } from '@/lib/common-packages'
+import { i18nSummary, i18nWarningMessage } from '@/lib/pkg-i18n'
+import { usePkgI18nStatus } from '@/lib/usePkgI18n'
 import {
   SSH_TEST_FIX_HINT,
   diffPatch,
@@ -67,6 +69,19 @@ export function SettingsPage({ onExit }: { onExit: () => void }) {
   const issues = useMemo(() => (data && draft ? draftErrors(draft, data.limits) : []), [data, draft])
   const dirty = data && draft ? Object.keys(diffPatch(data, draft)).length > 0 : false
   const locked = data?.locked === true
+  // 固定行里的保存结果摘要：按现有状态直接派生，不引入新状态。
+  // 没有它的话，滚到最底下点保存会看不到任何反馈（完整的「已保存」alert 在固定行上方、已在屏幕外），
+  // 只有按钮变灰，容易被当成"没点上，再点一次"。
+  const saveStatus =
+    issues.length > 0
+      ? `${issues.length} 处需要修正`
+      : saveErr
+        ? `保存失败：${saveErr}`
+        : saveMsg
+          ? '已保存'
+          : dirty
+            ? '有未保存的修改'
+            : null
 
   async function save() {
     if (!data || !draft || issues.length > 0 || !dirty) return
@@ -132,7 +147,18 @@ export function SettingsPage({ onExit }: { onExit: () => void }) {
   return (
     <div className="space-y-4">
       {/* ── 页头 ── */}
-      <div className="flex flex-wrap items-center gap-3">
+      {/* 固定行：整页 6 张卡远超一屏，这行不固定就得一路滚回顶部才能点保存。
+          取值不是随手挑的：
+          - `top` 用 `--app-header-h`（App.tsx 的 ResizeObserver 实测写入）减 1 px：与 header 底边重叠 1 px 而不是留缝，
+            留缝卡片会从缝里穿过去；重叠的 1 px 被 header（z-10）的边框盖住看不出来。
+          - `z-[5]`：低于 header（10）、高于普通卡片（无 z）→ 卡片从固定行底下滚过去时被盖住。
+          - `bg-background/95 + backdrop-blur + border-b`：跟 header 同一套；不加背景卡片文字会从按钮底下透出来。
+          - `-mx-4 px-4`：main 是 `max-w-6xl px-4`，负边距让背景盖住左右内边距，否则两侧各留 16 px 透明条。
+          - 兜底 0：万一 ResizeObserver 不可用，退化成"贴到视口顶、被 header 盖住"，功能不坏，只是不好看。 */}
+      <div
+        data-testid="settings-header"
+        className="sticky top-[calc(var(--app-header-h,0px)-1px)] z-[5] -mx-4 flex flex-wrap items-center gap-3 border-b bg-background/95 px-4 py-3 backdrop-blur"
+      >
         <Button variant="outline" size="sm" onClick={onExit} data-testid="settings-back">
           <ArrowLeft /> 返回构建页
         </Button>
@@ -144,6 +170,14 @@ export function SettingsPage({ onExit }: { onExit: () => void }) {
               有构建正在跑，暂存不能修改
             </Badge>
           )}
+          {saveStatus ? (
+            <span
+              className={`text-xs ${issues.length > 0 || saveErr ? 'text-destructive' : 'text-muted-foreground'}`}
+              data-testid="settings-save-status"
+            >
+              {saveStatus}
+            </span>
+          ) : null}
           <Button onClick={save} disabled={!dirty || issues.length > 0 || saving || locked} data-testid="settings-save">
             <Save /> {saving ? '保存中…' : '保存'}
           </Button>
@@ -161,6 +195,8 @@ export function SettingsPage({ onExit }: { onExit: () => void }) {
         </Alert>
       )}
 
+      {/* 下面三条完整 alert 原样保留：它们要列明细（错误字段清单、保存后的生效范围），
+          也是 e2e（13-settings）等的 testid；固定行里的摘要只是"滚到页尾也看得见"的那一行。 */}
       {(issues.length > 0 || saveErr || saveMsg) && (
         <div className="space-y-2">
           {issues.length > 0 && (
@@ -191,6 +227,9 @@ export function SettingsPage({ onExit }: { onExit: () => void }) {
 
       {/* ── 下载源（只读）── */}
       <SourceCards sources={sources} />
+
+      {/* ── 包名中文名数据源（只读状态 + 手动更新）── */}
+      <PkgI18nStatusCard />
 
       {/* ── 卡片 1：构建位置 ── */}
       <Card>
@@ -238,7 +277,7 @@ export function SettingsPage({ onExit }: { onExit: () => void }) {
               <AlertDescription>
                 数据库文件没有加密，拿到 app.db 或能执行 sqlite3 的人都能看到它。
                 所以请给构建机建一个<b>专用账号</b>（别用 root、别复用已有账号），并限制它能干的机器。
-                想换更安全的方案（密钥登录 / 系统级凭据）是后话，见 内部设计记录 04 §4.2。
+                想换更安全的方案（密钥登录 / 系统级凭据）是后话。
               </AlertDescription>
             </Alert>
 
@@ -335,7 +374,7 @@ export function SettingsPage({ onExit }: { onExit: () => void }) {
             placeholder="留空 = 按构建机 nproc"
             problem={fieldIssue('build_jobs')} hint={hintOf(data, 'build_jobs')}
             disabled={locked} />
-          <Field label="保留最近多少条构建的产物" id="keep-artifacts-input" testid="keep-artifacts-input"
+          <Field label="每个源各保留最近多少条构建的产物" id="keep-artifacts-input" testid="keep-artifacts-input"
             value={draft.keep_build_artifacts} onChange={(v) => set({ keep_build_artifacts: v })}
             problem={fieldIssue('keep_build_artifacts')} hint={hintOf(data, 'keep_build_artifacts')}
             disabled={locked} />
@@ -763,6 +802,84 @@ function SourceCards({ sources }: { sources: SourceInfo[] }) {
             </div>
           )
         })}
+      </CardContent>
+    </Card>
+  )
+}
+
+/**
+ * 包名中文名数据源状态卡（plans/feat-pkg-i18n-cn-display.md §6）。
+ *
+ * 为什么放在设置页而不是只在构建页报错：中文名数据源是个**只读外部依赖**（跟下载源同类），
+ * 它的地址在 `.env` 里配、抓取成败用户在这里一眼看到，还能手动补一次。构建页那条告警条
+ * 只在出错时出现；这张卡是"平时也能看"的常驻状态，两处信息互补、不重复。
+ *
+ * 状态走 `GET /api/packages/i18n/status`（纯本地读、不碰网络），手动更新走
+ * `POST /api/packages/i18n/update`。后端没升级时接口 404，这里如实说"读不到"，不崩。
+ */
+function PkgI18nStatusCard() {
+  const status = usePkgI18nStatus()
+  const [updating, setUpdating] = useState(false)
+  const s = status.data
+  // 与构建页告警条同口径：带上 version 才能区分"从没抓到"与"有旧数据但更新失败"
+  const warn = i18nWarningMessage({ lastError: s?.last_error, version: s?.version })
+
+  function updateNow() {
+    setUpdating(true)
+    api
+      .post('/packages/i18n/update')
+      .then(() => status.refresh())
+      // 更新失败不弹错：refresh 会把最新的 last_error 带回来，warn 行会显示原因
+      .catch(() => status.refresh())
+      .finally(() => setUpdating(false))
+  }
+
+  return (
+    <Card data-testid="settings-pkg-i18n-card">
+      <CardHeader>
+        <CardTitle className="text-base">包名中文名（只读数据源）</CardTitle>
+        <CardDescription>
+          包名旁边显示的中文名来自上游维护的对照表，<b>只用于显示</b>，不参与构建参数（不会写进
+          <span className="font-mono"> PACKAGES=</span>，也不影响包名校验）。服务启动时抓一次、之后随定时刷新顺带更新，
+          也可以在这里手动补一次。要换数据源改 <span className="font-mono">.env</span> 里的{' '}
+          <span className="font-mono">IWRT_PKG_I18N_BASE</span> 再重启服务。
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant={s?.using_default ? 'secondary' : 'outline'} data-testid="settings-pkg-i18n-origin">
+            {s?.using_default ? '内置默认地址' : `来自 ${s?.env_key ?? 'IWRT_PKG_I18N_BASE'}`}
+          </Badge>
+          <Button
+            size="sm"
+            variant="outline"
+            className="ml-auto"
+            disabled={updating || s?.updating === true}
+            onClick={updateNow}
+            data-testid="settings-pkg-i18n-update"
+          >
+            {updating ? '更新中…' : '立即更新'}
+          </Button>
+        </div>
+        <p className="font-mono text-xs break-all text-muted-foreground" data-testid="settings-pkg-i18n-base">
+          {s?.base_url ?? '—'}
+        </p>
+        {s ? (
+          <p className="text-xs text-muted-foreground" data-testid="settings-pkg-i18n-summary">
+            {i18nSummary({ version: s.version, rowCount: s.row_count, fetchedAt: s.fetched_at })}
+          </p>
+        ) : status.error ? (
+          <p className="text-xs text-muted-foreground" data-testid="settings-pkg-i18n-unavailable">
+            读不到中文名数据源状态（接口版本偏旧？）。构建页仍能正常用，只是包名没有中文。
+          </p>
+        ) : (
+          <p className="text-xs text-muted-foreground">正在读取状态…</p>
+        )}
+        {warn ? (
+          <p className="text-xs text-warn-foreground" data-testid="settings-pkg-i18n-error">
+            {warn}
+          </p>
+        ) : null}
       </CardContent>
     </Card>
   )

@@ -74,7 +74,7 @@ services:
       # 这里只做「透传」，不抄默认值：默认地址只写在代码里（config.rs 的 Source::default_base），
       # 以前把 https://downloads.immortalwrt.org 在 compose 和代码里各写了一遍，两边会漂移。
       # 空的 = 未设 = 用该源的官方默认；两个源没有「禁用开关」这回事。
-      # 用自签证书还要把 CA 放进运行镜像的信任库，见 README「换内网镜像源」。
+      # 用自签证书还要把 CA 放进运行镜像的信任库，见 docs/数据与配置.md「换成内网镜像站」。
       IWRT_DOWNLOAD_BASE: ${IWRT_DOWNLOAD_BASE:-}
       OWRT_DOWNLOAD_BASE: ${OWRT_DOWNLOAD_BASE:-}
 
@@ -85,6 +85,13 @@ services:
       # 清单只在「没在设置页存过」时生效；改完要 `docker compose up -d` 重建容器才吃得到。
       IWRT_COMMON_PACKAGES: ${IWRT_COMMON_PACKAGES:-}
       OWRT_COMMON_PACKAGES: ${OWRT_COMMON_PACKAGES:-}
+
+      # ── 包名中文名数据源（只读，仅用于显示）──
+      # 同样只做透传，不在这里抄默认地址：默认值的唯一真源在代码里
+      # （config.rs 的 PKG_I18N_BASE_DEFAULT）。空 = 未设 = 用内置默认的 jsDelivr 地址。
+      # 忘了加这行透传的后果：容器里读不到这个键，数据源永远停在内置默认 ——
+      # 你在 .env 里换了镜像也不生效（现象是中文名仍走 jsDelivr，被墙时只能干等抓取超时）。
+      IWRT_PKG_I18N_BASE: ${IWRT_PKG_I18N_BASE:-}
 
       # 日志级别（tracing env-filter 语法）。排查构建问题时用 debug
       RUST_LOG: ${RUST_LOG:-info,reqwest=warn,hyper=warn}

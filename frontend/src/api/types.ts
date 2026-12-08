@@ -151,7 +151,12 @@ export interface DeviceDetail {
   /** 机型专属出厂包 */
   device_packages: string[]
   /** 灰显用的合并清单，source 区分来源 */
-  factory_packages: { name: string; source: 'image_default' | 'device' | string }[]
+  /**
+   * 灰显用的合并清单，source 区分来源。
+   * `zh`/`note` 是包名中文显示（上游 i18n 数据源），**没命中一律 null**（不是空串）——
+   * 只用于展示，绝不参与构建参数。后端没升级时可能没有这两个字段，按可选处理。
+   */
+  factory_packages: { name: string; source: 'image_default' | 'device' | string; zh?: string | null; note?: string | null }[]
   factory_package_count: number
   supported_devices: string[]
   profiles_fetched_at: number
@@ -203,6 +208,14 @@ export interface PackageItem {
    * 老版本后端不回这个字段，所以按可选处理。
    */
   scope?: 'feed' | 'target' | 'kmods' | string
+  /**
+   * 中文名三件套（上游 i18n 数据源），**只用于展示**，绝不进 PACKAGES= / 存在性校验。
+   * 没命中一律 `null`（不是空串）；`note` 是 hover 补充说明，`cat` 是上游分类（存了暂未用）。
+   * 后端没升级时可能没有这三个字段，按可选处理。
+   */
+  zh?: string | null
+  note?: string | null
+  cat?: string | null
 }
 
 export interface PackageSearchResponse {
@@ -311,6 +324,46 @@ export interface CommonPackagesStateItem {
   conflict?: string
   /** 仅 `invalid`：为什么不合法 */
   reason?: string
+  /** 中文名（上游 i18n 数据源），**只用于展示**；没命中一律 null。后端没升级时可能没有，按可选处理 */
+  zh?: string | null
+}
+
+// ---------- 包名中文名数据源（只读状态 + 手动更新 + 批量查名） ----------
+/**
+ * `GET /api/packages/i18n/status` —— 中文名数据源的本地状态。纯本地读，不碰网络，
+ * 所以构建设置页 / 构建页随时拉都便宜。`last_error` 非空 = 最近一次抓取失败，界面要显式告警。
+ */
+export interface PkgI18nStatus {
+  base_url: string
+  env_key: string
+  /** true = 用的内置默认 jsDelivr 地址（.env 没配 IWRT_PKG_I18N_BASE） */
+  using_default: boolean
+  /** 已入库数据的上游版本标签；从没成功抓过 = null */
+  version: string | null
+  schema_version: number | null
+  row_count: number | null
+  alias_count: number | null
+  /** Unix 秒；从没成功抓过 = null */
+  fetched_at: number | null
+  /** 最近一次抓取失败的原因；null = 没有失败（或成功抓取已清空它） */
+  last_error: string | null
+  /** 本程序认识的最高数据格式版本 */
+  supported_schema_version: number
+  /** 后端正在后台抓取（启动 / 定时刷新 / 手动更新都可能触发） */
+  updating: boolean
+}
+
+/** `POST /api/packages/i18n/lookup` 的响应：只回**命中**的名字，miss 的不出现。 */
+export interface PkgI18nLookupResponse {
+  version: string | null
+  items: Record<string, { zh: string; note: string; cat: string }>
+}
+
+/** `POST /api/packages/i18n/update` 的响应（进行中再点会 409，不走这里）。 */
+export interface PkgI18nUpdateResponse {
+  status: 'updated' | 'up_to_date' | string
+  version: string | null
+  row_count: number | null
 }
 
 // ---------- 构建 spec（配方与构建同构） ----------
@@ -651,6 +704,66 @@ export interface BuildsResponse {
     } | null
     queued: { id: string; queue_pos: number; source: string }[]
   }
+}
+
+// ---------- 清除历史（docs/api.md §12.1~§12.2） ----------
+
+/**
+ * 「清除历史」的预览（`GET /api/builds/clear-preview?source=`）。
+ *
+ * 只读：后端一个字节都不删，只回答"你会删掉什么"。
+ * 这些数字是**确认框的全部依据** —— 这个操作不可逆，用户得先看清再点确认。
+ */
+export interface ClearPreview {
+  source: string
+  /** 面向用户的名字（"ImmortalWrt" / "OpenWrt"），确认框标题直接用 */
+  label: string
+  /** 该源的构建记录条数（含日志、产物清单、sha256） */
+  builds: number
+  /** 其中"本地产物目录还在"的构建条数 */
+  artifact_builds: number
+  /** 本地产物文件个数 */
+  artifact_files: number
+  /** 本地产物字节数 */
+  artifact_bytes: number
+  /** 该源在 ib_cache/ 里的工具链组合数 */
+  ib_dirs: number
+  /** 该源的工具链缓存字节数 */
+  ib_bytes: number
+  /**
+   * 工具链缓存扫不动时的原因（构建机连不上、目录权限不对……）。
+   * 有值时 `ib_dirs` / `ib_bytes` 都是 0，确认框里那一行要照实说"读不到"，
+   * 不能显示成"0 个组合" —— 那是另一个意思（真的没有缓存）。
+   */
+  ib_error?: string | null
+  /** 本页有排队/正在跑的构建：true 时不许清（执行接口回 409 build_running） */
+  blocked: boolean
+  /** blocked 时是哪些构建 —— 要点名，别只说"有构建在跑" */
+  blocked_builds: string[]
+}
+
+/** 「清除历史」的执行结果（`POST /api/builds/clear?source=&ib=`）。 */
+export interface ClearResult {
+  source: string
+  deleted_builds: number
+  /** 连带删掉的日志行数 */
+  deleted_events: number
+  /** 连带删掉的产物清单行数 */
+  deleted_artifact_rows: number
+  /** 删掉的本地产物目录个数 */
+  artifact_dirs: number
+  /** 释放的本地字节数 */
+  freed_bytes: number
+  /** 这次有没有连工具链缓存一起清 */
+  ib: boolean
+  /** 删掉的工具链组合目录个数 */
+  ib_dirs: number
+  /** 工具链缓存释放的字节数（估算：du 是删之前量的） */
+  ib_freed_bytes: number
+  /** 构建机上被一并清掉的残留构建目录名 */
+  remote_build_dirs: string[]
+  /** 没删干净的路径。不影响"记录已删"这个结论，但要让用户看见 */
+  failed: string[]
 }
 
 // ─────────────────────────────── 设置（设置页） ───────────────────────────────

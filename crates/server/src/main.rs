@@ -88,10 +88,14 @@ async fn main() {
     }
 
     let meta = Arc::new(MetaService::new(runtime.clone(), db.clone()));
+    // 包名中文显示数据源（plans/feat-pkg-i18n-cn-display.md）。基址读 IWRT_PKG_I18N_BASE。
+    let i18n = Arc::new(wrt_web_builder::i18n::PkgI18nService::new(db.clone()));
     let app = Arc::new(App {
         runtime: runtime.clone(),
         db,
         meta,
+        i18n,
+        i18n_updating: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         prefetching: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         envchecking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -100,6 +104,30 @@ async fn main() {
         wake: wrt_web_builder::build::queue::Wakeup::default(),
     });
     set_app(app.clone());
+
+    // 包名中文显示：启动后台抓一次（不阻塞启动）。失败只记 last_error，界面回英文原名 ——
+    // 启动阶段不该因为一个**只用于显示**的数据源拿不到就把服务卡住或退出。
+    {
+        let i18n = app.i18n.clone();
+        let flag = app.i18n_updating.clone();
+        tokio::spawn(async move {
+            if flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            match i18n.update_if_new().await {
+                Ok(wrt_web_builder::i18n::UpdateOutcome::Updated { version, rows }) => {
+                    tracing::info!(version, rows, base = %i18n.base(), "包名中文数据源：启动抓取已更新入库");
+                }
+                Ok(wrt_web_builder::i18n::UpdateOutcome::UpToDate { version }) => {
+                    tracing::info!(version, "包名中文数据源：本地已是最新，跳过下载");
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e.message(), "包名中文数据源：启动抓取失败（界面回英文，原因见设置页状态卡 / last_error）");
+                }
+            }
+            flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
 
     // 刷新循环**常驻**：以前按启动时的 auto_refresh 决定要不要 spawn、间隔在启动时算死，
     // 页面上「关掉自动刷新」就变成「后台照样每 6 h 打官方站」。现在每轮现读设置。
@@ -223,6 +251,22 @@ async fn refresh_once(app: &App) {
     }
     if failed.len() == wrt_web_builder::config::Source::ALL.len() {
         tracing::warn!("两个下载源的版本列表都没抓到：多半是出网问题，而不是某个站的问题");
+    }
+    // 包名中文显示数据源：并入这个刷新循环（复用 auto_refresh / refresh_interval_hours，不另加开关）。
+    // 用 i18n 自己的锁：跟 meta 刷新互不抢，手动更新接口撞上它时回 409。
+    if !app.i18n_updating.swap(true, Ordering::SeqCst) {
+        match app.i18n.update_if_new().await {
+            Ok(wrt_web_builder::i18n::UpdateOutcome::Updated { version, rows }) => {
+                tracing::info!(version, rows, "包名中文数据源：定时刷新已更新入库");
+            }
+            Ok(wrt_web_builder::i18n::UpdateOutcome::UpToDate { .. }) => {
+                tracing::debug!("包名中文数据源：定时刷新比对无变化，跳过下载");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e.message(), "包名中文数据源：定时刷新失败（界面回英文，原因见 last_error）");
+            }
+        }
+        app.i18n_updating.store(false, Ordering::SeqCst);
     }
     app.refreshing.store(false, Ordering::SeqCst);
 }

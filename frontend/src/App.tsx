@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Activity, Hammer } from 'lucide-react'
 
 import { api } from '@/api/client'
@@ -84,6 +84,24 @@ export default function App() {
 
 function Header({ tab, onGo }: { tab: Tab; onGo: (t: Tab) => void }) {
   const health = useApi<HealthResponse>('/health')
+  // 把 header 实测高度写进 CSS 变量 `--app-header-h`，设置页的固定保存行据此贴到它下沿。
+  // 必须测而不是写死数字：header 里是 flex-wrap，页签 / 健康徽章 / 跨页提示在窄屏会换成两行，
+  // 高度从约 56 px 变成 100 px 以上；写死 offset 一旦对上换行的宽度，
+  // 要么固定行被 header 压住半截，要么中间露缝、卡片从缝里穿过去。
+  const headerRef = useRef<HTMLElement>(null)
+  useEffect(() => {
+    const el = headerRef.current
+    if (!el) return
+    const setVar = () => document.documentElement.style.setProperty('--app-header-h', `${el.offsetHeight}px`)
+    setVar() // 首帧同步测一次，不等 RO 回调
+    if (typeof ResizeObserver === 'undefined') return // 老浏览器：--app-header-h 留缺省 0，设置页兜底成"贴视口顶"
+    const ro = new ResizeObserver(setVar)
+    ro.observe(el)
+    return () => {
+      ro.disconnect()
+      document.documentElement.style.removeProperty('--app-header-h')
+    }
+  }, [])
   const source = tab === 'settings' ? null : tab
   const otherQueue = useOtherQueue(tab)
   // 设置页不挂这条提示（这一页没有"另一页"的概念，两个源都在下面的只读区里列着）
@@ -98,7 +116,7 @@ function Header({ tab, onGo }: { tab: Tab; onGo: (t: Tab) => void }) {
     .join('\n')
 
   return (
-    <header className="sticky top-0 z-10 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80">
+    <header ref={headerRef} className="sticky top-0 z-10 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80">
       <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-3 px-4 py-3">
         <Hammer className="size-5 text-primary" />
         <h1 className="text-base font-semibold">WRT 固件构建工具</h1>
@@ -110,13 +128,13 @@ function Header({ tab, onGo }: { tab: Tab; onGo: (t: Tab) => void }) {
           {/* 跨页提示：队列是全局串行的，另一页有构建在跑时这一页也会排队。
               不说清楚的话，用户看着"排队中"会以为这一页卡住了。 */}
           {runningElsewhere && other ? (
-            <Badge variant="outline" className="border-warn text-warn" data-testid="other-source-running">
+            <Badge variant="outline" className="border-warn/60 bg-warn/15 text-warn-foreground" data-testid="other-source-running">
               另一页（{SOURCE_LABEL[other]}）正在构建 {runningElsewhere.version} {runningElsewhere.target}/
               {runningElsewhere.subtarget}
               {runningElsewhere.stage ? ` · ${runningElsewhere.stage}` : ''}
             </Badge>
           ) : queuedElsewhere.length > 0 && other ? (
-            <Badge variant="outline" className="border-warn text-warn" data-testid="other-source-queued">
+            <Badge variant="outline" className="border-warn/60 bg-warn/15 text-warn-foreground" data-testid="other-source-queued">
               另一页（{SOURCE_LABEL[other]}）还有 {queuedElsewhere.length} 条排队
             </Badge>
           ) : null}

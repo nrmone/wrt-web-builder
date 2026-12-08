@@ -110,7 +110,7 @@ export function ImageFormatPanel({ backendIssues = [] }: { backendIssues?: SpecP
         />
 
         {hints.map((h, i) => (
-          <p key={i} className="flex items-start gap-1.5 text-xs text-warn" data-testid="image-format-hint" data-index={i} data-device-fs={deviceFsAttr(devFs)}>
+          <p key={i} className="flex items-start gap-1.5 text-xs text-warn-foreground" data-testid="image-format-hint" data-index={i} data-device-fs={deviceFsAttr(devFs)}>
             <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
             {h}
           </p>

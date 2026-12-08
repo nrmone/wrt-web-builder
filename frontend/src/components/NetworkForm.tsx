@@ -222,7 +222,7 @@ function Field(props: {
       </div>
 
       {props.refill ? (
-        <p className="text-xs text-warn" data-testid={`net-refill-${fieldTestId(props.testid)}`}>
+        <p className="text-xs text-warn-foreground" data-testid={`net-refill-${fieldTestId(props.testid)}`}>
           配方里原本填过这一项，但配方不保存密码，需要重填
         </p>
       ) : null}

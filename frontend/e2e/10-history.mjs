@@ -10,6 +10,10 @@
  *
  * 草稿那条也真验：填一半 → 刷新 → 内容还在；并且真读 localStorage 确认
  * 三类口令不在里面（口令存浏览器 = 把后端刚清掉的东西又摆回更容易读的地方）。
+ *
+ * 「清除历史」只走到**取消**（见第 6b 段）：这个脚本跑的是真构建，
+ * 真清会把后面几条断言的素材删掉。真清那一条在 14-dual-source.mjs 第 5b 段
+ * （那里自带数据副本，清坏了无所谓）。
  */
 import { setTimeout as sleep } from 'node:timers/promises'
 
@@ -34,6 +38,11 @@ const fail = (m) => {
 async function apiGet(path) {
   const r = await fetch(`${API}${path}`)
   return { status: r.status, body: await r.json().catch(() => null) }
+}
+
+/** 确认框有没有把"另一页不动"说出来（两页长得一样，不说清边界用户不敢点） */
+function dlgMentionsOtherSource(text) {
+  return /OpenWrt/.test(text) && /不动|不受影响|一条不动/.test(text)
 }
 
 async function waitStatus(id, want, timeout) {
@@ -313,6 +322,37 @@ try {
   const queueBadge2 = await page.getByTestId('history-queue').innerText()
   ok.v &= /队列是空的/.test(queueBadge2) ? log(`跑完之后队列快照：${queueBadge2}`) : fail(`队列快照没收尾：${queueBadge2}`)
   await focusShot(page, 'history-panel', '10-history-done.png')
+
+  // ---------- 6b. 「清除历史」按钮与确认框（只走到取消，不真清） ----------
+  // 这一段钉的是**历史面板这一层**的接线：按钮在不在、点开有没有把数字摆出来、
+  // 取消是不是真的一位都没动。数字对不对、清完另一页还在不在，由 14-dual-source 第 5b 段管。
+  // 不在这里真清的理由见文件头：这个脚本的素材是刚跑出来的两条真构建。
+  {
+    const rowsBefore = await page.locator('[data-testid="history-row"]').count()
+    ok.v &= (await page.getByTestId('history-clear').count()) === 1
+      ? log('历史卡片右上角有「清除历史」')
+      : fail('历史卡片上没有「清除历史」按钮')
+    await page.getByTestId('history-clear').click()
+    await page.getByTestId('history-clear-dialog').waitFor({ timeout: 10_000 })
+    await page.getByTestId('history-clear-preview').waitFor({ timeout: 15_000 })
+    const pv = await page.getByTestId('history-clear-preview').innerText()
+    // 数字必须是后端现算的：这里只断言"摆出来了且不是空的"，具体数值对不对由 14 那条跟磁盘对
+    ok.v &= /\d+ 条/.test(pv) && pv.includes('不能复盘')
+      ? log(`确认框摆出了会删掉什么：${pv.replace(/\s+/g, ' ').slice(0, 70)}…`)
+      : fail(`确认框里的预览不对：${pv.replace(/\s+/g, ' ').slice(0, 160)}`)
+    ok.v &= (await page.getByTestId('history-clear-ib').isChecked()) === false
+      ? log('工具链缓存那个勾默认不勾（删了下次要重下约 120 MB，得用户显式点头）')
+      : fail('工具链缓存默认被勾上了')
+    ok.v &= dlgMentionsOtherSource(await page.getByTestId('history-clear-dialog').innerText())
+      ? log('确认框写清了"只清这一页，另一页不动"')
+      : fail('确认框没说清边界')
+    await page.getByTestId('history-clear-cancel').click()
+    await page.waitForTimeout(600)
+    const rowsAfter = await page.locator('[data-testid="history-row"]').count()
+    ok.v &= (await page.getByTestId('history-clear-dialog').count()) === 0 && rowsAfter === rowsBefore
+      ? log(`点「算了」关掉，${rowsBefore} 条历史一条没少（取消不是"半清"）`)
+      : fail(`取消之后不对劲：对话框还在=${(await page.getByTestId('history-clear-dialog').count()) > 0} 行数 ${rowsBefore}→${rowsAfter}`)
+  }
 
   // ---------- 7. 清草稿 ----------
   await page.getByTestId('draft-clear').click()

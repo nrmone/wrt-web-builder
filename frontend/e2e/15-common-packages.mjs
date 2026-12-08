@@ -21,8 +21,8 @@
  *
  * 数据用仓库 data/ 的副本（/tmp/iwrt-e2e15）：里面有 ImmortalWrt 25.12.2 / ath79 / generic 的
  * profiles 和 mips_24kc 的 feed 索引（10045 个包），**没有**机型专属与内核模块索引 ——
- * 正好是"kmods 判不了"的那条路。库副本是 v7，服务起来会升到 v9，顺带验一次真升级
- * （断言 user_version=9 且 feed 行数没丢）。
+ * 正好是"kmods 判不了"的那条路。库副本是 v7，服务起来会升到 v10，顺带验一次真升级
+ * （断言 user_version=10 且 feed 行数没丢）。
  *
  * 两个下载源都指到 discard 端口（127.0.0.1:9）：这条走查**不碰外网**，
  * 于是"target/kmods 抓取失败"是确定的，而不是取决于当时能不能出网。
@@ -193,9 +193,9 @@ try {
   const feedRows = firstNum(
     sqliteQuery("select count(*) from meta_packages where source='immortalwrt' and version='25.12.2' and scope='feed'"),
   )
-  ok &= ver === 9
-    ? log(`副本库 v7 → 服务起来后 user_version=${ver}（迁移 008/009 跑过）`)
-    : fail(`user_version=${ver}，应为 9`)
+  ok &= ver === 10
+    ? log(`副本库 v7 → 服务起来后 user_version=${ver}（迁移 008/009/010 跑过）`)
+    : fail(`user_version=${ver}，应为 10`)
   ok &= feedRows === 10045
     ? log(`旧库升级后 feed 包索引行数没丢：${feedRows}`)
     : fail(`feed 行数变成 ${feedRows}（应为 10045）`)
@@ -295,6 +295,25 @@ try {
   ok &= (await chipState(page, 'curl'))?.selected === 'false' && (await selectedCount(page)) === afterKmod - 1
     ? log('已选列表里删掉 curl：chip 回到未选中')
     : fail(`删除后 chip 状态：${JSON.stringify(await chipState(page, 'curl'))}`)
+
+  // ══ 4b. 折叠 / 展开：默认展开；收起后 chip 与说明段不渲染，只留一行统计摘要 + 刷新状态；
+  //         折叠状态按源记在 localStorage，reload 后仍是折叠（取数不受折叠影响，所以展开后 chip 立刻在）══
+  await page.getByTestId('common-packages-toggle').click() // 收起
+  ok &= (await page.getByTestId('common-chip-curl').count()) === 0
+    ? log('点标题收起：整份 chip 云与说明段不再渲染')
+    : fail('收起后 chip 仍在 DOM 里')
+  const collapsedSummary = await page.getByTestId('common-packages-summary').innerText()
+  ok &= collapsedSummary.includes('清单 5') && (await page.getByTestId('common-packages-refresh').isEnabled())
+    ? log(`折叠态仍留一行统计摘要 + 可点的「刷新状态」：${collapsedSummary}`)
+    : fail(`折叠态摘要/刷新不对：摘要=${collapsedSummary}`)
+  await page.reload({ waitUntil: 'networkidle' })
+  await page.getByTestId('common-packages-toggle').waitFor({ timeout: 20_000 })
+  ok &= (await page.getByTestId('common-chip-curl').count()) === 0 && (await page.getByTestId('common-packages-summary').count()) === 1
+    ? log('刷新页面：仍是折叠（折叠状态按下载源记在 localStorage），且没先展开再收起的闪烁')
+    : fail('刷新后没保持折叠状态')
+  await page.getByTestId('common-packages-toggle').click() // 展开
+  await page.getByTestId('common-chip-curl').waitFor({ timeout: 10_000 })
+  ok &&= log('再点标题展开：chip 云回来（折叠没影响取数，展开即见）')
 
   // ══ 2a. feed 索引没就绪 → 整块置灰（桩 common-state）════════════════
   await page.route('**/api/packages/common-state*', (route) =>

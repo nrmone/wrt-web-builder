@@ -614,13 +614,19 @@ impl MetaService {
 
         let default_list: Vec<String> = serde_json::from_str(&default_pkgs).unwrap_or_default();
         let device_list: Vec<String> = serde_json::from_str(&device_pkgs).unwrap_or_default();
-        // 出厂包 = 镜像默认 + 机型专属（去重，标注来源，前端灰显用）
+        // 出厂包 = 镜像默认 + 机型专属（去重，标注来源，前端灰显用）。
+        // 中文名只用于显示：持锁期间现取快照（load_snapshot_from 不再加锁，避免死锁）。
+        let i18n_tables = crate::i18n::load_snapshot_from(&db);
         let factory: Vec<Value> = default_list
             .iter()
             .chain(device_list.iter().filter(|p| !default_list.contains(p)))
             .map(|p| {
                 let source = if default_list.contains(p) { "image_default" } else { "device" };
-                json!({ "name": p, "source": source })
+                let mut obj = serde_json::Map::new();
+                obj.insert("name".into(), json!(p));
+                obj.insert("source".into(), json!(source));
+                crate::i18n::apply_i18n_fields(&i18n_tables, p, &mut obj, true, false);
+                Value::Object(obj)
             })
             .collect();
         let images_val: Vec<Value> = serde_json::from_str(&images).unwrap_or_default();
@@ -795,10 +801,10 @@ impl MetaService {
 
     // ------------- 按机型的两类索引：targets/<t>/<sub>/packages 与 kmods -------------
     //
-    // 为什么必须单独抓这两类（docs/常用包清单-ImmortalWrt官方包核实.md §八）：官方有三类仓库，
-    // 只抓 feed 的话库里永远没有 `kmod-*` 与 `autocore` —— 默认清单里 14（ImmortalWrt）/
-    // 12（OpenWrt）个 kmod 会被判成「这个包在当前版本 + 当前机型不存在」，
-    // 选包下拉也搜不到 kmod，而 ImageBuilder 其实装得上它们。
+    // 为什么必须单独抓这两类（实测结论，原 `docs/常用包清单-ImmortalWrt官方包核实.md` §八，文档已删）：
+    // 官方有三类仓库，只抓 feed 的话库里永远没有 `kmod-*` 与 `autocore` —— 这些名字
+    // 会被判成「这个包在当前版本 + 当前机型不存在」，选包下拉也搜不到 kmod，
+    // 而 ImageBuilder 其实装得上它们。
     // 它们是**按 subtarget** 的（ramips 的 mt7620 与 mt7621 同为 mipsel_24kc，内容却不同），
     // 所以入库与查询都带 target/subtarget 两列，不能只按 arch。
 
@@ -1223,10 +1229,20 @@ impl MetaService {
             |r| r.get(0),
         )?;
 
+        // 中文名只用于显示：持锁期间现取快照（load_snapshot_from 不再加锁，避免死锁）。
+        let i18n_tables = crate::i18n::load_snapshot_from(&db);
         let items: Vec<Value> = rows
             .into_iter()
             .filter(|(n, _, _, _)| !exclude.iter().any(|e| e == n))
-            .map(|(n, v, feed, scope)| json!({ "name": n, "version": v, "feed": feed, "scope": scope }))
+            .map(|(n, v, feed, scope)| {
+                let mut obj = serde_json::Map::new();
+                crate::i18n::apply_i18n_fields(&i18n_tables, &n, &mut obj, true, true);
+                obj.insert("name".into(), json!(n));
+                obj.insert("version".into(), json!(v));
+                obj.insert("feed".into(), json!(feed));
+                obj.insert("scope".into(), json!(scope));
+                Value::Object(obj)
+            })
             .collect();
         Ok(json!({
             "source": source.slug(), "version": version, "arch": arch,

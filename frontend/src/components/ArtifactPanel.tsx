@@ -19,7 +19,6 @@ import {
 } from '@/lib/artifacts'
 import { fmtBytes, fmtTime } from '@/lib/format'
 import { isRunning } from '@/lib/builds'
-import { SOURCE_LABEL, otherSource, type Source } from '@/lib/source'
 import { useApi } from '@/lib/useApi'
 
 /**
@@ -38,12 +37,13 @@ import { useApi } from '@/lib/useApi'
  *    本来就不在官方发布清单里），不是失败信号，文案要分开写。
  */
 /**
- * `source` 是**这一页**的源，不是这条构建的源。两者不一致只有一种来路：
- * 从 `?build=<id>` 链接（收藏、发给别人）进来时落到了另一页。
- * 这里不隐藏也不跳转，只写清楚它是哪一源的构建 ——
- * 产物文件本身照常可下载，藏起来只会让人以为链接坏了。
+ * 这里没有 `source` prop：`?build=` 深链已在 BuildPage 按源收口
+ * （规则与单测见 lib/deeplink.ts，定案见 plans/fix-cross-source-build-deeplink.md）——
+ * 传下来的 `buildId` 必然属于本页的源，跨源的那条根本到不了这里。
+ * 以前这里有一条"这条构建属于 X，不是本页的 Y"的跨源说明，收口后不可达，已删。
+ * 改深链逻辑前先看 deeplink.ts，别在面板里重新加一套归属判断。
  */
-export function ArtifactPanel({ source, buildId }: { source: Source; buildId: string | null }) {
+export function ArtifactPanel({ buildId }: { buildId: string | null }) {
   const detail = useApi<BuildDetail>(buildId ? `/builds/${buildId}` : '/builds', undefined, Boolean(buildId))
   const d = detail.data
   const running = isRunning(d?.status)
@@ -56,7 +56,6 @@ export function ArtifactPanel({ source, buildId }: { source: Source; buildId: st
     return () => clearInterval(t)
   }, [running, refresh])
 
-  const crossSource = Boolean(d && d.source && d.source !== source)
   const artifacts = useMemo(() => (d ? sortArtifacts(d.artifacts) : []), [d])
   const downloadable = artifacts.filter((a) => a.present).length
 
@@ -66,12 +65,6 @@ export function ArtifactPanel({ source, buildId }: { source: Source; buildId: st
         <div className="flex items-start justify-between gap-4">
           <div>
             <CardTitle className="text-base">10. 产物下载</CardTitle>
-            {crossSource ? (
-              <p className="text-xs text-[var(--warn)]" data-testid="artifact-cross-source">
-                这条构建属于 {SOURCE_LABEL[otherSource(source)]}，不是本页的 {SOURCE_LABEL[source]} —— 多半是从收藏的
-                ?build= 链接进来的。文件与下载链接照常可用。
-              </p>
-            ) : null}
             <CardDescription>
               下载完请自己对一下：<span className="font-mono">sha256sum 文件名</span> 应与下面这列一致。
               日常升级用 sysupgrade，救砖才用 factory / initramfs。
@@ -136,7 +129,7 @@ function ArtifactTable({ artifacts, kept, status }: { artifacts: Artifact[]; kep
   return (
     <div className="space-y-2">
       {!kept ? (
-        <p className="rounded-md border border-warn/50 bg-warn/10 p-2 text-xs text-warn" data-testid="artifact-pruned">
+        <p className="rounded-md border border-warn/50 bg-warn/10 p-2 text-xs text-warn-foreground" data-testid="artifact-pruned">
           这条构建的产物文件已按保留策略删掉（只保留最近若干次构建的文件）。清单、日志和 sha256 都还在，要文件请重新构建。
         </p>
       ) : null}

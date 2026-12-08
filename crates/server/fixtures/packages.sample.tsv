@@ -1,0 +1,6 @@
+pkg	zh	note	cat
+luci-app-ttyd	ttyd 网页终端	ttyd：在网页中共享终端的命令行工具。	
+luci-app-ddns	动态 DNS	动态 DNS 客户端(ddns-scripts)的 LuCI 界面。	
+luci-app-openclash	OpenClash	OpenClash(Clash 规则代理)的 LuCI 界面。	代理与VPN
+luci-app-LingTiGameAcc	灵缇加速器	灵缇游戏加速器	网络
+luci-app-tailscale-community	Tailscale（社区版）	基于 WireGuard 协议的简单易用虚拟局域网服务	组网与内网穿透

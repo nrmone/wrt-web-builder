@@ -1,4 +1,7 @@
-import type { BuildSummary, BuildsResponse } from '@/api/types'
+import type { BuildSummary, BuildsResponse, ClearPreview, ClearResult } from '@/api/types'
+// 相对路径 + `.ts` 后缀：这个文件也要能被 `node --test` 直接跑（没有打包器，
+// `@/` 别名在那里解析不了 —— 写别名的后果是单测直接 ERR_MODULE_NOT_FOUND）。
+import { fmtBytes } from './format.ts'
 
 /**
  * 构建历史列表的显示规则（docs/api.md §12）。
@@ -106,4 +109,42 @@ export function artifactText(kept: boolean, count: number): { text: string; prun
 /** 列表里那串坐标：短、可扫，且不会把 subtarget 和机型揉在一起 */
 export function coordText(b: { version: string; target: string; subtarget: string; profile_key: string }): string {
   return `${b.version} / ${b.target} / ${b.subtarget} / ${b.profile_key}`
+}
+
+/**
+ * 确认框里"会删掉什么"的那几行（`ClearPreview` → 文案）。
+ *
+ * 为什么逐条列而不是一句"确定要删除吗"：这个操作横跨数据库记录、本地固件文件、
+ * 构建机残留、工具链缓存四处，用户点确认前得知道每一处会掉多少。
+ * 只给一句"确定吗"，等于让人闭着眼睛签不可逆操作。
+ */
+export function clearPreviewLines(p: ClearPreview): string[] {
+  const lines = [
+    `构建记录 ${p.builds} 条（含日志、产物清单、sha256 —— 删了不能复盘）`,
+  ]
+  if (p.artifact_files > 0) {
+    lines.push(`本地产物文件 ${p.artifact_files} 个 / ${fmtBytes(p.artifact_bytes)}（${p.artifact_builds} 条构建的固件文件）`)
+  } else {
+    lines.push('本地产物文件：没有（固件早被保留策略清掉了，记录还留着）')
+  }
+  return lines
+}
+
+/** 工具链缓存那一行（勾选框的标签）。没勾之前也要说清"勾了会怎样"。 */
+export function clearIbLine(p: ClearPreview): string {
+  // 扫不动 ≠ 没有。两者都显示成"0 个"的话，用户会以为没东西可清而放过它，
+  // 而实际上缓存还占着盘 —— 得把原因说出来。
+  if (p.ib_error) return `ImageBuilder 工具链缓存：读不到（${p.ib_error}）`
+  if (p.ib_dirs === 0) return `ImageBuilder 工具链缓存：这一源没有缓存组合（0 个）`
+  return `同时清除该源的 ImageBuilder 工具链缓存：${p.ib_dirs} 个组合 / ${fmtBytes(p.ib_bytes)}`
+}
+
+/** 清除完成后的那句话（列表上面那条提示）。有没删干净的路径时要顶上去说。 */
+export function clearResultText(r: ClearResult): string {
+  const bits = [`已清除 ${r.deleted_builds} 条构建记录`, `连带删掉 ${r.deleted_events} 行日志`]
+  if (r.artifact_dirs > 0) bits.push(`${r.artifact_dirs} 个产物目录 / ${fmtBytes(r.freed_bytes)}`)
+  if (r.ib && r.ib_dirs > 0) bits.push(`工具链缓存 ${r.ib_dirs} 个组合 / ${fmtBytes(r.ib_freed_bytes)}`)
+  let s = bits.join('，')
+  if (r.failed.length) s += `。有 ${r.failed.length} 处没删干净：${r.failed.join('；')}`
+  return s
 }

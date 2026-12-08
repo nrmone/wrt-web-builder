@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react'
 
-import type { SpecProblem } from '@/api/types'
+import type { BuildDetail, SpecProblem } from '@/api/types'
 import { ArtifactPanel } from '@/components/ArtifactPanel'
 import { BuildPanel } from '@/components/BuildPanel'
 import { DevicePicker } from '@/components/DevicePicker'
@@ -11,7 +11,9 @@ import { PackagePicker } from '@/components/PackagePicker'
 import { RecipePanel } from '@/components/RecipePanel'
 import { ThirdPartyEditor } from '@/components/ThirdPartyEditor'
 import { VersionPicker } from '@/components/VersionPicker'
+import { adoptBuildId, buildParamFromSearch, ownerFromDetail } from '@/lib/deeplink'
 import type { Source } from '@/lib/source'
+import { useApi } from '@/lib/useApi'
 import { ApplyResultProvider } from '@/state/applyResult'
 import { DeviceDetailProvider } from '@/state/device'
 import { SpecProvider } from '@/state/spec'
@@ -46,14 +48,34 @@ function BuildForm({ source }: { source: Source }) {
   const [backendIssues, setBackendIssues] = useState<SpecProblem[]>([])
   // 第 9 步刚提交的那条（实时视图在看它）：历史详情遇到同一条就不再挂第二条日志流
   const [liveBuild, setLiveBuild] = useState<string | null>(null)
-  // 第 9/10 步跟着这条构建（产物区 + 历史详情）。初始值取 ?build=<id>：
-  // 产物地址（含文件名）是个可以收藏 / 发给别人的链接，也让历史列表有一个现成的入口。
-  // 这条链接可能落到"不是它那一源"的页面上（构建 ID 不带源信息），
-  // 那种情况由 ArtifactPanel 顶部那条提示说清楚，不在这里跳转或隐藏。
-  const [openBuild, setOpenBuild] = useState<string | null>(() => new URLSearchParams(window.location.search).get('build'))
+  // 第 9/10/11 步跟着这条构建。两个来路，可信度不同（收口规则见 lib/deeplink.ts）：
+  // - URL 的 ?build=（收藏 / 发给别人的深链）：只是候选，可能是另一页的构建。
+  //   先拿详情接口问一次归属，确认属于本页才交给产物区 / 历史面板；属于另一页
+  //   就永久当没有 —— **URL 原样保留**，切回原页会重新读到并自动接回。
+  // - 本页自己的动作（刚提交 / 点了本页历史里的一行）：必然属于本页，直接生效。
+  const [deep, setDeep] = useState<string | null>(() => buildParamFromSearch(window.location.search))
+  const [manual, setManual] = useState<string | null>(null)
+
+  // 归属校验：只对"有 URL 候选、且还没被本页动作替换"的那条发。
+  // 详情接口（GET /api/builds/{id}）的 source 字段现成就有，不加接口、不改库。
+  // 代价是挂载时多一次本地 SQLite 读的来回；不这样做的替代方案是让两个面板
+  // 各自拿详情去判 —— 省这一次请求，但 BuildWatch 的日志流不等详情，另一页的
+  // 日志会先流出来一半再被"追认"隐藏，用户会看到一闪而过的错误内容。
+  const pendingCheck = deep !== null && deep !== manual ? deep : null
+  const check = useApi<BuildDetail>(pendingCheck ? `/builds/${pendingCheck}` : '/builds', undefined, pendingCheck !== null)
+  const owner = ownerFromDetail({
+    pageSource: source,
+    loading: check.loading,
+    notFound: check.error?.status === 404,
+    detailSource: check.data?.source ?? null,
+  })
+  // 真正交给下游的 id：校验没回来先当没有（空态，不闪别人的内容）；
+  // 404 照旧交下去 —— 那是"这条不存在"，三句"读不到"文案保持现状。
+  const openBuild = adoptBuildId({ candidate: manual ?? deep, owner, createdHere: manual !== null })
 
   const openFromHistory = useCallback((id: string | null) => {
-    setOpenBuild(id)
+    setManual(id)
+    setDeep(id) // URL 马上要写成 id（或清掉），深链候选同步跟上，免得校验对着旧候选再跑
     const url = new URL(window.location.href)
     if (id) url.searchParams.set('build', id)
     else url.searchParams.delete('build')
@@ -89,9 +111,20 @@ function BuildForm({ source }: { source: Source }) {
         }}
       />
 
-      <ArtifactPanel source={source} buildId={openBuild} />
+      <ArtifactPanel buildId={openBuild} />
 
-      <HistoryPanel source={source} openId={openBuild} onOpen={openFromHistory} liveId={liveBuild} />
+      <HistoryPanel
+        source={source}
+        openId={openBuild}
+        onOpen={openFromHistory}
+        liveId={liveBuild}
+        onCleared={() => {
+          // 清完之后指向的构建已经不存在了：产物区、`?build=`、第 9 步的实时视图
+          // 三处一起复位。留着任何一个，页面都会对着一个查不到的构建 id 转圈。
+          openFromHistory(null)
+          setLiveBuild(null)
+        }}
+      />
     </>
   )
 }

@@ -208,7 +208,10 @@ ImmortalWrt 360 个机型、OpenWrt 372 个；出厂包 38 条 vs 29 条（`wpad
   ],
   "default_packages": ["base-files", "… 共 38 项"],
   "device_packages": ["kmod-usb-chipidea2"],
-  "factory_packages": [ { "name": "base-files", "source": "image_default" } ],
+  "factory_packages": [
+    { "name": "base-files", "source": "image_default", "zh": null, "note": null },
+    { "name": "luci-app-ttyd", "source": "image_default", "zh": "ttyd 网页终端", "note": "ttyd：在网页中共享终端的命令行工具。" }
+  ],
   "factory_package_count": 39,
   "supported_devices": [],
   "image_prefix": "…",
@@ -219,6 +222,7 @@ ImmortalWrt 360 个机型、OpenWrt 372 个；出厂包 38 条 vs 29 条（`wpad
 ```
 
 - `factory_packages` 是给"出厂包灰显、不可取消"用的：`source = image_default`（镜像默认，此例 38 个）或 `device`（机型专属，此例 1 个）。
+- `zh` / `note` 来自包名中文名数据源（§5 末尾「包名中文名」一节），**只用于显示**：`null` = 没有中文名，前端照显英文原名（不是空串）。`note` 是上游备注，前端拿它当 chip 的悬停提示。这两个字段**不参与**出厂包判定 —— 判定只看 `name` + `source`。
 - `images[]` 是官方声明的产物清单（P2 的产物列表要和它对上）。
 
 ## 5. 可选包
@@ -232,8 +236,8 @@ ImmortalWrt 360 个机型、OpenWrt 372 个；出厂包 38 条 vs 29 条（`wpad
   "version": "24.10.7", "arch": "mips_24kc", "query": "wpad",
   "matched_total": 12,
   "packages": [
-    { "feed": "base", "name": "wpad", "version": "2024.09.15~5ace39b0-r3", "scope": "feed" },
-    { "feed": "", "name": "kmod-nft-offload", "version": "6.6.159-1", "scope": "kmods" }
+    { "feed": "base", "name": "wpad", "version": "2024.09.15~5ace39b0-r3", "scope": "feed", "zh": null, "note": null, "cat": null },
+    { "feed": "", "name": "kmod-nft-offload", "version": "6.6.159-1", "scope": "kmods", "zh": null, "note": null, "cat": null }
   ]
 }
 ```
@@ -248,6 +252,7 @@ ImmortalWrt 360 个机型、OpenWrt 372 个；出厂包 38 条 vs 29 条（`wpad
   只按 arch 存索引会让两个子目标的内核模块互相盖掉（测试 `kmod_rows_stay_per_subtarget`）。
 - **首次查某个 (version, arch) 会下载该 arch 全部 feed 的索引（实测 9843 个包、5 个 feed，可能几十秒）**。建议进入机型选择页后就后台调 `POST /api/packages/index`，或者在搜索框转圈时提示"首次建立包索引中"。
 - 同一 `q` 换版本会拿到不同版本串（24.10.7 → `2024.09.15~…-r3`；25.12.2 → `2025.08.26~…-r6`），因为 24.10.x 是 ipk/opkg 索引、25.12.x 是 apk 索引，后端两种格式都能读。
+- `zh` / `note` / `cat` 来自包名中文名数据源（§5 末尾「包名中文名」一节），**只用于在候选行里内联显示中文名**：`zh` 是中文名（`null` = 没命中，照显英文原名），`note` 是上游备注（悬停提示），`cat` 是分类（前端目前不用，仅随包带上）。这三个字段**不参与搜索匹配、不参与包存在性校验** —— 用中文名搜是搜不到的，校验也只认英文包名。
 
 ### `POST /api/packages/index?source=&version=&arch=&force=1[&target=&subtarget=]`
 
@@ -302,10 +307,10 @@ ImmortalWrt 360 个机型、OpenWrt 372 个；出厂包 38 条 vs 29 条（`wpad
   "factory_basis": "default_packages",
   "factory_count": 59,
   "items": [
-    { "name": "luci", "state": "factory" },
-    { "name": "curl", "state": "selectable", "scope": "feed" },
-    { "name": "zsh", "state": "not_in_index", "scope": "feed" },
-    { "name": "kmod-nft-fullcone", "state": "unverified", "scope": "kmods" }
+    { "name": "luci", "state": "factory", "zh": null },
+    { "name": "curl", "state": "selectable", "scope": "feed", "zh": null },
+    { "name": "zsh", "state": "not_in_index", "scope": "feed", "zh": null },
+    { "name": "kmod-nft-fullcone", "state": "unverified", "scope": "kmods", "zh": null }
   ]
 }
 ```
@@ -324,12 +329,79 @@ ImmortalWrt 360 个机型、OpenWrt 372 个；出厂包 38 条 vs 29 条（`wpad
 - `factory_basis`：出厂判据用了哪份数据（`default_packages` + 该 profile 的 `device_packages`）。
   这是**近似**判据（ImageBuilder 真正的出厂集是产物 `.manifest`），所以 UI 文案写"固件里本来就有"而不是"不需要装"。
 - `profile` 可不给：不给就只按 `default_packages` 判出厂（少掉机型专属驱动那一组），此时 `factory_basis` 会写明。
+- `items[].zh` 来自包名中文名数据源（§5 末尾「包名中文名」一节），**只用于在 chip 上内联显示中文名**（`null` = 没命中，照显英文原名）。它**不参与** `state` 判定、也不参与包存在性校验。
 
 包索引按 **(source, version, arch)** 存，两源不共用一份。实测同一个 (24.10.7, mips_24kc) 全部 feed 合并后：
 ImmortalWrt **9843** 个包、OpenWrt **9236** 个（两边都是 5 个 feed：base / luci / packages / routing / telephony，
 但内容不是同一套）；其中 `luci-i18n-*-zh-cn` 中文语言包 ImmortalWrt **146** 个、OpenWrt **91** 个 ——
 ImmortalWrt 的中文本地化更全，但不是"只有它有"。共用索引的后果：在 OpenWrt 页搜到只属于另一站的包，
 提交后要到构建期 `make image` 才报装不上，日志里看不出这包本来就不在这一站。
+
+**包名中文名（i18n）** —— 构建页的包名（搜索候选、已选 / 常用 / 出厂 chip）旁边会内联显示中文名。数据来自上游维护的对照表 [`nrmone/wrt-packages-i18n`](https://github.com/nrmone/wrt-packages-i18n)（约几百行，以 `luci-app-*` 为主），本服务是**只读消费方**：抓进 SQLite、只用于显示。三条硬边界（容易误会，单独说清）：
+
+1. **只用于显示**：中文名不写进 `PACKAGES=`、不进构建参数、不参与包名校验（`packages_exist` 只认英文名）。
+2. **不支持用中文名搜索**：搜索接口只按英文包名匹配，搜索框输中文搜不到。
+3. **失败静默回退 + 显式告警**：抓取失败或没命中时界面照显英文原名（像没这功能一样），但 `status` 的 `last_error` 会记原因、构建页顶部出告警条 —— 不会无声无息消失。
+
+数据源地址用环境变量 `IWRT_PKG_I18N_BASE` 配置（默认 `https://cdn.jsdelivr.net/gh/nrmone/wrt-packages-i18n`，见 `.env.example`）。抓取时机：服务启动一次 + 搭现有定时元数据刷新的便车 + 手动「立即更新」。**没有开关**（功能本身只读，关掉只会让界面中英混排不一致）。下面三个接口都**不分下载源**（中文名表是全局的，与 `source` 无关，不用带 `source` 参数）。
+
+### `GET /api/packages/i18n/status`
+
+本地快照状态 + 数据源配置。**只读本地库、不打网络**（构建页每次加载都读它，不能让它每次去打 jsDelivr）：
+
+```json
+{
+  "base_url": "https://cdn.jsdelivr.net/gh/nrmone/wrt-packages-i18n",
+  "env_key": "IWRT_PKG_I18N_BASE",
+  "using_default": true,
+  "version": "2026.12.6",
+  "schema_version": 1,
+  "row_count": 277,
+  "alias_count": 6,
+  "fetched_at": 1795540973,
+  "last_error": null,
+  "supported_schema_version": 1,
+  "updating": false
+}
+```
+
+- 从没抓到过 / 抓过但失败且无数据：`version` / `schema_version` / `row_count` / `alias_count` / `fetched_at` 都是 `null`（前端显示「还没抓过」），`last_error` 带原因。
+- `using_default`：当前地址是否就是内置默认（前端据此区分「默认」与「自定义镜像」）。
+- `updating`：是否正有一次更新在跑（运行时状态，由 API 层合并进响应）。`true` 时前端把「立即更新」按钮置灰。
+- `last_error` 非 null 但 `row_count` 有值 = 「有旧数据、但最近一次抓取失败了」：界面照用旧数据显示中文名，同时出告警条。
+
+### `POST /api/packages/i18n/lookup`
+
+按包名批量查中文名。给**已选包 chip** 用（草稿 / 配方里的名字没有别的来路能带中文名）。请求体 `{"names":[…]}`，**最多 500 个**（超了 400 —— 中文名表就几百行，一次塞几千个没有合理场景）：
+
+```json
+// 请求
+{ "names": ["luci-app-ttyd", "curl"] }
+// 响应（只回命中的）
+{
+  "version": "2026.12.6",
+  "items": {
+    "luci-app-ttyd": { "zh": "ttyd 网页终端", "note": "ttyd：在网页中共享终端的命令行工具。", "cat": "" }
+  }
+}
+```
+
+- **只回命中的**：`curl` 没命中就不进 `items`，前端按「没有中文名」处理（照显英文原名）。
+- `version` 是本地快照的版本号（没抓过则 `null`）—— 前端拿它判断「这批中文名是基于哪一版数据」。
+- `note` / `cat` 上游没填时是空串 `""`（不是 `null`）；前端统一把空串 / 缺失收敛成「不显示」，不用各自判空串。
+- 解析走后端唯一一份的多步回退（精确 → i18n 语言包剥离 → alias → 大小写不敏感），**前端绝不自己再匹配一遍**（两边规则会漂移）。
+
+### `POST /api/packages/i18n/update`
+
+手动「立即更新」（设置页那颗按钮）。无请求体。响应：
+
+```json
+{ "status": "updated", "version": "2026.12.6", "row_count": 277 }
+```
+
+- `status`：`updated`（拉到新版并入库）/ `up_to_date`（已是最新，`row_count` 顺带带上当前行数）。
+- 撞上进行中的更新（启动那次 / 别处的手动更新）→ **409**（与 `POST /api/refresh` 同口径）。
+- 上游 `SCHEMA_VERSION` 高于本程序认识的值 → **拒绝入库、继续用旧数据**，原因写进 `last_error`（上游改列序时入库会把 `note` 当 `cat` 存，界面显示错位文本）。
 
 ## 6. 元数据状态
 
@@ -613,7 +685,7 @@ ImmortalWrt 的中文本地化更全，但不是"只有它有"。共用索引的
 | `missing_tool` | error | 缺 make/wget/flock/tar/sha256sum/**git**（`wget` 是实测补的：`make image` 组镜像时 ImageBuilder 自己会调它；`git` 是 snapshots 实测补的：IB 生成 `profiles.json` 那一步的脚本调 `git rev-parse HEAD`，见 §15 的 `missing_build_tool`） | ssh 模式给可复制的 `sudo apt-get update && sudo apt-get install -y <apt 包名>`（工具名≠包名：flock 属 util-linux、sha256sum 属 coreutils）；本机模式改 Dockerfile —— 容器里没有 sudo，照抄 apt 命令只会得到 `sudo: command not found` |
 | `missing_optional_tool` | warn | 缺 file / openssl | 说明缺 openssl 时 root 密码改走设备端设置 |
 | `ib_cache_not_writable` | error | 工具链缓存目录（`<IWRT_DATA_DIR>/ib_cache`，派生、不可配）建不出文件。本机模式最常见是数据目录属主与 `user:` 不成对；ssh 模式是**构建机上没有这个路径**（路径按构建机自己的文件系统解释，切 ssh 前要预建） | `fix` 里带可复制的 `mkdir -p … && chown -R …` 命令，照抄即可 |
-| `workdir_not_writable` | error | 工作目录（`<IWRT_DATA_DIR>/builder`，同样派生）建不出文件 | 同上：`fix` 给可复制命令。本机模式别忘了根因常在宿主机目录权限（docker 首次创建是 root 755），见 README「一」 |
+| `workdir_not_writable` | error | 工作目录（`<IWRT_DATA_DIR>/builder`，同样派生）建不出文件 | 同上：`fix` 给可复制命令。本机模式别忘了根因常在宿主机目录权限（docker 首次创建是 root 755），见 [`数据与配置.md`](数据与配置.md) 与 [`常见问题.md`](常见问题.md) |
 | `check_failed` | warn | 探测命令本身没跑成 | 只显示 `detail`，不猜原因 |
 | `repo_index_skew` | warn | 官方 `snapshots` 的 **target 包索引**与 **arch 基础包索引**不是同一次构建（相差 > 3 天）。`detail` 带两个日期与相差天数 | **不挡构建**，但要提前说：两侧不同期时机型出厂包依赖的库很可能在旧索引里不存在，最后会挂在 `packages_unresolvable` 上。`fix` 里给了在构建机上自证的命令 |
 | `not_checked` | skipped | 没带机型坐标（或查不到该机型的 arch），没法比两侧索引 | 灰，不解释原因即可 |
@@ -858,11 +930,99 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
 
 **串行**：`running` 最多一条。两条 `make image` 共用一份 ImageBuilder 会互相污染（A 上传的 ipk 会混进 B 的固件），所以队列一次只放一个 —— 排队不是限流，是正确性要求。
 
+### 12.1 清除前的预览 `GET /api/builds/clear-preview?source=`
+
+**只读**：一个字节都不删，只回答"你会删掉什么"。确认框里的每一个数字都来自这里 ——
+前端不要自己数（要删的东西横跨数据库、本地磁盘、构建机三处，前端只看得见数据库那一处）。
+
+```console
+$ curl 'http://127.0.0.1:8080/api/builds/clear-preview?source=immortalwrt'
+```
+
+```json
+{
+  "source": "immortalwrt", "label": "ImmortalWrt",
+  "builds": 23, "artifact_builds": 3, "artifact_files": 8, "artifact_bytes": 138412032,
+  "ib_dirs": 1, "ib_bytes": 1610612736, "ib_error": null,
+  "blocked": false, "blocked_builds": []
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `builds` | 该源的构建记录条数（含日志、产物清单、sha256） |
+| `artifact_builds` / `artifact_files` / `artifact_bytes` | 其中"本地产物目录还在"的构建条数、文件个数、字节数。数字来自逐条遍历 `data/builds/<id>`，**只数文件**（不含目录自身占的空间） |
+| `ib_dirs` / `ib_bytes` | 该源在 `ib_cache/` 里的工具链组合数与字节数。**按目录名前缀挑**（`immortalwrt-…` / `openwrt-…`），另一源的组合不在里面。字节数是 `du -sb`（含目录自身），与上一行的口径不同 —— 两处刻意都用"用户眼里的占用"，不强行统一 |
+| `ib_error` | 工具链缓存扫不动时的原因（构建机连不上、目录权限不对）。有值时 `ib_dirs`/`ib_bytes` 都是 0，确认框那一行要显示"读不到"而**不是**"0 个组合" —— 那是另一个意思（真的没有缓存）。为什么不整次报错：记录与本地产物是一定清得掉的，为"读不到构建机"把按钮废掉不划算 |
+| `blocked` / `blocked_builds` | **本页**有 `queued`/`running` 的构建时 `blocked=true`，`blocked_builds` 点名是哪几条。此时 §12.2 会回 409 |
+
+**为什么 `blocked` 只看本页**：另一页正在跑的构建用的是另一源的 IB 组合与另一批构建目录，
+跟这次要删的东西没有交集，拦着它没道理。反过来若本页有在跑的却放行，那次构建会中途发现
+产物目录被抽走，报出来的错与真因毫不相干（"找不到文件"），排查的人根本联想不到是有人清了历史。
+
+错误：400 `invalid_request`（缺 `source` 或值不认识，同 §10）。
+
+### 12.2 执行清除 `POST /api/builds/clear?source=&ib=`
+
+删掉**这一源**的构建记录与构建产物。**不可逆**，所以前端必须走 §12.1 的预览 + 二次确认。
+
+| 参数 | 说明 |
+|---|---|
+| `source`（必填） | 清哪一源。缺了/不认识 → 400 `invalid_request` |
+| `ib`（可选） | `1` / `true` = 连该源的工具链缓存一起清。默认不清 —— 删了下次构建要重新下载约 120 MB 的工具链，慢线可能几十分钟，这个代价要用户显式点头 |
+
+```console
+$ curl -X POST 'http://127.0.0.1:8080/api/builds/clear?source=immortalwrt&ib=1'
+```
+
+```json
+{
+  "source": "immortalwrt",
+  "deleted_builds": 23, "deleted_events": 1204, "deleted_artifact_rows": 41,
+  "artifact_dirs": 3, "freed_bytes": 138412032,
+  "ib": true, "ib_dirs": 1, "ib_freed_bytes": 1610612736,
+  "remote_build_dirs": [], "failed": []
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `deleted_builds` / `deleted_events` / `deleted_artifact_rows` | 从 `builds` / `build_events` / `artifacts` 三张表各删了多少行（一个事务） |
+| `artifact_dirs` / `freed_bytes` | 删掉的本地产物目录个数与字节数 |
+| `ib` | 这次**有没有按用户要求**连缓存一起清。`ib_dirs=0` 而 `ib=true` 表示要求了但没扫到/没删成 —— 看 `failed` |
+| `remote_build_dirs` | 构建机上被一并清掉的残留构建目录名（`<workdir>/builds/<id>`，与库里的 id 求交集） |
+| `failed` | 没删干净的路径 + 原因。**不影响"记录已删"这个结论**，但要显示出来，别只在日志里留一行 |
+
+**执行顺序是刻意的：先删文件，最后删库。** 反过来（先删库）一旦删文件失败，
+磁盘上就留下一批**没有任何记录指向**的孤儿目录 —— 保留策略是按 `builds` 表挑目标的，
+再也扫不到它们，只能人工去 `rm`。现在这个顺序最坏情况是"记录还在、文件没了"，
+那个状态页面本来就会显示（`artifacts_kept=false` → "产物已清理"），也能重试。
+
+**扫不动构建机不中断**：残留目录与工具链缓存都要经 runner 去构建机上扫，
+连不上时记进 `failed` 继续走，不为一句"构建机连不上"把整次清空中断
+（用户只能再点一遍，而第二遍还是卡在同一个地方）。与 `sweep_stale_remote_builds` 同口径。
+
+**没有源前缀的老缓存目录，两个源都不认领**：双源上线前落下的 `ib_cache/<key>` 目录名里
+没有源信息，猜它是谁的风险比留着大 —— 它仍受 `ib_max_gb` 的 LRU 管（§16）。
+
+错误：
+
+| HTTP | code | 情况 |
+|---|---|---|
+| 400 | `invalid_request` | 缺 `source` 或值不认识 |
+| 409 | `build_running` | 本页有构建在排队或正在跑。`detail.build_ids` 给出是哪几条，文案要点名 |
+
+> 清的是**历史**，不是"当前这一条"。要中止一条正在跑的构建仍然只能等它跑完或重启服务（见 §13 末尾）。
+
 ## 13. 构建详情 `GET /api/builds/{id}`
 
-详情**不需要 `source`**：记录行里存着它自己的源。`?build=<id>` 深链因此能落到任意一页 ——
-落到另一页时产物区会写一句"这条构建属于 ImmortalWrt，不是本页的 OpenWrt"，文件与下载链接照常可用
-（不写这句的话，用户会以为这条构建是自己这一页失败的，或者产物不该下载）。
+详情**不需要 `source`**：记录行里存着它自己的源。`?build=<id>` 深链由**前端按源收口**
+（2026-12-06 决定，见 `内部决策记录 05`）：每个构建页只认属于自己这一源的 id，
+落到另一页时这一页**等同没有 `?build=`** —— 普通空态，不显示跨源说明、不给切页指引；
+URL 原样保留，切回原来那页自动接回。接口本身仍不分源（跨源请求照样返回详情与文件），
+收口是页面展示层的事，不是访问控制层的事。「id 不存在」是另一回事：页面上三句
+「读不到」文案照旧（产物区 `build_not_found`、历史区「不在最近 N 条里」、回放区「读不到这条构建…」），
+不顺手静默。
 
 ```json
 {
@@ -928,7 +1088,7 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
 | `summary.disabled_official_images` | 官方清单里被用户关掉的开关点名没产出的条目 `{name, symbol}`。它与 `missing_official_images` **刻意分开**：前者是「你让它别做的」，后者是「ImageBuilder 做不出来/构建真失败了」，混在一起用户就没法区分「我的选择生效了」和「构建坏了」。2026-12-04 起条目多一个 `gates` 数组：这条产物在生产线上每道门的本次状态（根文件系统底盘 → 格式开关 → 引导二级门）。只有 `symbol` 一个归因会出现「你勾的是 VMDK、看到的却是 EXT4FS 没勾」的误导，门链把每一道门说全（`内部设计记录 04` §9.10）；老构建没有这个字段 |
 | `summary.extra_image_artifacts` | 产物目录里出现、但官方清单没有、且扩展名在镜像白名单里的文件（第 7 步勾了 ext4/targz/虚拟盘时会出现）。它们可以下载，产物区要标注「官方清单没有此文件，本次按你选的格式生成」 |
 | `summary.ib.reused` | 这次有没有命中 `ib/` 缓存（`false` = 真下了一次） |
-| `summary.artifacts_pruned` / `summary.ib_evicted` | 这次收尾时保留策略删了什么：前者是被清掉产物文件的**其它**构建 id（设置页 `keep_build_artifacts`，§16，默认 10），后者是被 LRU 淘汰的 `ib/` 组合目录（`IWRT_IB_MAX_GB`，默认 20 GB）。两者都只是"发生了什么"的记录，**不影响本次构建结论**；对应的人话说明在同一次构建的日志 `stage=清理` 里 |
+| `summary.artifacts_pruned` / `summary.ib_evicted` | 这次收尾时保留策略删了什么：前者是被清掉产物文件的**其它**构建 id（设置页 `keep_build_artifacts`，§16，默认 10，**按源各算 N 个** —— 两边各留最近 10 个，不会一边的构建把另一边的产物挤掉），后者是被 LRU 淘汰的 `ib/` 组合目录（`IWRT_IB_MAX_GB`，默认 20 GB）。两者都只是"发生了什么"的记录，**不影响本次构建结论**；对应的人话说明在同一次构建的日志 `stage=清理` 里 |
 | `summary.thirdparty_packages` | 本次实际要烘进固件的第三方**包名**（不是文件名）：ipk 读 `control` 里的 `Package`，apk 读 `.PKGINFO` 的 `pkgname`，25.12 官方 apk 是 ADB 二进制格式读不到字段时按文件名切（`htop-3.5.3-r1.apk` → `htop`）。填了「包名」则这份名单已按白名单收窄（= 扫到的 ∩ 用户填的）。这些名字会被一并送进 `make image` 的 `PACKAGES`，并且逐个到 manifest 里核对 —— 没对上就判失败（`thirdparty_not_in_manifest`） |
 | `summary.thirdparty_in_repo` | 只放进 ImageBuilder 的 `packages/`、**没**写进 `PACKAGES` 的第三方包名（即归档里没被「包名」选中的那几个）。为什么要记：像 `mihomo-alpha` 这类会被 apk 当依赖自己挑一个进固件（官方 25.12.2 仓库里没有 mihomo），manifest 里会出现、但不在本次指定名单里；不记一行事后没法回答“这个包哪来的” |
 | `summary.thirdparty_from_cache` | 本次哪几条第三方地址是直接从 `repo-cache/` 拿的（**没走网络**）；命中那条的日志同时写了 `sha256` 与缓存时间，这就是“内容对不对”的比对材料（见 §7 `thirdparty_refresh`）。没这个字段 = 该构建在缓存机制上线前（历史页显示“没记录”，不猜） |
@@ -942,7 +1102,12 @@ $ curl -s -X POST http://127.0.0.1:8080/api/builds -H 'Content-Type: application
 
 错误只有一个：404 `build_not_found`（id 不存在，同 §10）。`status=failed` 不是 404 —— 失败的构建也要能拿到详情、日志与（若还在的）产物清单。
 
-> 没有“取消构建”“删除构建”接口（P2 未实现）。队列是串行的，要中止只能等它跑完或重启服务（重启会把 `running` 标成 `interrupted`，见 §15 的 `server_restarted`）。前端不要自己猜一个 `DELETE /api/builds/{id}`。
+> 没有“取消构建”接口，也**没有按 id 删除单条构建**的接口（P2 未实现）。队列是串行的，
+> 要中止只能等它跑完或重启服务（重启会把 `running` 标成 `interrupted`，见 §15 的 `server_restarted`）。
+> 前端不要自己猜一个 `DELETE /api/builds/{id}`。
+> 2026-12-05 加的是**按源整片清除**（§12.1 / §12.2），粒度是"这一页的全部历史"，
+> 不是单条 —— 单条删除要么做成"删了记录、文件谁管"的半截事，要么就得连带处理
+> 保留策略的计数，两者都比"整片清、清完重来"复杂得多。
 
 ## 14. 下载产物 `GET /api/builds/{id}/artifacts/{name}`
 
@@ -1068,7 +1233,7 @@ $ sha256sum immortalwrt-…-squashfs-sysupgrade.bin      # 应与下面这个头
 
 可调项（构建位置、SSH 连接、并发、保留与缓存上限、元数据刷新）存在 `app.db` 的 `settings` 表（单行），
 **不再是环境变量**：`.env` 里出现 `IWRT_BUILDER_MODE`、`IWRT_SSH_*`、`IWRT_WORKDIR` 等老键会被启动时
-逐条 warn 后忽略（清单见 README「升级与回滚」）。数据目录（`IWRT_DATA_DIR`）**故意不在这里** ——
+逐条 warn 后忽略（清单见 [`数据与配置.md`](数据与配置.md) 与 `compose.yaml` 里的注释）。数据目录（`IWRT_DATA_DIR`）**故意不在这里** ——
 `app.db` 就住在数据目录里，先有鸡先有蛋，所以它只能来自环境，也永远不会出现在任何响应里。
 
 ### `GET /api/settings`（真实响应，空表 = 全默认）
@@ -1116,7 +1281,7 @@ $ sha256sum immortalwrt-…-squashfs-sysupgrade.bin      # 应与下面这个头
 ```
 
 - **口令永不回显**：只有 `ssh.password_set`（bool）与 `ssh.password_mask`（`"••••••••"` 或空串）。
-  口令明文存库是拍板的决策（README §七 / 内部决策记录 05），但接口层面也不给拿回明文的路径。
+  口令明文存库是拍板的决策（README「构建在哪跑」 / 内部决策记录 05），但接口层面也不给拿回明文的路径。
 - `workdir` / `ib_cache_dir` 是**只读展示**：由数据目录派生（`<IWRT_DATA_DIR>/builder`、`<IWRT_DATA_DIR>/ib_cache`），
   改不了。派生结果**总是绝对路径**：`IWRT_DATA_DIR` 给了相对值（或不给、默认 `./data`）时按服务进程的启动目录展开 ——
   本机模式的构建子进程 cwd 固定在 `/`，相对路径在子进程里会指错地方。响应里没有任何 `data_dir` 字段（有测试钉住这一点）。

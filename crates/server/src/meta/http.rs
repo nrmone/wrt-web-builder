@@ -211,6 +211,25 @@ impl Http {
         let url = self.url(path);
         matches!(self.client.head(&url).send().await, Ok(r) if r.status().is_success())
     }
+
+    /// jsDelivr 版本解析：HEAD 一个路径，返回（状态码，`x-jsd-version`，`x-jsd-version-type`）。
+    ///
+    /// 给 [`crate::i18n`] 判「这个版本号可不可信」用：`x-jsd-version-type: version` 才可信，
+    /// `branch` 表示 `@latest` 的解析结果被 CDN 边缘缓存过、拿到的不是真实 tag。
+    /// 外层 Err = 连不上；状态码非 2xx 也原样返回，由调用方决定怎么处置。
+    pub async fn head_jsd_version(&self, path: &str) -> Result<(u16, Option<String>, Option<String>), FetchError> {
+        let url = self.url(path);
+        let resp = self
+            .client
+            .head(&url)
+            .send()
+            .await
+            .map_err(|e| FetchError::Unreachable { url: url.clone(), reason: e.to_string() })?;
+        let status = resp.status().as_u16();
+        let headers = resp.headers();
+        let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(|s| s.to_string());
+        Ok((status, get("x-jsd-version"), get("x-jsd-version-type")))
+    }
 }
 
 /// HTTP 日期（RFC 7231 IMF-fixdate）→ `DateTime<Utc>`。

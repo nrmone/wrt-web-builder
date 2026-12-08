@@ -37,7 +37,7 @@ const withArch = subOptions.filter((t) => /mips_24kc · \d+ 机型/.test(t))
 ok &= withArch.length > 0 ? log(`子目标行带 arch 与机型数：${withArch[0].replace(/\s+/g, ' ')}`) : fail(`没有一条子目标显示 arch/机型数：${JSON.stringify(subOptions)}`)
 const noArch = subOptions.filter((t) => !t.includes(' · '))
 if (noArch.length > 0) {
-  // 已知后端问题（见 PLAN.md「已知问题」）：meta_targets.arch_packages 为 NULL，
+  // 已知问题：部分机型的 meta_targets.arch_packages 为 NULL，
   // 而 meta_devices 里同子目标有 364 条 arch=mips_24kc。前端只能降级为只显示名字。
   console.log(`⚠ 已知问题：${noArch.join('、')} 的 arch/机型数为 null，前端降级为只显示名字`)
 }

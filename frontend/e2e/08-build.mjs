@@ -26,11 +26,16 @@
  */
 import { execSync, spawn } from 'node:child_process'
 import { openSync, readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import { BASE, focusShot, openPage, pageImport, report, shot, srcQ } from './helpers.mjs'
 
-const REPO = process.env.IWRT_REPO ?? '/workspace/ImmortalWrt-web-builder'
+// 仓库根从脚本自身位置往上推（同 13-settings.mjs），不写死绝对路径：
+// 默认值一旦写死，改名后不带 IWRT_REPO 就跑不起来（后端 spawn 的 cwd、data 副本都靠它）。
+const here = dirname(fileURLToPath(import.meta.url))
+const REPO = process.env.IWRT_REPO ?? resolve(here, '../..')
 const SERVER_CMD = process.env.IWRT_SERVER_CMD ?? './target/debug/wrt-web-builder'
 const API = process.env.E2E_API ?? 'http://127.0.0.1:8080'
 const PW = `E2Esecretpw-$9'x` // 含 $ 和单引号：既验 shell 转义，也验日志打码

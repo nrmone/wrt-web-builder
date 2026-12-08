@@ -45,7 +45,7 @@ fn limit_hint(field: &str, min: i64, max: i64) -> String {
     let consequence = match field {
         "ib_max_gb" => "太小会在换机型时重新下载约 1.4 GB 工具链；太大则 /data 涨到看不出原因",
         "repo_cache_max_gb" => "太小会让每条第三方包每次都重下；只想本次不缓存请用构建页的「全部重新下载」",
-        "keep_build_artifacts" => "设 0 表示构建一成功产物文件就被删，下载接口会回「记录还在、文件没了」",
+        "keep_build_artifacts" => "设 0 表示构建一成功产物文件就被删，下载接口会回「记录还在、文件没了」。计数**按源各算**：两个源各留最近 N 个，不会一边的构建把另一边的产物挤掉",
         "build_jobs" => "留空 = 按 nproc。容器有 CPU/内存上限时不设，可能把容器 OOM kill（连 Web 一起没）",
         "refresh_interval_hours" => "0 会变成死循环打官方站",
         "snapshots_ttl_hours" => "太小会让页面无谓地一直显示「数据可能过期」",

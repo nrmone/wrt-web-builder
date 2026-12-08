@@ -1,6 +1,6 @@
 -- 009_scope_packages.sql —— 包索引加「按机型」两类：targets/<t>/<sub>/packages 与 kmods（迁移 009）
 --
--- 要解决的问题（docs/常用包清单-…md §八）：官方有两类仓库是**按 subtarget** 的，
+-- 要解决的问题（2026-12-04 实测；原先记在 docs/常用包清单-…md §八，该文档已删）：官方有两类仓库是**按 subtarget** 的，
 -- 现有 `meta_packages` 只有按 arch 的 feed 索引，于是 `kmod-*` 与 `autocore` 这类名字
 -- 在库里一行都没有 —— 默认清单里 15 个（ImmortalWrt）/ 12 个（OpenWrt）名字会被
 -- 误报成「这个包在当前版本 + 当前机型不存在」，选包下拉也永远搜不到 kmod。

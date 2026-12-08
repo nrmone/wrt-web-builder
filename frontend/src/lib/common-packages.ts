@@ -73,6 +73,8 @@ export interface CommonChip {
   hint: string
   /** 徽章文案：'' = 无徽章 */
   badge: string
+  /** 中文名（common-state 带的，只用于展示）；没命中是 null/undefined，组件据此不渲染 */
+  zh?: string | null
 }
 
 /**
@@ -135,6 +137,7 @@ export function commonChips(
       clickable,
       hint,
       badge,
+      zh: it.zh ?? null,
     }
   })
 }

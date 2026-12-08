@@ -247,8 +247,7 @@ pub fn boot_noop_note(target: &str, field: &str, enabled: bool) -> Option<BootNo
     let label = eff.label();
     let text = if enabled {
         format!(
-            "{symbol} 已勾选，在 {target} 上的作用：{label} —— 不会因为它多产任何文件。\
-             各机型作用表见 内部设计记录 04 §9.8"
+            "{symbol} 已勾选，在 {target} 上的作用：{label} —— 不会因为它多产任何文件"
         )
     } else {
         format!("{symbol} 未勾选，在 {target} 上的作用：{label} —— 这一行对本次产物没影响")

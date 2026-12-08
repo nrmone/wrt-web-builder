@@ -1,0 +1,3 @@
+alias	pkg
+Tailscale	luci-app-tailscale-community
+base	luci-base

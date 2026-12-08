@@ -22,12 +22,17 @@
  */
 import { execSync, spawn } from 'node:child_process'
 import { openSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 import net from 'node:net'
 
 import { openPage, report, shot } from './helpers.mjs'
 
-const REPO = process.env.IWRT_REPO ?? '/workspace/ImmortalWrt-web-builder'
+// 仓库根从脚本自己的位置往上推，不写死绝对路径：改名/挪目录后默认值就跟着失效，
+// 挂在 IWRT_REPO 上才跑得动 —— 那种跑法一旦忘了带参数，脚本会连数据副本都拷不到。
+const here = dirname(fileURLToPath(import.meta.url))
+const REPO = process.env.IWRT_REPO ?? resolve(here, '../..')
 const PORT = process.env.E2E13_PORT ?? '8077'
 const BASE = process.env.E2E_BASE ?? `http://127.0.0.1:${PORT}`
 const API = BASE
@@ -201,10 +206,29 @@ try {
   ok &= disabled && hint.includes('0-200')
     ? log('保留数 999：字段红字带后端范围（0-200），保存按钮置灰')
     : fail(`越界拦截不对：disabled=${disabled} hint=${hint}`)
+  const fixStatus = await page.getByTestId('settings-save-status').innerText()
+  ok &= fixStatus.includes('1 处需要修正')
+    ? log(`固定行里的摘要同步报「1 处需要修正」（滚到页尾也看得见这条）：${fixStatus}`)
+    : fail(`固定行摘要不对：${fixStatus}`)
   await page.getByTestId('keep-artifacts-input').fill('10')
   ok &= !(await page.getByTestId('settings-save').isDisabled())
     ? log('改回合法值后保存按钮恢复')
     : fail('合法值下保存仍置灰')
+
+  // ══ 5b. 保存行固定在页头：滚到页尾仍在视口内 ════════════════════════
+  // 没有这条断言，以后谁把 sticky 改回去、或把 main 换成带 overflow 的容器（overflow 祖先会直接让 sticky 失效），CI 是不知道的。
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
+  await sleep(300) // 等 sticky 落位与 --app-header-h 变量生效
+  const headerH = await page.evaluate(() => document.querySelector('header')?.offsetHeight ?? 0)
+  const saveBox = await page.getByTestId('settings-save').boundingBox()
+  const vpH = page.viewportSize()?.height ?? 1000
+  ok &= saveBox && saveBox.y >= headerH - 4 && saveBox.y < vpH
+    ? log(`滚到底保存行仍贴在全局页头下方（保存 y=${Math.round(saveBox.y)}，header 高 ${headerH}，视口 ${vpH}）`)
+    : fail(`滚到底后保存行不在视口内：box=${JSON.stringify(saveBox)} header=${headerH} 视口=${vpH}`)
+  const stickyStatus = await page.getByTestId('settings-save-status').innerText()
+  ok &= stickyStatus.includes('有未保存的修改')
+    ? log(`摘要也跟在固定行里：${stickyStatus}`)
+    : fail(`固定行摘要不对：${stickyStatus}`)
 
   // ══ 6. 测试连接：对着没人应答的端口要能分类失败 ════════════════════
   // 把连接超时先调成 1 s：哑 TCP 接受连接却不握手，后端在 1+5 s 内就该给出分类失败，
@@ -302,6 +326,9 @@ try {
 
   await shot(page, '13-settings.png')
 } catch (err) {
+  // fail() 只打印、不改状态：异常必须自己把 ok 落下，
+  // 否则前面一条 ✓ 没走到就炸了，末尾照样打印「全部通过」并以 0 退出。
+  ok = false
   fail(`脚本异常：${err?.stack ?? err}`)
 } finally {
   dumb?.close()

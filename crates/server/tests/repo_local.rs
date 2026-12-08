@@ -128,7 +128,9 @@ async fn uploaded_path_outside_ib_root_is_reported_not_deleted() {
     std::fs::write(&evil, "must survive").unwrap();
 
     let runner = LocalRunner::new();
-    let p = toolchain::purge_shared_ib_state(&runner, &ib_dir, &ib_root, &[evil.clone()])
+    // 名单只有这一条：借 `from_ref` 直接借用，不复制出第二个 String
+    let uploaded = std::slice::from_ref(&evil);
+    let p = toolchain::purge_shared_ib_state(&runner, &ib_dir, &ib_root, uploaded)
         .await
         .expect("越界名单不该让整次清理失败");
 

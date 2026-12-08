@@ -7,6 +7,7 @@
 //! - [`api`]     salvo handler
 //! - [`spec`]    构建配置（配方与构建共用同一结构）
 //! - [`error`]   统一错误 → JSON
+//! - [`i18n`]    包名中文显示：抓 wrt-packages-i18n 数据源 + 4/5 步回退解析（只用于显示）
 //! - [`pkglist`] 常用包清单的归一化（切分 → 校验 → 小写 → 去重 → 分层排序），纯函数
 //! - [`runner`]  跑命令/传文件的抽象：本机（`local`）与 SSH 远程（`ssh`）两种实现
 //! - [`app`]     进程内共享状态 + JSON 响应辅助
@@ -18,6 +19,7 @@ pub mod build;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod i18n;
 pub mod meta;
 pub mod pkglist;
 pub mod runner;

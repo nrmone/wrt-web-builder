@@ -4,6 +4,8 @@
 //! |---|---|
 //! | `POST /api/builds` | 提交 spec → 校验 → 入队（口令只在内存里留给流水线用一次，**不入库**） |
 //! | `GET /api/builds` | 构建列表（含排队名次、产物是否已清理） |
+//! | `GET /api/builds/clear-preview` | 「清除历史」的预览（只读，告诉你将删掉什么） |
+//! | `POST /api/builds/clear` | 执行「清除历史」：删掉某一源的记录 + 产物 + （可选）工具链缓存 |
 //! | `GET /api/builds/{id}` | 单条详情：spec（脱敏）、产物、告警、错误 |
 //! | `GET /api/builds/{id}/events` | SSE 日志流（见 `api/build_events.rs`） |
 //! | `GET /api/builds/{id}/artifacts/{name}` | 下载产物 |
@@ -20,17 +22,25 @@ use serde_json::{json, Value};
 use crate::api::meta::need_source;
 use crate::app::{app, body_json, fail, ok_created, ok_json};
 use crate::build::events::build_status;
-use crate::build::{artifact, queue};
+use crate::build::{artifact, queue, retention};
 use crate::config::Source;
 use crate::db::Db;
 use crate::error::{ApiError, Code};
+use crate::settings::make_runner;
 use crate::spec::{BuildSpec, SecretFlags};
 
 /// `/api/builds` 路由（`{id}/events` 也在这里，实现放在 `super::build_events`）。
+///
+/// **两条 `clear*` 必须注册在 `{id}` 之前**：salvo 按注册顺序逐个试子路由，
+/// `{id}` 会先把 `clear` / `clear-preview` 当成构建 id 吃掉，
+/// 于是请求变成"查一条叫 clear 的构建"→ 404 `build_not_found`，
+/// 而不是真正打到清除接口上。
 pub fn router() -> Router {
     Router::with_path("builds")
         .post(create)
         .get(list)
+        .push(Router::with_path("clear-preview").get(clear_preview))
+        .push(Router::with_path("clear").post(clear))
         .push(Router::with_path("{id}").get(detail))
         .push(Router::with_path("{id}/events").get(super::build_events::handle))
         .push(Router::with_path("{id}/artifacts/{name}").get(download))
@@ -226,6 +236,53 @@ async fn list(req: &Request, res: &mut Response) {
     };
     let limit = crate::app::query(req, "limit").and_then(|v| v.parse::<i64>().ok()).unwrap_or(30).clamp(1, 200);
     match list_builds(&app().db, source, limit).await {
+        Ok(v) => ok_json(res, &v),
+        Err(e) => fail(res, &e),
+    }
+}
+
+// ─────────────────── GET /api/builds/clear-preview ───────────────────
+
+/// 「清除历史」的预览。**只读**，一个字节都不删。
+///
+/// 前端在打开确认框前调它，把"会删掉多少条记录、多少产物、多少工具链缓存"
+/// 摆在用户面前 —— 这个操作不可逆，先看清楚再点确认。
+#[handler]
+async fn clear_preview(req: &Request, res: &mut Response) {
+    let source = match need_source(req) {
+        Ok(s) => s,
+        Err(e) => return fail(res, &e),
+    };
+    let a = app();
+    let cfg = a.runtime.cfg();
+    let runner = make_runner(&cfg);
+    match retention::clear_preview(&cfg, &a.db, runner.as_ref(), source).await {
+        Ok(v) => ok_json(res, &v),
+        Err(e) => fail(res, &e),
+    }
+}
+
+// ─────────────────────── POST /api/builds/clear ───────────────────────
+
+/// 执行「清除历史」：删掉**这一个源**的构建记录、本地产物、构建机残留目录，
+/// 以及（`?ib=1` 时）该源的工具链缓存。另一源的东西一个都不碰。
+///
+/// 为什么没有"删除单条构建"接口：单条删除要回答"它的产物文件删不删"
+/// "日志留着算不算"，每个问题都得再配一个开关；而用户真正的诉求是
+/// "这一页的历史我不要了"。整页清除只有一个边界（源），好解释也好测。
+#[handler]
+async fn clear(req: &mut Request, res: &mut Response) {
+    let source = match need_source(req) {
+        Ok(s) => s,
+        Err(e) => return fail(res, &e),
+    };
+    // 是否连工具链缓存一起清。**默认不清**：删了下次构建要重新下载工具链
+    // （约 120 MB，慢线可能几十分钟），这个代价得由用户显式点头。
+    let ib = crate::app::query(req, "ib").map(|v| v == "1" || v == "true").unwrap_or(false);
+    let a = app();
+    let cfg = a.runtime.cfg();
+    let runner = make_runner(&cfg);
+    match retention::clear_source(&cfg, &a.db, runner.as_ref(), source, ib).await {
         Ok(v) => ok_json(res, &v),
         Err(e) => fail(res, &e),
     }

@@ -211,10 +211,10 @@ export function BuildWatch({ buildId, submitWarnings = [] }: { buildId: string; 
 
       {submitWarnings.length > 0 ? (
         <div className="rounded-md border border-warn/50 bg-warn/10 p-2" data-testid="build-warnings">
-          <p className="text-xs font-medium text-warn">提交时后端有 {submitWarnings.length} 条不拦但有风险的提示</p>
+          <p className="text-xs font-medium text-warn-foreground">提交时后端有 {submitWarnings.length} 条不拦但有风险的提示</p>
           {submitWarnings.map((w) => (
             <p key={`${w.code}-${w.field}`} className="mt-1 flex items-start gap-1.5 text-xs" data-testid={`build-warning-${w.code}`}>
-              <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warn" />
+              <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warn-foreground" />
               <span>
                 <span className="font-mono text-muted-foreground">[{w.code}]</span> {w.message}
               </span>
@@ -314,7 +314,7 @@ function ProgressRow(props: { stage: string; what?: string; done: number; total?
  */
 const ERR_HINTS: Record<string, string> = {
   packages_unresolvable:
-    '这不是你的配置问题，也不是网络问题：官方 snapshots 的 target 与 arch 包索引不是同一次构建，机型默认包依赖的库在旧索引里不存在。重跑不会变好，等两侧索引日期追平后原样重跑（怎么确认见 README「官方包索引不一致」）。',
+    '这不是你的配置问题，也不是网络问题：官方 snapshots 的 target 与 arch 包索引不是同一次构建，机型默认包依赖的库在旧索引里不存在。重跑不会变好，等两侧索引日期追平后原样重跑（怎么确认见 docs/常见问题.md「官方包索引不一致」）。',
   make_image_failed: 'make image 失败。上面“第一条报错”就是根因，不是下面的 make 记账行。',
   missing_build_tool:
     '构建环境缺一个可执行命令（不是你的配置问题）：ImageBuilder 自己的脚本要调它，机器上没有就直接崩。'
@@ -365,7 +365,7 @@ function SucceededBlock({ detail }: { detail: BuildDetail | null }) {
         </p>
       ) : null}
       {s?.first_boot_install ? (
-        <p className="mt-1 text-warn" data-testid="build-first-boot">
+        <p className="mt-1 text-warn-foreground" data-testid="build-first-boot">
           第三方包没有烘进固件，改成首次开机安装 —— 也就是构建期没有验证过它装得上。
         </p>
       ) : null}

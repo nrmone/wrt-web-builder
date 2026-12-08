@@ -10,7 +10,7 @@
 use salvo::prelude::*;
 use serde_json::{json, Value};
 
-use crate::app::{app, ok_created, ok_json, query, route};
+use crate::app::{app, body_json, ok_created, ok_json, query, route};
 use crate::config::Source;
 use crate::error::{ApiError, Code};
 
@@ -33,7 +33,14 @@ pub fn api_router() -> Router {
             Router::with_path("packages")
                 .push(Router::with_path("search").get(search_packages))
                 .push(Router::with_path("index").post(index_packages))
-                .push(Router::with_path("common-state").get(common_packages_state)),
+                .push(Router::with_path("common-state").get(common_packages_state))
+                // 包名中文显示（plans/feat-pkg-i18n-cn-display.md）：只读 lookup/status + 手动 update
+                .push(
+                    Router::with_path("i18n")
+                        .push(Router::with_path("lookup").post(pkg_i18n_lookup))
+                        .push(Router::with_path("status").get(pkg_i18n_status))
+                        .push(Router::with_path("update").post(pkg_i18n_update)),
+                ),
         )
         .push(Router::with_path("prefetch").post(prefetch_profiles))
         .push(Router::with_path("meta-status").get(meta_status))
@@ -300,8 +307,8 @@ async fn index_packages(req: &mut Request, res: &mut Response) {
 /// 「可能与出厂包冲突」的经验对（决策 11）。
 ///
 /// 注意这**不是**从索引里的 `Provides`/`Conflicts` 来的 —— ImmortalWrt 给工具的
-/// `index.json` 只有「包名 → 版本」，没有依赖字段（docs §二）。这两对来自
-/// docs/常用包清单-ImmortalWrt官方包核实.md §10.5 的实测：官方镜像默认带 `dnsmasq`，
+/// `index.json` 只有「包名 → 版本」，没有依赖字段。这两对来自实测（原
+/// `docs/常用包清单-ImmortalWrt官方包核实.md` §10.5，文档已删）：官方镜像默认带 `dnsmasq`，
 /// 想换成 `dnsmasq-full` 必须同时减掉 `dnsmasq`，否则两个包抢 53 端口。
 /// 硬编码的代价是多一处要人工维护的表；好处是不会因为上游索引少字段就整块失效。
 fn conflict_counterpart(name: &str) -> Option<&'static str> {
@@ -361,10 +368,14 @@ async fn common_packages_state(req: &mut Request, res: &mut Response) {
         index.get(scope).and_then(|v| v.get("status")).and_then(Value::as_str).unwrap_or("missing")
     };
 
+    // 中文名只用于显示：现取一份快照（本 handler 不持 db 锁，load_snapshot 自行加锁安全）。
+    let i18n_tables = crate::i18n::load_snapshot(&app().db).await;
+    let zh_of = |n: &str| i18n_tables.resolve(n).map(|(r, _)| json!(r.zh)).unwrap_or(Value::Null);
+
     let mut items: Vec<Value> = Vec::new();
     // 先列非法名字（兜底），再按归一化后的顺序列全部
     for b in &bad {
-        items.push(json!({ "name": b.token, "state": "invalid", "reason": b.message() }));
+        items.push(json!({ "name": b.token, "state": "invalid", "reason": b.message(), "zh": Value::Null }));
     }
     for n in &names {
         let conflict = conflict_counterpart(n).filter(|c| factory.iter().any(|f| f == c));
@@ -385,7 +396,7 @@ async fn common_packages_state(req: &mut Request, res: &mut Response) {
                 "unverified"
             }
         };
-        let mut item = json!({ "name": n, "state": state, "scope": expected_scope(n) });
+        let mut item = json!({ "name": n, "state": state, "scope": expected_scope(n), "zh": zh_of(n) });
         if let Some(c) = conflict {
             item["conflict"] = json!(c);
         }
@@ -412,9 +423,93 @@ async fn common_packages_state(req: &mut Request, res: &mut Response) {
     );
 }
 
+/// `POST /api/packages/i18n/lookup`，body = `{"names":[…]}`（≤500 个）→ `{"version":…,"items":{name:{zh,note,cat}}}`。
+/// **只回命中的**名字；miss 的不进 `items`（前端按 null 处理）。给「已选包 chip」用：
+/// 草稿/配方里的名字没有别的来路能带中文名。
+#[handler]
+async fn pkg_i18n_lookup(req: &mut Request, res: &mut Response) {
+    let body = match body_json(req).await {
+        Ok(Some(b)) => b,
+        Ok(None) => return crate::app::fail(res, &ApiError::bad("请求体为空；应为 {\"names\":[…]}")),
+        Err(e) => return crate::app::fail(res, &e),
+    };
+    let names: Vec<String> = match body.get("names").and_then(Value::as_array) {
+        Some(arr) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        None => return crate::app::fail(res, &ApiError::bad("缺 names 字段（应为字符串数组）")),
+    };
+    // 上限是防滥用：中文名表就几百行，一次塞几千个名字没有合理场景，只会拖慢每个请求
+    if names.len() > 500 {
+        return crate::app::fail(res, &ApiError::bad(format!("names 超过上限 500 个（当前 {} 个）", names.len())));
+    }
+    route(res, crate::i18n::lookup(&app().db, &names).await);
+}
+
+/// `GET /api/packages/i18n/status`：本地快照状态 + 数据源配置。
+///
+/// `updating` 在这儿合并而不是 service 里给 —— 那是 [`crate::app::App::i18n_updating`] 的运行时锁，
+/// service 本身不持它。**只读本地库，不打网络**（构建页每次加载都读，不能让它打 jsDelivr）。
+#[handler]
+async fn pkg_i18n_status(res: &mut Response) {
+    let a = app();
+    match a.i18n.status().await {
+        Ok(mut v) => {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert(
+                    "updating".to_string(),
+                    json!(a.i18n_updating.load(std::sync::atomic::Ordering::SeqCst)),
+                );
+            }
+            ok_json(res, &v);
+        }
+        Err(e) => crate::app::fail(res, &e),
+    }
+}
+
+/// `POST /api/packages/i18n/update`：手动「立即更新」。撞上进行中的更新 → 409（与 `refresh` 同口径）。
+/// 回 `{"status":"updated|up_to_date","version":…,"row_count":…}`。
+#[handler]
+async fn pkg_i18n_update(res: &mut Response) {
+    let a = app();
+    if a.i18n_updating.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        crate::app::fail(
+            res,
+            &ApiError::conflict(Code::InvalidRequest, "已有一次包名中文数据更新在跑，稍后再试", None),
+        );
+        return;
+    }
+    let result: Result<Value, ApiError> = async {
+        let outcome = a.i18n.update_if_new().await?;
+        let body = match &outcome {
+            crate::i18n::UpdateOutcome::Updated { version, rows } => {
+                json!({ "status": "updated", "version": version, "row_count": *rows as i64 })
+            }
+            crate::i18n::UpdateOutcome::UpToDate { version } => {
+                // up_to_date 也把当前行数带上：前端提示「已是最新（N 行）」比只给版本号有用
+                let row_count = a
+                    .i18n
+                    .status()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("row_count").and_then(Value::as_i64));
+                json!({ "status": "up_to_date", "version": version, "row_count": row_count })
+            }
+        };
+        Ok(body)
+    }
+    .await;
+    a.i18n_updating.store(false, std::sync::atomic::Ordering::SeqCst);
+    route(res, result);
+}
+
 /// 这个名字**应该**在哪一类索引里找（决定"查不到"是「不存在」还是「未校验」）。
-/// `kmod-*` 只存在于 `targets/<t>/<sub>/kmods/`（docs §三.1：31 个 kmod 不在任何 feed 里）；
-/// `autocore` 只在机型专属仓库里，且不是每个机型都编（docs §6.1）。
+/// `kmod-*` 只存在于 `targets/<t>/<sub>/kmods/`（实测：31 个 kmod 不在任何 feed 里）；
+/// `autocore` 只在机型专属仓库里，且不是每个机型都编（同一批实测）。
 fn expected_scope(name: &str) -> &'static str {
     if name.starts_with("kmod") {
         "kmods"

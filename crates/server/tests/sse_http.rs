@@ -116,6 +116,9 @@ async fn sse_endpoint_replays_redacts_and_says_done() {
         runtime: runtime.clone(),
         db: d.clone(),
         meta: Arc::new(MetaService::new(runtime.clone(), d.clone())),
+        // 包名中文显示：基址指黑洞端口，本文件不触发抓取，纯占位保证离线
+        i18n: Arc::new(wrt_web_builder::i18n::PkgI18nService::with_base(d.clone(), "http://127.0.0.1:9".into())),
+        i18n_updating: Arc::new(AtomicBool::new(false)),
         refreshing: Arc::new(AtomicBool::new(false)),
         prefetching: Arc::new(AtomicBool::new(false)),
         envchecking: Arc::new(AtomicBool::new(false)),

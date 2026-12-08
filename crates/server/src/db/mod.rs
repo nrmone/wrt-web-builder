@@ -21,11 +21,13 @@ const MIGRATION_006: &str = include_str!("migrations/006_settings.sql");
 const MIGRATION_007: &str = include_str!("migrations/007_source.sql");
 const MIGRATION_008: &str = include_str!("migrations/008_common_packages.sql");
 const MIGRATION_009: &str = include_str!("migrations/009_scope_packages.sql");
+const MIGRATION_010: &str = include_str!("migrations/010_pkg_i18n.sql");
 /// 当前 schema 版本；以后加迁移就追加常量 + 一条 `if current < N` 分支。
 /// 注意分支要**逐级**跑（不能一次跳到最新版），否则从 v1 升上来会漏掉中间的 ALTER。
 ///
-/// 8 = 008 常用包两列；9 = 009 包索引加 scope（feed / target / kmods）。
-const SCHEMA_VERSION: i32 = 9;
+/// 8 = 008 常用包两列；9 = 009 包索引加 scope（feed / target / kmods）；
+/// 10 = 010 包名中文显示（pkg_i18n 三张表，只增表不动旧表）。
+const SCHEMA_VERSION: i32 = 10;
 
 pub async fn open_shared(path: &Path) -> Result<Db, ApiError> {
     if let Some(parent) = path.parent() {
@@ -78,6 +80,7 @@ fn migrate(conn: &Connection) -> Result<(), ApiError> {
         (7, "007_source.sql", MIGRATION_007),
         (8, "008_common_packages.sql", MIGRATION_008),
         (9, "009_scope_packages.sql", MIGRATION_009),
+        (10, "010_pkg_i18n.sql", MIGRATION_010),
     ] {
         if current < target {
             conn.execute_batch("BEGIN;")
@@ -127,6 +130,9 @@ mod tests {
             "meta_status",
             "meta_targets",
             "meta_versions",
+            "pkg_i18n",
+            "pkg_i18n_alias",
+            "pkg_i18n_meta",
             "recipes",
             "settings",
             "thirdparty_packages",
@@ -390,5 +396,50 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%_new'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(leftover, 0, "升级后不该残留 *_new 表/索引");
+    }
+
+    /// 010 的钉子：在**已经停在 v9 且带数据**的库上升级，旧表数据原样在，
+    /// 三张新表建出来且是空的（第一次抓取前界面回英文，不能读出半截数据）。
+    /// 只在内存库里现建一版新库测不到「老库带着数据升上来」这条。
+    #[test]
+    fn v9_database_upgrades_pkg_i18n_without_losing_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_conn(&conn).unwrap();
+        for sql in [
+            MIGRATION_001, MIGRATION_002, MIGRATION_003, MIGRATION_004, MIGRATION_005, MIGRATION_006, MIGRATION_007,
+            MIGRATION_008, MIGRATION_009,
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 9).unwrap();
+        let t = now_ts();
+        conn.execute(
+            "INSERT INTO meta_packages(source,version,arch,feed,name,version_str) VALUES('immortalwrt','25.12.2','mips_24kc','packages','curl','8.23.0-r1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO recipes(id,source,name,spec_json,version,target,subtarget,profile_key,secret_flags,created_at,updated_at)
+             VALUES('r1','immortalwrt','ath79 常用','{}','25.12.2','ath79','generic','p','{}',?1,?1)",
+            params![t],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0)).unwrap(), SCHEMA_VERSION);
+
+        // 旧数据一行没丢
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM meta_packages", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "meta_packages 的数据必须原样还在");
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM recipes", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "recipes 的数据必须原样还在");
+
+        // 三张新表都在，且都是空的（meta 表连默认行都没有：状态读取要能区分「从没抓过」）
+        for table in ["pkg_i18n", "pkg_i18n_alias", "pkg_i18n_meta"] {
+            let n: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap_or_else(|e| panic!("{table} 必须建得出来：{e}"));
+            assert_eq!(n, 0, "{table} 升级后必须是空表");
+        }
     }
 }
