@@ -18,7 +18,101 @@
 - **SSH 模式对端那台构建机的镜像不在本仓库。** 要么用本机模式，要么自己准备一台能出网、装了 `zstd` 的 x86_64 机器（本仓库 `Dockerfile` 运行层装的那套工具就是它需要的东西）。
 - **个别路由器机型目前会卡在 `dtc`。** 部分机型会在 ImageBuilder 里编 `.dts`，而运行镜像没带 host `dtc`：报错是 `dtc: command not found`，补一个 Debian 包 `device-tree-compiler`（约 200 KB）就行，不需要整套 gcc。
 
-## 部署 A：从源码本地构建镜像
+## 部署 A：从 Docker Hub 拉取
+
+镜像：**[`nrmone/wrt-web-builder`](https://hub.docker.com/r/nrmone/wrt-web-builder)**。每次发版同时打 `:<版本>` 与 `:latest`，**部署建议写死版本号**：数据迁移只向前跑、没有自动回滚通道，退版本要先备份数据目录（见「关于这个仓库」）；只写 `latest` 的话，某次推上去的版本不对，你连回退到哪个 tag 都得猜。
+
+### 用 compose 部署
+
+**第一步**，把下面这份存成 `compose.yaml`（放一个空目录就行，不需要源码树）：
+
+```yaml
+name: wrt-web-builder
+services:
+  wrt-web-builder:
+    image: nrmone/wrt-web-builder:0.2.0
+    container_name: wrt-web-builder
+    restart: unless-stopped
+    user: "99:100"                      # Unraid 上是 nobody:users；别的 Linux 改成数据目录的实际属主，或注释掉这行用镜像默认的 1000:100
+    ports:
+      - "${IWRT_WEB_PORT:-8118}:8080"   # 只有宿主端口会变，容器里固定监听 8080
+    volumes:
+      - ${IWRT_DATA_HOST:-/mnt/user/appdata/wrt-web-builder}:/data
+    environment:
+      IWRT_LISTEN: 0.0.0.0:8080
+      IWRT_DATA_DIR: /data
+      IWRT_DOWNLOAD_BASE: ${IWRT_DOWNLOAD_BASE:-}
+      OWRT_DOWNLOAD_BASE: ${OWRT_DOWNLOAD_BASE:-}
+      IWRT_PKG_I18N_BASE: ${IWRT_PKG_I18N_BASE:-}
+      IWRT_COMMON_PACKAGES: ${IWRT_COMMON_PACKAGES:-}
+      OWRT_COMMON_PACKAGES: ${OWRT_COMMON_PACKAGES:-}
+      RUST_LOG: ${RUST_LOG:-info,reqwest=warn,hyper=warn}
+      TZ: ${TZ:-Asia/Shanghai}
+```
+
+**第二步（可选）**，想改配置就把源码仓库的 [`.env.example`](.env.example) 下载下来，**改名成 `.env` 跟 `compose.yaml` 放在同一目录**（compose 自动读它），按实际环境编辑：`IWRT_DATA_HOST=` 是数据目录、`IWRT_WEB_PORT=` 是端口，其余行留着不动即可。什么都不想改就跳过这步 —— `${...}` 没设时都用 `:-` 后面的默认值；全部变量见本节末尾的表格。
+
+**第三步**，建好数据目录、拉起来：
+
+```bash
+mkdir -p /mnt/user/appdata/wrt-web-builder && chmod 777 /mnt/user/appdata/wrt-web-builder
+docker compose up -d
+open http://localhost:8118
+```
+
+以后升级：改 `image:` 里的版本号，再 **`docker compose pull` → `docker compose up -d`**（compose 不自动 pull 已存在的 tag，不显式 pull 跑的还是旧版）。
+
+### 不用 compose，直接 docker run
+
+镜像已自带 `IWRT_LISTEN` / `IWRT_DATA_DIR` 的默认值（就是下面 `-p` 与 `-v` 的对侧）。下面的命令把 compose 的环境变量全部列齐，**参数值与上节变量表的默认值一致**，要改哪项就改对应那行；留空的就是表里的空默认值 —— 两份常用包清单的全文从 `.env.example` 拷。构建位置、并发这些可调项不在这张清单里，全在页面右上角的「设置」（存数据目录的 `app.db`）。
+
+```bash
+mkdir -p /mnt/user/appdata/wrt-web-builder && chmod 777 /mnt/user/appdata/wrt-web-builder
+docker pull nrmone/wrt-web-builder:0.2.0
+docker run -d --name wrt-web-builder --restart unless-stopped \
+  -p 8118:8080 \
+  -u 99:100 \
+  -v /mnt/user/appdata/wrt-web-builder:/data \
+  -e IWRT_LISTEN=0.0.0.0:8080 \
+  -e IWRT_DATA_DIR=/data \
+  -e IWRT_DOWNLOAD_BASE=https://downloads.immortalwrt.org \
+  -e OWRT_DOWNLOAD_BASE=https://downloads.openwrt.org \
+  -e IWRT_PKG_I18N_BASE= \
+  -e IWRT_COMMON_PACKAGES= \
+  -e OWRT_COMMON_PACKAGES= \
+  -e RUST_LOG=info,reqwest=warn,hyper=warn \
+  -e TZ=Asia/Shanghai \
+  nrmone/wrt-web-builder:0.2.0
+open http://localhost:8118
+```
+
+三条与上面 compose 配置一致的约定：
+
+- `-p 8118:8080` ↔ `ports:`：容器里固定监听 8080，只有宿主端口会变。宿主机上 8118 已被占用（或想沿用旧端口）时换掉左边；不换的后果是 `Bind for 0.0.0.0:8118 failed: port is already allocated`。
+- `-u 99:100` ↔ `user:` 与那条 `chmod 777` 成对：单独改一边，启动就退出、反复重启（原因见「最容易误判的报错」第一条）。不想用 99:100 就去掉 `-u`（compose 里就注释掉 `user:`），回到镜像默认的 1000:100，并把数据目录 `chown -R 1000:100`。
+- 数据目录只能有一个：换机器时要带着 `app.db`（连 `-wal` / `-shm`）一起搬。
+
+### `.env` 变量表
+
+变量清单来自源码仓库的 [`.env.example`](.env.example)。**只有 docker compose 读 `.env`**，直接跑二进制时不读它（见 [`docs/数据与配置.md`](docs/数据与配置.md)）：
+
+| 变量名 | 默认值 | 作用 |
+| --- | --- | --- |
+| `IWRT_DOWNLOAD_BASE` | `https://downloads.immortalwrt.org` | ImmortalWrt 下载源；想指向内网镜像就填完整地址 |
+| `OWRT_DOWNLOAD_BASE` | `https://downloads.openwrt.org` | OpenWrt 下载源，同上 |
+| `IWRT_PKG_I18N_BASE` | 空（留空走内置 jsDelivr 地址） | 包名中文名的数据源（只读、仅显示用）；jsDelivr 访问不稳时换镜像 |
+| `IWRT_COMMON_PACKAGES` | 一长串空格分隔的包名，完整内容见 `.env.example` | ImmortalWrt 常用包默认清单；**只能写一行**，改完要重建容器才生效 |
+| `OWRT_COMMON_PACKAGES` | 同上，完整内容见 `.env.example` | OpenWrt 常用包默认清单 |
+| `IWRT_LISTEN` | `0.0.0.0:8080` | 监听地址；容器里固定 8080，绑 `127.0.0.1` 的话端口映射进去连不上 |
+| `IWRT_DATA_DIR` | `/data` | 数据目录（容器内路径）：`app.db`、构建产物、构建工作区、工具链缓存都在它下面 |
+| `IWRT_DATA_HOST` | `/mnt/user/appdata/wrt-web-builder` | 数据目录在宿主机上的位置（供 compose 变量替换用，程序不读它）；不用 Unraid 可改成 `./data` |
+| `IWRT_WEB_PORT` | `8118` | 发布到宿主机的端口（供 compose 变量替换用，程序不读它）；默认避开 Unraid 自己 Web UI 占的 8080 |
+| `RUST_LOG` | `info,reqwest=warn,hyper=warn` | 日志级别（tracing env-filter 语法）；排查构建问题时用 `debug` |
+| `TZ` | `Asia/Shanghai` | 容器内时区，只影响容器里其它程序；本工具日志固定 UTC，改这里不会变 |
+
+镜像只有 **linux/amd64**（官方只发 x86_64 的 ImageBuilder）：ARM 的 NAS、树莓派、Apple Silicon 上 pull 下来会 `exec format error`。想改代码、换运行层依赖、或不信第三方编译结果，就走部署 B。
+
+## 部署 B：从源码本地构建镜像
 
 需要的文件：整个源码树（`Dockerfile`、`compose.yaml`、`crates/`、`frontend/`、`Cargo.toml` / `Cargo.lock`）。本机不用装 Node 和 Rust —— `Dockerfile` 是多阶段构建，前端与后端都在镜像里编；产物只有 **linux/amd64**。
 
@@ -28,35 +122,11 @@ docker compose up -d --build
 open http://localhost:8118
 ```
 
-`.env` 里没有任何必填项；数据目录与发布端口由 `IWRT_DATA_HOST` / `IWRT_WEB_PORT` 决定（默认是 Unraid 的 appdata 和 8118）。那条 `mkdir -p && chmod 777` 不是可选的，原因见「最容易误判的报错」第一条。
+`.env` 里没有任何必填项；数据目录与发布端口由 `IWRT_DATA_HOST` / `IWRT_WEB_PORT` 决定（默认是 Unraid 的 appdata 和 8118，全部变量见部署 A 末尾的表格）。那条 `mkdir -p && chmod 777` 不是可选的，原因见「最容易误判的报错」第一条。
 
 第一次构建的**第一个阶段就是构建环境体检**：出网、CA、架构、磁盘、`zstd`/`make`/`git` 等工具、目录可写性、官方包索引是否同期 —— 不合格直接在日志里报出来，不会下载到一半才失败。只想看一眼：`curl -s 'localhost:8118/api/env-check?source=immortalwrt' | jq .`（体检没过是 `ok=false`；**`source=` 不能漏**，除了 `/api/health` 这类少数接口，所有 `/api` 都要带它，漏了只会拿到 `invalid_request`，看不到体检结果）。
 
-## 部署 B：从 Docker Hub 拉取
-
-镜像：**[`nrmone/wrt-web-builder`](https://hub.docker.com/r/nrmone/wrt-web-builder)**。每次发版同时打 `:<版本>` 与 `:latest`，**部署建议写死版本号**：数据迁移只向前跑、没有自动回滚通道，退版本要先备份数据目录（见「关于这个仓库」）；只写 `latest` 的话，某次推上去的版本不对，你连回退到哪个 tag 都得猜。
-
-```bash
-mkdir -p /mnt/user/appdata/wrt-web-builder && chmod 777 /mnt/user/appdata/wrt-web-builder
-docker pull nrmone/wrt-web-builder:0.2.0
-docker run -d --name wrt-web-builder --restart unless-stopped \
-  -p 8118:8080 -u 99:100 \
-  -v /mnt/user/appdata/wrt-web-builder:/data \
-  nrmone/wrt-web-builder:0.2.0
-open http://localhost:8118
-```
-
-镜像里已经默认 `IWRT_LISTEN=0.0.0.0:8080`、`IWRT_DATA_DIR=/data`（就是上面那个 `-p` 与 `-v` 的对侧），所以 `docker run` 不用再传环境变量：可调项全在页面右上角的「设置」里（存数据目录的 `app.db`）。
-
-三条与 `compose.yaml` 一致的约定：
-
-- `-p 8118:8080`：容器里固定监听 8080，只有宿主端口会变。宿主机上 8118 已被占用（或想沿用旧端口）时换成 `-p 8119:8080`；不换的后果是 `Bind for 0.0.0.0:8118 failed: port is already allocated`。
-- `-u 99:100` 与那条 `chmod 777` 成对：单独改一边，启动就退出、反复重启（原因见「最容易误判的报错」第一条）。不想用 99:100 就去掉 `-u`，回到镜像默认的 1000:100，并把数据目录 `chown -R 1000:100`。
-- 数据目录只能有一个：换机器时要带着 `app.db`（连 `-wal` / `-shm`）一起搬。
-
-用 compose 的话，把 `image:` 换成 `nrmone/wrt-web-builder:0.2.0` 再 `docker compose pull`：compose 不会自动 pull 已存在的 tag，不显式 pull 的后果是升级到一半发现跑的还是旧版。`build:` 段建议留着，哪天 Hub 不可用时还能自己编（就是部署 A）。
-
-镜像只有 **linux/amd64**（官方只发 x86_64 的 ImageBuilder）：ARM 的 NAS、树莓派、Apple Silicon 上 pull 下来会 `exec format error`。想改代码、换运行层依赖、或不信第三方编译结果，就走部署 A。
+仓库这份 `compose.yaml` 带 `build:` 段：哪天 Hub 拉不到镜像了，它自己也能编出来顶上。
 
 ## 不用 Docker，直接跑二进制
 
