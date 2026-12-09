@@ -29,10 +29,9 @@ async fn main() {
 
     // 环境只负责「装在哪」：listen / data_dir / download_base。其余可调项在 app.db 的 settings 表。
     let env_cfg = Config::from_env();
-    wrt_web_builder::config::warn_retired_env();
 
     // 先开 DB 再读设置：app.db 就住在 data_dir 里，先有鸡先有蛋 —— 这也是
-    // IWRT_DATA_DIR 不能上设置页的原因（见 config.rs 的注释）。
+    // WRT_DATA_DIR 不能上设置页的原因（见 config.rs 的注释）。
     let db = match db::open_shared(&env_cfg.db_path()).await {
         Ok(d) => d,
         Err(e) => {
@@ -54,8 +53,8 @@ async fn main() {
     tracing::info!(
         listen = %cfg.listen,
         data_dir = %cfg.data_dir.display(),
-        iwrt_download_base = %cfg.download_base,
-        owrt_download_base = %cfg.openwrt_download_base,
+        iwrt_download_base = %cfg.iwrt_download_base,
+        owrt_download_base = %cfg.owrt_download_base,
         builder_mode = cfg.builder_mode.as_str(),
         builder = %runner.display(),
         workdir = %cfg.workdir,
@@ -88,7 +87,7 @@ async fn main() {
     }
 
     let meta = Arc::new(MetaService::new(runtime.clone(), db.clone()));
-    // 包名中文显示数据源（plans/feat-pkg-i18n-cn-display.md）。基址读 IWRT_PKG_I18N_BASE。
+    // 包名中文显示数据源（plans/feat-pkg-i18n-cn-display.md）。基址读 WRT_PKG_I18N_BASE。
     let i18n = Arc::new(wrt_web_builder::i18n::PkgI18nService::new(db.clone()));
     let app = Arc::new(App {
         runtime: runtime.clone(),
@@ -276,7 +275,7 @@ async fn refresh_once(app: &App) {
 /// 旧目录因此**不会**被复用，首次构建该组合要重下一次工具链（实测一组 ~48 MB）。
 ///
 /// 为什么只在启动时说一声、不动这些目录：
-/// - 不重命名：LRU 靠 `<组合>/.iwrt-ib` 的 mtime 判断"最近用过"，改名不改 mtime，
+/// - 不重命名：LRU 靠 `<组合>/.wrt-ib` 的 mtime 判断"最近用过"，改名不改 mtime，
 ///   但搬运过程会打断正在跑的构建，还会让 `du`/清理在同一时刻看到两份同名组合；
 /// - 不删：这些目录是用户仅有的缓存，删掉就是把 100+ MB 变成必下的下载。
 ///   保留策略按 LRU 会自然清掉它们（扫描的是 `<ib>/*/`，不看名字）。

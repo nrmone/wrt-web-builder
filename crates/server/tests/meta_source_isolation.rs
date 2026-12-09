@@ -147,8 +147,8 @@ fn route(path: &str) -> (String, String, &'static str) {
 async fn seeded() -> (MetaService, db::Db) {
     let (iwrt_base, owrt_base) = stub_upstream();
     let mut cfg = Config::from_env();
-    cfg.download_base = iwrt_base;
-    cfg.openwrt_download_base = owrt_base;
+    cfg.iwrt_download_base = iwrt_base;
+    cfg.owrt_download_base = owrt_base;
     let db = db::open_memory().expect("内存库");
     (MetaService::new(Arc::new(Runtime::with_cfg(cfg)), db.clone()), db)
 }

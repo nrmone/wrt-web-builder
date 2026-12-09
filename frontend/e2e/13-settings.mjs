@@ -3,7 +3,7 @@
  * 但会造一条"卡在 SSH 握手"的 running 构建来验锁定 —— 对端是脚本自己起的哑 TCP。
  *
  * 跑法（自带后端与数据副本，端口默认 8077）：
- *   IWRT_PLAYWRIGHT_DIR=… node frontend/e2e/13-settings.mjs
+ *   WRT_PLAYWRIGHT_DIR=… node frontend/e2e/13-settings.mjs
  *
  * 要验的七件事（都在 UI 上点，落库结果用 API/sqlite 复核）：
  * 1. header 的「设置」按钮切视图，「返回构建页」能回来；构建页控件（version-chip）在两视图间正确地出现/消失；
@@ -30,9 +30,9 @@ import net from 'node:net'
 import { openPage, report, shot } from './helpers.mjs'
 
 // 仓库根从脚本自己的位置往上推，不写死绝对路径：改名/挪目录后默认值就跟着失效，
-// 挂在 IWRT_REPO 上才跑得动 —— 那种跑法一旦忘了带参数，脚本会连数据副本都拷不到。
+// 挂在 WRT_REPO 上才跑得动 —— 那种跑法一旦忘了带参数，脚本会连数据副本都拷不到。
 const here = dirname(fileURLToPath(import.meta.url))
-const REPO = process.env.IWRT_REPO ?? resolve(here, '../..')
+const REPO = process.env.WRT_REPO ?? resolve(here, '../..')
 const PORT = process.env.E2E13_PORT ?? '8077'
 const BASE = process.env.E2E_BASE ?? `http://127.0.0.1:${PORT}`
 const API = BASE
@@ -101,13 +101,13 @@ try {
   // 「测试连接 → 不通」，而不是取决于当时能不能出网。ImmortalWrt 那侧留默认，不在这条断言里。
   const env = {
     ...process.env,
-    IWRT_LISTEN: `127.0.0.1:${PORT}`,
-    IWRT_DATA_DIR: DATA,
+    WRT_LISTEN: `127.0.0.1:${PORT}`,
+    WRT_DATA_DIR: DATA,
     OWRT_DOWNLOAD_BASE: 'http://127.0.0.1:9',
     RUST_LOG: 'info',
   }
   delete env.TMPDIR
-  server = spawn(process.env.IWRT_SERVER_CMD ?? './target/debug/wrt-web-builder', { cwd: REPO, detached: true, stdio: ['ignore', out, out], env })
+  server = spawn(process.env.WRT_SERVER_CMD ?? './target/debug/wrt-web-builder', { cwd: REPO, detached: true, stdio: ['ignore', out, out], env })
   server.unref()
   await waitHealth(60_000)
 
@@ -315,7 +315,7 @@ try {
   execSync(`pkill -x wrt-web-builder || true`, { shell: '/bin/bash' })
   await sleep(1500)
   const out2 = openSync(LOG, 'a')
-  server = spawn(process.env.IWRT_SERVER_CMD ?? './target/debug/wrt-web-builder', { cwd: REPO, detached: true, stdio: ['ignore', out2, out2], env: { ...env } })
+  server = spawn(process.env.WRT_SERVER_CMD ?? './target/debug/wrt-web-builder', { cwd: REPO, detached: true, stdio: ['ignore', out2, out2], env: { ...env } })
   server.unref()
   await waitHealth(30_000)
   const rel = await apiFetch('/api/settings')

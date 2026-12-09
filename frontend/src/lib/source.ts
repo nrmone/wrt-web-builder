@@ -43,6 +43,3 @@ export function otherSource(s: Source): Source {
 export function draftKey(s: Source): string {
   return `wrt.draft.${s}.v1`
 }
-
-/** 改名前的老 key（只读一次，且只当它是 ImmortalWrt 的草稿） */
-export const LEGACY_DRAFT_KEY = 'iwrt.draft.v1'

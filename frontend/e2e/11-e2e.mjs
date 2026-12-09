@@ -26,10 +26,10 @@ import { BASE, focusShot, openPage, report, shot } from './helpers.mjs'
 
 // 仓库根从脚本自身位置往上推（同 13-settings.mjs），不写死绝对路径。
 // 注意：这条走查按设计要**冷缓存**（restartServerCold 会 rm -rf <REPO>/data/ib_cache），
-// 默认值跟上改名之后，不带 IWRT_REPO 直接跑就是清本仓的工具链缓存 —— 这是它本来的意图。
+// 默认值跟上改名之后，不带 WRT_REPO 直接跑就是清本仓的工具链缓存 —— 这是它本来的意图。
 const here = dirname(fileURLToPath(import.meta.url))
-const REPO = process.env.IWRT_REPO ?? resolve(here, '../..')
-const SERVER_CMD = process.env.IWRT_SERVER_CMD ?? './target/debug/wrt-web-builder'
+const REPO = process.env.WRT_REPO ?? resolve(here, '../..')
+const SERVER_CMD = process.env.WRT_SERVER_CMD ?? './target/debug/wrt-web-builder'
 const API = process.env.E2E_API ?? 'http://127.0.0.1:8080'
 const SERVER_LOG = '/tmp/iwrt-server-e2e11.log'
 const WORK_DIR = '/tmp/iwrt-e2e11'
@@ -86,7 +86,7 @@ async function restartServerCold() {
     log(`kill 旧后端 pid=${old}`)
     await sleep(1500)
   }
-  // 数据目录 = 服务 cwd 下的 ./data（不设 IWRT_DATA_DIR 时的默认）；工具链缓存在 <数据>/ib_cache
+  // 数据目录 = 服务 cwd 下的 ./data（不设 WRT_DATA_DIR 时的默认）；工具链缓存在 <数据>/ib_cache
   execSync(`rm -rf ${REPO}/data/ib_cache`, { shell: '/bin/bash' })
   const env = { ...process.env }
   delete env.TMPDIR // 继承沙箱 TMPDIR 的话，沙箱目录一消失配置注入就报"本地文件读写失败"

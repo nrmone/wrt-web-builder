@@ -4,8 +4,8 @@ import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
 
-// 开发期后端地址；换端口时只改这里或用 IWRT_API_TARGET 覆盖。
-const apiTarget = process.env.IWRT_API_TARGET ?? 'http://127.0.0.1:8080'
+// 开发期后端地址；换端口时只改这里或用 WRT_API_TARGET 覆盖。
+const apiTarget = process.env.WRT_API_TARGET ?? 'http://127.0.0.1:8080'
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],

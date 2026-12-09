@@ -143,7 +143,17 @@ async fn put_settings(req: &mut Request, res: &mut Response) {
     };
     // 下载源只能从 .env 来。这里**明确拒绝**而不是当未知字段忽略：
     // 忽略的话，前端/脚本作者会看到"PUT 200 但地址没变"，然后怀疑后端没存。
-    for key in ["download_base", "openwrt_download_base", "IWRT_DOWNLOAD_BASE", "OWRT_DOWNLOAD_BASE"] {
+    // 前四个是**字段名**的各种写法（含 0.3.0 改名前的旧名）：旧脚本发过来要拿到一句
+    // 指名道姓的 400，而不是"字段不认识 = 没传"那种静默通过。后两个是 `.env` 里的键名，
+    // 有人会误以为设置页吃的就是这套名字。
+    for key in [
+        "download_base",
+        "openwrt_download_base",
+        "iwrt_download_base",
+        "owrt_download_base",
+        "IWRT_DOWNLOAD_BASE",
+        "OWRT_DOWNLOAD_BASE",
+    ] {
         if body.get(key).is_some() {
             return fail(
                 res,

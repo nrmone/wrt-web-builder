@@ -4,13 +4,13 @@
 //! 等于两头各跑一遍带宽，还要在本机留临时文件。构建机直连下载站实测约 240 KB/s～5 MB/s。
 //!
 //! 复用单位是 `(version, target, subtarget)`，落在 `<ib_cache_dir>/<key>/` 下。
-//! 判定复用不能只看目录在不在 —— 上次可能解压到一半被杀，所以我们写一个 `.iwrt-ib`
+//! 判定复用不能只看目录在不在 —— 上次可能解压到一半被杀，所以我们写一个 `.wrt-ib`
 //! 标记文件记下"当时用的是哪个包、sha256 是什么"，并现场校验 `Makefile/scripts/
 //! staging_dir/target` 四样都在。任一条不满足就重下，**不猜**。
 //!
 //! **官方原件（`内部设计记录 04` §9.2、本文件 §官方原件）**：解压当场还要在 `<key>/` 下（IB 根目录**外**，
-//! 不参与 make）另存两份元数据 —— `.iwrt-ib-config.orig`（官方 `.config` 原件）与
-//! `.iwrt-ib-packages`（官方自带的 `<IB>/packages/` 文件名清单）。它们是这个工具"每次构建先把
+//! 不参与 make）另存两份元数据 —— `.wrt-ib-config.orig`（官方 `.config` 原件）与
+//! `.wrt-ib-packages`（官方自带的 `<IB>/packages/` 文件名清单）。它们是这个工具"每次构建先把
 //! ImageBuilder 恢复到官方状态、再注入本次配置"的地基：没有原件就无从判断"机型自带的根分区大小
 //! 是多少"，没有清单就不敢清 `packages/`（清错会把官方预置的 libc/kernel 删掉）。
 //! 缺了就先从保留下来的 `.tar.zst` 里补（不重下 100 MB），补不出来才判不可复用。
@@ -54,13 +54,13 @@ const IB_REQUIRED: [&str; 4] = ["Makefile", "scripts", "staging_dir", "target"];
 const IB_KERNEL_GLOB: &str = "build_dir/target-*/linux-*";
 const IB_KERNEL_LABEL: &str = "build_dir/*/linux-*（预置的 libc/kernel 包）";
 /// 缓存有效性标记文件（放在 `<ib_cache_dir>/<key>/` 里）
-const READY_MARKER: &str = ".iwrt-ib";
+const READY_MARKER: &str = ".wrt-ib";
 /// 官方 `.config` 原件（解压当场另存；`build::imagefmt` 每次以它为基线重写）
-pub const CONFIG_ORIG: &str = ".iwrt-ib-config.orig";
+pub const CONFIG_ORIG: &str = ".wrt-ib-config.orig";
 /// 上一次我们写回 `<IB>/.config` 的内容（用来识别"这份缓存被外部改过"）
-pub const CONFIG_LAST: &str = ".iwrt-ib-config.last";
+pub const CONFIG_LAST: &str = ".wrt-ib-config.last";
 /// 官方自带的 `<IB>/packages/` 文件名清单（一行一个；`purge_shared_ib_state` 按它决定该留什么）
-pub const PACKAGES_ALLOWLIST: &str = ".iwrt-ib-packages";
+pub const PACKAGES_ALLOWLIST: &str = ".wrt-ib-packages";
 /// `<IB>/packages/` 里 make 自己生成的索引文件（为什么照删见下面 [`purge_ib_packages`]）
 pub const IB_INDEX_FILES: [&str; 5] = [
     "Packages",
@@ -200,7 +200,7 @@ pub fn parse_imagebuilder_entry(shasums: &str, url: &str) -> Result<(String, Str
     })
 }
 
-/// 读 `<dir>/.iwrt-ib` 标记（不存在返回 None）。
+/// 读 `<dir>/.wrt-ib` 标记（不存在返回 None）。
 pub fn parse_ready_marker(text: &str) -> Option<ReadyMarker> {
     let get = |key: &str| {
         text.lines()
@@ -281,7 +281,7 @@ pub async fn prepare(
                 Level::Info,
                 &format!("复用 ib/{key}（已就绪，跳过下载与解压）：{}", m.root),
             );
-            // 命中缓存也要把标记 touch 一遍：`build::retention` 按 `.iwrt-ib` 的 mtime 排 LRU，
+            // 命中缓存也要把标记 touch 一遍：`build::retention` 按 `.wrt-ib` 的 mtime 排 LRU，
             // 不 touch 的话"天天在用"的组合会被当成最久没用的先删掉，下次就得重下 100 MB。
             let marker = format!("{dir}/{READY_MARKER}");
             if let Err(e) = runner.exec(&format!("touch {}", sh_quote(&marker))).await {
@@ -1415,9 +1415,9 @@ immortalwrt-imagebuilder-25.12.2-x86-64.Linux-x86_64/target/linux/x86/image/Make
         // 三份元数据都在 `<ib_cache_dir>/<key>/` 下、IB 根目录外：不参与 make，
         // 也不会被 ImageBuilder 自己的 clean 牵连
         let dir = "/opt/wrtbuilder/ib/25.12.2-x86-64";
-        assert_eq!(config_orig_path(dir), format!("{dir}/.iwrt-ib-config.orig"));
-        assert_eq!(config_last_path(dir), format!("{dir}/.iwrt-ib-config.last"));
-        assert_eq!(packages_allowlist_path(dir), format!("{dir}/.iwrt-ib-packages"));
+        assert_eq!(config_orig_path(dir), format!("{dir}/.wrt-ib-config.orig"));
+        assert_eq!(config_last_path(dir), format!("{dir}/.wrt-ib-config.last"));
+        assert_eq!(packages_allowlist_path(dir), format!("{dir}/.wrt-ib-packages"));
     }
 
     #[test]

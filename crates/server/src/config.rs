@@ -70,9 +70,10 @@ impl Source {
         }
     }
 
-    /// 读该源下载基址用的环境变量名。前缀不统一（IWRT_ / OWRT_）是刻意的：
-    /// `IWRT_*` 这套前缀已经在 Unraid 的 `.env` 与 compose 模板里用着，
-    /// 换前缀等于换部署契约，漏改一个就是「改了没反应」。
+    /// 读该源下载基址用的环境变量名。前缀按**归属**选（不是按"先发谁"）：
+    /// 只服务 ImmortalWrt 的键用 `IWRT_`，只服务 OpenWrt 的用 `OWRT_`，
+    /// 两源公共的键用 `WRT_`（见 [`LISTEN_ENV_KEY`] / [`DATA_DIR_ENV_KEY`]）。
+    /// 判断方法：把这段读取搬到另一个源的页面上它还成立吗？成立就是公共的，用 `WRT_`。
     pub fn env_key(self) -> &'static str {
         match self {
             Self::Immortalwrt => "IWRT_DOWNLOAD_BASE",
@@ -80,11 +81,7 @@ impl Source {
         }
     }
 
-    /// 该源「常用包」默认清单的环境变量名（plans/feat-common-packages 决策 18）。
-    ///
-    /// **沿用不对称前缀 `IWRT_` / `OWRT_`**，不改成统一前缀：
-    /// 统一前缀看着更整齐，代价是老 `.env` 里的 `IWRT_*` 整套失配 ——
-    /// 现象是换内网镜像的部署突然又去打官方站，而且没有任何报错。
+    /// 该源「常用包」默认清单的环境变量名。各源一份、内容互不通用，所以按源选前缀。
     pub fn common_packages_env_key(self) -> &'static str {
         match self {
             Self::Immortalwrt => "IWRT_COMMON_PACKAGES",
@@ -104,8 +101,8 @@ impl Source {
     /// 本次运行里该源实际生效的基址。
     pub fn base_in(self, cfg: &Config) -> &str {
         match self {
-            Self::Immortalwrt => &cfg.download_base,
-            Self::Openwrt => &cfg.openwrt_download_base,
+            Self::Immortalwrt => &cfg.iwrt_download_base,
+            Self::Openwrt => &cfg.owrt_download_base,
         }
     }
 
@@ -133,7 +130,7 @@ impl Source {
 /// 运行期配置。
 ///
 /// **只有这些还来自环境变量**（见 README / .env.example）：
-/// `IWRT_LISTEN`、`IWRT_DATA_DIR`、`IWRT_DOWNLOAD_BASE`、`OWRT_DOWNLOAD_BASE`，
+/// `WRT_LISTEN`、`WRT_DATA_DIR`、`IWRT_DOWNLOAD_BASE`、`OWRT_DOWNLOAD_BASE`，
 /// 以及两份常用包默认清单 `IWRT_COMMON_PACKAGES` / `OWRT_COMMON_PACKAGES`
 /// （它们只是**默认值**：用户可以在设置页改，改动存 app.db，见 `settings` 模块的三态说明）。
 /// 其余可调项（并发、缓存上限、保留个数、自动刷新、SSH…）已搬到 Web「设置」页，
@@ -147,11 +144,11 @@ pub struct Config {
     /// 数据目录（app.db / cache / thirdparty / builds）。
     /// **不上设置页**：app.db 就住在它里面，读设置表得先打开 app.db。
     pub data_dir: PathBuf,
-    /// ImmortalWrt 下载站根地址，末尾不带斜杠。换内网镜像只改这一项
-    pub download_base: String,
+    /// ImmortalWrt 下载站根地址（读 `IWRT_DOWNLOAD_BASE`），末尾不带斜杠。换内网镜像只改这一项
+    pub iwrt_download_base: String,
     /// OpenWrt 下载站根地址，末尾不带斜杠（读 `OWRT_DOWNLOAD_BASE`）。
-    /// 与 `download_base` 完全对称：**未设或空串 = 用代码默认**，没有任何「禁用某个源」的开关。
-    pub openwrt_download_base: String,
+    /// 与 `iwrt_download_base` 完全对称：**未设或空串 = 用代码默认**，没有任何「禁用某个源」的开关。
+    pub owrt_download_base: String,
     /// 启动时是否自动抓取版本列表与 target 列表（现由设置页改）
     pub auto_refresh: bool,
     /// 后台定时刷新间隔（小时）（现由设置页改）
@@ -181,7 +178,7 @@ pub struct Config {
     /// 设置页保存后，运行期快照里放的是 app.db 的生效值（见 `settings::Runtime`）。
     pub iwrt_common_packages: String,
     /// OpenWrt 常用包的 `.env` 默认清单，语义同 [`Config::iwrt_common_packages`]。
-    pub openwrt_common_packages: String,
+    pub owrt_common_packages: String,
     /// 构建工作根目录：`builds/<id>/` 放每次构建的临时目录。
     ///
     /// **不再可配**：固定由数据目录派生（`derive_paths()`）。
@@ -206,6 +203,13 @@ pub struct SshConfig {
     pub connect_timeout_secs: u64,
 }
 
+/// 两源**公共**的环境变量键 —— 所以前缀是 `WRT_`，不是 `IWRT_`。
+/// 前缀规则：`IWRT_` 只服务 ImmortalWrt、`OWRT_` 只服务 OpenWrt、`WRT_` 两源公共。
+/// 写成常量而不散落在 `from_env` 里，是为了让「键名对不对」这一条能被子测与
+/// `scripts/sync-check.sh` 第 8 项直接钉住（散落的字符串字面量只能靠全文 grep）。
+pub const LISTEN_ENV_KEY: &str = "WRT_LISTEN";
+pub const DATA_DIR_ENV_KEY: &str = "WRT_DATA_DIR";
+
 fn env_str(key: &str, default: &str) -> String {
     std::env::var(key)
         .ok()
@@ -226,45 +230,6 @@ pub mod defaults {
     pub const SSH_CONNECT_TIMEOUT_SECS: u64 = 15;
 }
 
-/// 已从「环境变量」搬到设置页或彻底删除的键。仍然出现在环境里时启动打一条 warn
-/// 并列出它们（`warn_retired_env`）。不加这条的后果：`.env` 里还留着
-/// `IWRT_BUILD_JOBS=16` 或 `IWRT_WORKDIR=/mnt/fast`，改了没反应，日志里也没有任何指向原因的行。
-pub const RETIRED_ENV_KEYS: &[&str] = &[
-    "IWRT_IB_MAX_GB",
-    "IWRT_REPO_CACHE_MAX_GB",
-    "IWRT_KEEP_BUILD_ARTIFACTS",
-    "IWRT_BUILD_JOBS",
-    "IWRT_AUTO_REFRESH",
-    "IWRT_REFRESH_HOURS",
-    "IWRT_SNAPSHOT_TTL_HOURS",
-    "IWRT_BUILDER_MODE",
-    "IWRT_SSH_HOST",
-    "IWRT_SSH_PORT",
-    "IWRT_SSH_USER",
-    "IWRT_SSH_PASSWORD",
-    "IWRT_SSH_CONNECT_TIMEOUT",
-    "IWRT_WORKDIR",
-    "IWRT_IB_CACHE_DIR",
-    "IWRT_SSH_WORKDIR",
-];
-
-/// 环境里还留着已作废的键 → 一条 warn 列出全部。
-pub fn warn_retired_env() {
-    let found: Vec<&str> = RETIRED_ENV_KEYS
-        .iter()
-        .copied()
-        .filter(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()).is_some())
-        .collect();
-    if found.is_empty() {
-        return;
-    }
-    tracing::warn!(
-        keys = %found.join(", "),
-        "这些环境变量已移到 Web「设置」页或已删除，此处的值被忽略：可调项请在页面「设置」里改；\
-         IWRT_WORKDIR / IWRT_IB_CACHE_DIR（含旧名 IWRT_SSH_WORKDIR）已固定为 <IWRT_DATA_DIR>/builder 与 <IWRT_DATA_DIR>/ib_cache"
-    );
-}
-
 impl Config {
     /// 该源当前**生效**的常用包清单（已归一化，空格分隔）。
     /// 三态（NULL = 取 `.env`、`''` = 明确清空、非空 = 已自定义）在 `settings::overlay` 里
@@ -273,22 +238,22 @@ impl Config {
     pub fn common_packages(&self, source: Source) -> &str {
         match source {
             Source::Immortalwrt => &self.iwrt_common_packages,
-            Source::Openwrt => &self.openwrt_common_packages,
+            Source::Openwrt => &self.owrt_common_packages,
         }
     }
 
     pub fn from_env() -> Self {
         let base = normalized_base(Source::Immortalwrt);
         let owrt_base = normalized_base(Source::Openwrt);
-        let data_dir = PathBuf::from(env_str("IWRT_DATA_DIR", "data"));
+        let data_dir = PathBuf::from(env_str(DATA_DIR_ENV_KEY, "data"));
 
         // 下面这些是**代码默认值**，不再从环境读；启动后会被 app.db settings 表里的值覆盖
         // （见 `crate::settings::Runtime::load`）。NULL（没存过）就保持这里的默认。
         let mut cfg = Self {
-            listen: env_str("IWRT_LISTEN", "0.0.0.0:8080"),
+            listen: env_str(LISTEN_ENV_KEY, "0.0.0.0:8080"),
             data_dir,
-            download_base: base,
-            openwrt_download_base: owrt_base,
+            iwrt_download_base: base,
+            owrt_download_base: owrt_base,
             auto_refresh: defaults::AUTO_REFRESH,
             refresh_interval_hours: defaults::REFRESH_INTERVAL_HOURS,
             snapshots_ttl_hours: defaults::SNAPSHOT_TTL_HOURS,
@@ -300,7 +265,7 @@ impl Config {
             ib_cache_dir: String::new(),
             build_jobs: None,
             iwrt_common_packages: env_common_packages(Source::Immortalwrt).0,
-            openwrt_common_packages: env_common_packages(Source::Openwrt).0,
+            owrt_common_packages: env_common_packages(Source::Openwrt).0,
             ssh: SshConfig {
                 host: String::new(),
                 // 通用默认端口；以前代码里抄的是现网的 2223，那属于部署细节不该进默认值
@@ -326,7 +291,7 @@ impl Config {
     pub fn derive_paths(&mut self) {
         let mut d = self.data_dir.display().to_string();
         // 派生路径必须是绝对路径：`runner/local.rs` 把本机模式的子进程 cwd 固定在 `/`
-        // （契约是"调用方一律传绝对路径"）。不设 IWRT_DATA_DIR 时默认 `./data` 是相对的，
+        // （契约是"调用方一律传绝对路径"）。不设 WRT_DATA_DIR 时默认 `./data` 是相对的，
         // 不绝对化的话子进程会在 `/` 下 mkdir，报一句莫名其妙的
         // `mkdir: cannot create directory 'data': Permission denied`（e2e 11 抓到过）。
         // 基准取服务进程自己的启动目录 —— 也就是"不设 env 时 data/ 长在哪"的直觉语义。
@@ -445,9 +410,9 @@ pub fn common_packages_default(source: Source) -> String {
 }
 
 /// 包名中文显示数据源（上游 `nrmone/wrt-packages-i18n`）基址的环境变量键。
-/// 沿用 `IWRT_` 前缀，但它是**全局一份**（不分源）：上游按包名索引，
-/// 同名包在 ImmortalWrt / OpenWrt 两边语义相同，没必要也不应该分源存。
-pub const PKG_I18N_BASE_ENV_KEY: &str = "IWRT_PKG_I18N_BASE";
+/// 它是**全局一份**（不分源）：上游按包名索引，同名包在 ImmortalWrt / OpenWrt 两边语义相同，
+/// 没必要也不应该分源存 —— 按前缀规则，不分源的键归公共那一档，所以是 `WRT_`。
+pub const PKG_I18N_BASE_ENV_KEY: &str = "WRT_PKG_I18N_BASE";
 
 /// 包名中文显示数据源的代码默认值（jsDelivr CDN 上的 gh 仓库）。**唯一一份**：
 /// compose 与 `.env.example` 只写注释、不抄值（抄了就会漂移，同 [`Source::default_base`] 的理由）。
@@ -518,16 +483,30 @@ fn validate_base(raw: &str) -> Result<String, &'static str> {
 mod tests {
     use super::*;
 
-    /// 环境变量是进程级全局的，而 cargo 默认并行跑测试：两个测试一个设 `IWRT_DATA_DIR`、
+    /// 环境变量是进程级全局的，而 cargo 默认并行跑测试：两个测试一个设 `WRT_DATA_DIR`、
     /// 一个把它 remove 掉，就会出现"同一句断言时好时坏"。所有摸环境的测试都串起来。
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     fn env_guard() -> std::sync::MutexGuard<'static, ()> {
         ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// 把全部已作废的键清干净（compose 用 `${VAR:-}` 传空串也算“设了”）
-    fn clear_retired_env() {
-        for k in RETIRED_ENV_KEYS {
+    /// 把**本模块真的会读的键**清干净，让「没设 env」这个前提成立。
+    ///
+    /// 为什么必须清：环境变量是进程级全局的，宿主 shell 里 export 过 `WRT_DATA_DIR`
+    /// 是常态（跑 e2e、跑 smoke 脚本都会带）。不清的话这些测试读到外部值，
+    /// 现象是「我这边 cargo test 全绿，换台机器偶发红」，而且红的那条断言看着毫无关系。
+    /// 只清这 7 个 —— `from_env` 与 `pkg_i18n_base` 读的就是它们。不去清"历史上出现过的键"：
+    /// 那些键已经没有任何代码读，留着名字反而让人以为它们还有用。
+    fn clear_owned_env() {
+        for k in [
+            LISTEN_ENV_KEY,
+            DATA_DIR_ENV_KEY,
+            PKG_I18N_BASE_ENV_KEY,
+            "IWRT_DOWNLOAD_BASE",
+            "OWRT_DOWNLOAD_BASE",
+            "IWRT_COMMON_PACKAGES",
+            "OWRT_COMMON_PACKAGES",
+        ] {
             std::env::remove_var(k);
         }
     }
@@ -535,17 +514,17 @@ mod tests {
     #[test]
     fn defaults_are_usable_without_env() {
         let _guard = env_guard();
-        clear_retired_env();
-        std::env::remove_var("IWRT_DATA_DIR");
+        clear_owned_env();
+        std::env::remove_var("WRT_DATA_DIR");
         std::env::remove_var("IWRT_DOWNLOAD_BASE");
         std::env::remove_var("OWRT_DOWNLOAD_BASE");
         let c = Config::from_env();
         assert_eq!(c.listen, "0.0.0.0:8080");
-        assert_eq!(c.download_base, "https://downloads.immortalwrt.org");
-        assert_eq!(c.openwrt_download_base, "https://downloads.openwrt.org");
+        assert_eq!(c.iwrt_download_base, "https://downloads.immortalwrt.org");
+        assert_eq!(c.owrt_download_base, "https://downloads.openwrt.org");
         // 末尾斜杠必须被削掉，否则拼出来的 URL 会出现 //
-        assert!(!c.download_base.ends_with('/'));
-        assert!(!c.openwrt_download_base.ends_with('/'));
+        assert!(!c.iwrt_download_base.ends_with('/'));
+        assert!(!c.owrt_download_base.ends_with('/'));
         assert_eq!(c.builder_mode, BuilderMode::Local);
         assert_eq!(c.ssh.port, 22);
         assert_eq!(c.ssh.host, "");
@@ -559,19 +538,19 @@ mod tests {
     #[test]
     fn both_bases_fall_back_to_code_defaults_the_same_way() {
         let _guard = env_guard();
-        clear_retired_env();
+        clear_owned_env();
         for v in ["IWRT_DOWNLOAD_BASE", "OWRT_DOWNLOAD_BASE"] {
             std::env::set_var(v, "");
             let c = Config::from_env();
-            assert_eq!(c.download_base, Source::Immortalwrt.default_base(), "{v} 设为空串时 ImmortalWrt");
-            assert_eq!(c.openwrt_download_base, Source::Openwrt.default_base(), "{v} 设为空串时 OpenWrt");
+            assert_eq!(c.iwrt_download_base, Source::Immortalwrt.default_base(), "{v} 设为空串时 ImmortalWrt");
+            assert_eq!(c.owrt_download_base, Source::Openwrt.default_base(), "{v} 设为空串时 OpenWrt");
             std::env::remove_var(v);
         }
         // 只改一个源：另一个必须原样回落，不能被带着走
         std::env::set_var("OWRT_DOWNLOAD_BASE", "https://mirror.invalid/openwrt/");
         let c = Config::from_env();
-        assert_eq!(c.openwrt_download_base, "https://mirror.invalid/openwrt");
-        assert_eq!(c.download_base, Source::Immortalwrt.default_base());
+        assert_eq!(c.owrt_download_base, "https://mirror.invalid/openwrt");
+        assert_eq!(c.iwrt_download_base, Source::Immortalwrt.default_base());
         assert_eq!(Source::Openwrt.base_in(&c), "https://mirror.invalid/openwrt");
         assert_eq!(Source::Immortalwrt.base_in(&c), Source::Immortalwrt.default_base());
         std::env::remove_var("OWRT_DOWNLOAD_BASE");
@@ -582,7 +561,7 @@ mod tests {
     #[test]
     fn invalid_base_is_rejected_at_startup_not_at_fetch_time() {
         let _guard = env_guard();
-        clear_retired_env();
+        clear_owned_env();
         for bad in [
             "ftp://mirror.invalid",       // 协议不对
             "mirror.invalid/openwrt",     // 缺协议
@@ -592,7 +571,7 @@ mod tests {
             std::env::set_var("OWRT_DOWNLOAD_BASE", bad);
             let c = Config::from_env();
             assert_eq!(
-                c.openwrt_download_base,
+                c.owrt_download_base,
                 Source::Openwrt.default_base(),
                 "非法基址 {bad} 必须回落到默认值（并已在日志里点名）"
             );
@@ -618,10 +597,10 @@ mod tests {
     #[test]
     fn derived_paths_are_absolute_even_when_data_dir_is_relative() {
         // 本机模式的子进程 cwd 固定在 `/`（runner/local.rs），所以 workdir/ib_cache_dir
-        // 绝不能以相对形态出门：不设 IWRT_DATA_DIR（默认 ./data）或设成 ./data 都要绝对化。
+        // 绝不能以相对形态出门：不设 WRT_DATA_DIR（默认 ./data）或设成 ./data 都要绝对化。
         let _guard = env_guard();
-        clear_retired_env();
-        std::env::remove_var("IWRT_DATA_DIR");
+        clear_owned_env();
+        std::env::remove_var("WRT_DATA_DIR");
         let c = Config::from_env();
         assert!(c.workdir.starts_with('/'), "workdir 必须绝对：{}", c.workdir);
         assert!(c.ib_cache_dir.starts_with('/'), "ib_cache_dir 必须绝对：{}", c.ib_cache_dir);
@@ -629,49 +608,29 @@ mod tests {
         assert_eq!(c.workdir, format!("{}/data/builder", cwd.display()));
         assert_eq!(c.ib_cache_dir, format!("{}/data/ib_cache", cwd.display()));
         // 显式相对 + 尾斜杠也一樣
-        std::env::set_var("IWRT_DATA_DIR", "./stuff/");
+        std::env::set_var("WRT_DATA_DIR", "./stuff/");
         let c = Config::from_env();
         assert_eq!(c.workdir, format!("{}/stuff/builder", cwd.display()));
     }
 
     #[test]
-    fn retired_env_keys_are_ignored_not_panned_on() {
-        // 「环境变量不再被读」的钉子：就算 .env 里还留着旧键，也绝不能影响 Config。
-        // 不加这条断言，将来有人把 IWRT_BUILD_JOBS 悄悄接回来，页面与 env 就又开始打架。
-        let _guard = env_guard();
-        clear_retired_env();
-        std::env::set_var("IWRT_KEEP_BUILD_ARTIFACTS", "99");
-        std::env::set_var("IWRT_BUILD_JOBS", "16");
-        std::env::set_var("IWRT_BUILDER_MODE", "ssh");
-        std::env::set_var("IWRT_SSH_HOST", "10.0.0.9");
-        std::env::set_var("IWRT_WORKDIR", "/mnt/fast");
-        std::env::set_var("IWRT_IB_CACHE_DIR", "/mnt/ib");
-        let c = Config::from_env();
-        assert_eq!(c.keep_build_artifacts, 10, "IWRT_KEEP_BUILD_ARTIFACTS 已归设置页");
-        assert_eq!(c.build_jobs, None, "IWRT_BUILD_JOBS 已归设置页");
-        assert_eq!(c.builder_mode, BuilderMode::Local, "IWRT_BUILDER_MODE 已归设置页");
-        assert_eq!(c.ssh.host, "", "IWRT_SSH_HOST 已归设置页");
-        clear_retired_env();
-    }
-
-    #[test]
     fn paths_derive_from_data_dir_only() {
         let _guard = env_guard();
-        clear_retired_env();
-        std::env::set_var("IWRT_DATA_DIR", "/data");
+        clear_owned_env();
+        std::env::set_var("WRT_DATA_DIR", "/data");
         let c = Config::from_env();
         assert_eq!(c.workdir, "/data/builder");
         assert_eq!(c.ib_cache_dir, "/data/ib_cache", "缓存不再是 builder/ib（旧布局）");
 
         // 末尾斜杠会被削掉，不出现 //
-        std::env::set_var("IWRT_DATA_DIR", "/srv/wrt/");
+        std::env::set_var("WRT_DATA_DIR", "/srv/wrt/");
         let c = Config::from_env();
         assert_eq!(c.workdir, "/srv/wrt/builder");
         assert_eq!(c.ib_cache_dir, "/srv/wrt/ib_cache");
 
-        // 不设 IWRT_DATA_DIR：默认 data 是相对的，但派生路径必须绝对（见
+        // 不设 WRT_DATA_DIR：默认 data 是相对的，但派生路径必须绝对（见
         // derived_paths_are_absolute… 那条：本机模式子进程 cwd 固定在 /）。
-        std::env::remove_var("IWRT_DATA_DIR");
+        std::env::remove_var("WRT_DATA_DIR");
         let c = Config::from_env();
         let cwd = std::env::current_dir().unwrap();
         assert_eq!(c.workdir, format!("{}/data/builder", cwd.display()));
@@ -687,15 +646,43 @@ mod tests {
         assert_eq!(BuilderMode::parse_strict(""), None);
     }
 
-    /// 决策 18：默认清单的键沿用不对称前缀 `IWRT_` / `OWRT_`。
-    /// 统一前缀看着整齐，代价是老 `.env` 整套失配（换内网镜像的部署突然又打官方站，还没有报错）。
+    /// 前缀规则：两源公共的键必须是 `WRT_`。这条钉子挡的是"顺手拿 IWRT_ 兜底"——
+    /// 公共键一旦回到 `IWRT_`，README 与代码里就同时存在两个名字，照文档填下去不生效；
+    /// 而 OpenWrt 的用户会以为这套工具只管另一个源。
     #[test]
-    fn common_packages_env_keys_keep_the_asymmetric_prefix() {
+    fn shared_env_keys_use_the_wrt_prefix() {
+        // 监听地址、数据目录、中文名数据源（全局一份、不分源）都是两源公共的
+        assert_eq!(LISTEN_ENV_KEY, "WRT_LISTEN");
+        assert_eq!(DATA_DIR_ENV_KEY, "WRT_DATA_DIR");
+        assert_eq!(PKG_I18N_BASE_ENV_KEY, "WRT_PKG_I18N_BASE");
+        for k in [LISTEN_ENV_KEY, DATA_DIR_ENV_KEY, PKG_I18N_BASE_ENV_KEY] {
+            assert!(k.starts_with("WRT_"), "公共键必须以 WRT_ 开头：{k}");
+            assert!(!k.starts_with("IWRT_") && !k.starts_with("OWRT_"), "公共键不能带单源前缀：{k}");
+        }
+    }
+
+    /// 单源键必须带自己那一档的前缀，两个源也不能共用同一个键名。
+    #[test]
+    fn per_source_env_keys_carry_their_own_prefix() {
+        assert_eq!(Source::Immortalwrt.env_key(), "IWRT_DOWNLOAD_BASE");
+        assert_eq!(Source::Openwrt.env_key(), "OWRT_DOWNLOAD_BASE");
         assert_eq!(Source::Immortalwrt.common_packages_env_key(), "IWRT_COMMON_PACKAGES");
         assert_eq!(Source::Openwrt.common_packages_env_key(), "OWRT_COMMON_PACKAGES");
-        // 与下载基址同一套前缀，别一个 IWRT_ 一个 OWRT_ 混着来
-        assert!(Source::Immortalwrt.env_key().starts_with("IWRT_"));
-        assert!(Source::Openwrt.env_key().starts_with("OWRT_"));
+        for s in Source::ALL {
+            let own = match s {
+                Source::Immortalwrt => "IWRT_",
+                Source::Openwrt => "OWRT_",
+            };
+            for k in [s.env_key(), s.common_packages_env_key()] {
+                assert!(k.starts_with(own), "{:?} 专属键必须用 {own} 前缀：{k}", s);
+            }
+        }
+        // 共用同一个键名的话，"只想换一个源的镜像"就做不到
+        assert_ne!(Source::Immortalwrt.env_key(), Source::Openwrt.env_key());
+        assert_ne!(
+            Source::Immortalwrt.common_packages_env_key(),
+            Source::Openwrt.common_packages_env_key()
+        );
     }
 
     /// 决策 3：`.env` 是唯一真源，没有代码兜底清单。
@@ -704,12 +691,12 @@ mod tests {
     #[test]
     fn common_packages_default_is_empty_when_env_unset() {
         let _guard = env_guard();
-        clear_retired_env();
+        clear_owned_env();
         std::env::remove_var("IWRT_COMMON_PACKAGES");
         std::env::remove_var("OWRT_COMMON_PACKAGES");
         let c = Config::from_env();
         assert_eq!(c.iwrt_common_packages, "", "未设 = 空清单，不是代码里的某份清单");
-        assert_eq!(c.openwrt_common_packages, "");
+        assert_eq!(c.owrt_common_packages, "");
         assert_eq!(common_packages_default(Source::Immortalwrt), "");
     }
 
@@ -718,7 +705,7 @@ mod tests {
     #[test]
     fn common_packages_from_env_are_normalized() {
         let _guard = env_guard();
-        clear_retired_env();
+        clear_owned_env();
         std::env::set_var("IWRT_COMMON_PACKAGES", "Curl curl kmod-crypto-ccm luci-app-ttyd");
         let c = Config::from_env();
         assert_eq!(c.iwrt_common_packages, "luci-app-ttyd curl kmod-crypto-ccm");

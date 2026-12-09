@@ -20,7 +20,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { BASE, focusShot, openPage, report, selectCombo, shot, srcQ } from './helpers.mjs'
 
 const API = process.env.E2E_API ?? 'http://127.0.0.1:8080'
-// 草稿按下载源分开存；改名前的老键（iwrt.draft.v1）只会被读一次，且只当它是 ImmortalWrt 的
+// 草稿按下载源分开存（0.3.0 起改名前的老键 iwrt.draft.v1 已完全失效，见 14 脚本第 2 段）
 const DRAFT_KEY = 'wrt.draft.immortalwrt.v1'
 const OTHER_DRAFT_KEY = 'wrt.draft.openwrt.v1'
 const PW = 'draft-secret-$9-x' // 含 $：既验它被填进去了，也验草稿里搜不到它

@@ -160,10 +160,10 @@ impl Harness {
                 "( . \"./zzz-webbuilder\" ) && echo SOURCED_OK_AND_WOULD_RM",
             ])
             .env("PATH", &path)
-            .env("IWRT_CALLS", root.join("calls"))
-            .env("IWRT_CALLN", root.join("n"))
-            .env("IWRT_WIRELESS", root.join("wireless"))
-            .env("IWRT_FIRMWARE", root.join("firmware"))
+            .env("WRT_CALLS", root.join("calls"))
+            .env("WRT_CALLN", root.join("n"))
+            .env("WRT_WIRELESS", root.join("wireless"))
+            .env("WRT_FIRMWARE", root.join("firmware"))
             .output()
             .expect("跑 dash 失败");
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -301,14 +301,14 @@ fn chmod_x(_p: &Path) {}
 
 /// 假 uci：argv 逐个存文件；`-q batch` 时把 stdin 也存下来；
 /// `show wireless` 回放预置内容；`-q show network` / `-q show dhcp`（禁 IPv6 的三段枚举用）
-/// 按 IWRT_FIRMWARE 样本对应前缀的行回放，值按真 `uci show` 的形态包上单引号；
-/// `get <path>` 按 IWRT_FIRMWARE 样本回话（没这个 path 就退 1）—— 脚本里那个
+/// 按 WRT_FIRMWARE 样本对应前缀的行回放，值按真 `uci show` 的形态包上单引号；
+/// `get <path>` 按 WRT_FIRMWARE 样本回话（没这个 path 就退 1）—— 脚本里那个
 /// `uci -q get network.lan.netmask` 探测就是靠它的返回码选分支的。
 const UCI_SHIM: &str = r#"#!/bin/sh
-n=$(cat "$IWRT_CALLN"); n=$((n + 1)); printf '%s' "$n" > "$IWRT_CALLN"
+n=$(cat "$WRT_CALLN"); n=$((n + 1)); printf '%s' "$n" > "$WRT_CALLN"
 i=1
-for a in "$@"; do printf '%s' "$a" > "$IWRT_CALLS/$n.$i"; i=$((i + 1)); done
-if [ "$1" = "-q" ] && [ "$2" = "batch" ]; then cat > "$IWRT_CALLS/$n.stdin"; fi
+for a in "$@"; do printf '%s' "$a" > "$WRT_CALLS/$n.$i"; i=$((i + 1)); done
+if [ "$1" = "-q" ] && [ "$2" = "batch" ]; then cat > "$WRT_CALLS/$n.stdin"; fi
 # show：禁 IPv6 的枚举用 `-q show network|dhcp`；wireless 仍照回放，
 # 但只当诱饵用 —— 无线配置已下线，脚本要是发了 `uci show wireless` 就会被抓住（见反向断言那条）。
 # 样本按 path=value 存，真 uci show 打印时给值包单引号，这里照做（枚举的 case 靠引号形态匹配）。
@@ -317,13 +317,13 @@ fw_show() {
 		case "$line" in
 			"$1".*) printf "%s='%s'\n" "${line%%=*}" "${line#*=}" ;;
 		esac
-	done < "$IWRT_FIRMWARE"
+	done < "$WRT_FIRMWARE"
 }
 show=""
 if [ "$1" = "show" ]; then show="$2"; fi
 if [ "$1" = "-q" ] && [ "$2" = "show" ]; then show="$3"; fi
 case "$show" in
-	wireless) cat "$IWRT_WIRELESS" ;;
+	wireless) cat "$WRT_WIRELESS" ;;
 	network) fw_show network ;;
 	dhcp) fw_show dhcp ;;
 esac
@@ -332,7 +332,7 @@ if [ "$2" = "get" ]; then
 		case "$line" in
 			"$3="*) printf '%s\n' "${line#*=}"; exit 0 ;;
 		esac
-	done < "$IWRT_FIRMWARE"
+	done < "$WRT_FIRMWARE"
 	exit 1
 fi
 exit 0
@@ -340,9 +340,9 @@ exit 0
 
 /// 假 sed：只记录参数。真 /etc/shadow 不能碰，录下来的表达式再用真 sed 跑一遍（见最后一条用例）
 const SED_SHIM: &str = r#"#!/bin/sh
-n=$(cat "$IWRT_CALLN"); n=$((n + 1)); printf '%s' "$n" > "$IWRT_CALLN"
+n=$(cat "$WRT_CALLN"); n=$((n + 1)); printf '%s' "$n" > "$WRT_CALLN"
 i=1
-for a in "$@"; do printf '%s' "$a" > "$IWRT_CALLS/$n.$i"; i=$((i + 1)); done
+for a in "$@"; do printf '%s' "$a" > "$WRT_CALLS/$n.$i"; i=$((i + 1)); done
 exit 0
 "#;
 

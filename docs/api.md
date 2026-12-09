@@ -5,7 +5,7 @@
 
 ## 0. 通用约定
 
-- 监听地址默认 `0.0.0.0:8080`（`IWRT_LISTEN` 可改），无鉴权。
+- 监听地址默认 `0.0.0.0:8080`（`WRT_LISTEN` 可改），无鉴权。
 - 请求与响应一律 `application/json; charset=utf-8`。
 - **时间戳一律 Unix 秒**（不是毫秒），字段名统一 `fetched_at` / `created_at` / `updated_at` / `last_used_at`。
 - 坐标参数（`version` / `target` / `subtarget` / `profile` / `arch`）后端做白名单校验，含 `..`、`/`、空格等一律 400，不会拼进 URL 或 SQL。
@@ -343,7 +343,7 @@ ImmortalWrt 的中文本地化更全，但不是"只有它有"。共用索引的
 2. **不支持用中文名搜索**：搜索接口只按英文包名匹配，搜索框输中文搜不到。
 3. **失败静默回退 + 显式告警**：抓取失败或没命中时界面照显英文原名（像没这功能一样），但 `status` 的 `last_error` 会记原因、构建页顶部出告警条 —— 不会无声无息消失。
 
-数据源地址用环境变量 `IWRT_PKG_I18N_BASE` 配置（默认 `https://cdn.jsdelivr.net/gh/nrmone/wrt-packages-i18n`，见 `.env.example`）。抓取时机：服务启动一次 + 搭现有定时元数据刷新的便车 + 手动「立即更新」。**没有开关**（功能本身只读，关掉只会让界面中英混排不一致）。下面三个接口都**不分下载源**（中文名表是全局的，与 `source` 无关，不用带 `source` 参数）。
+数据源地址用环境变量 `WRT_PKG_I18N_BASE` 配置（默认 `https://cdn.jsdelivr.net/gh/nrmone/wrt-packages-i18n`，见 `.env.example`）。抓取时机：服务启动一次 + 搭现有定时元数据刷新的便车 + 手动「立即更新」。**没有开关**（功能本身只读，关掉只会让界面中英混排不一致）。下面三个接口都**不分下载源**（中文名表是全局的，与 `source` 无关，不用带 `source` 参数）。
 
 ### `GET /api/packages/i18n/status`
 
@@ -352,7 +352,7 @@ ImmortalWrt 的中文本地化更全，但不是"只有它有"。共用索引的
 ```json
 {
   "base_url": "https://cdn.jsdelivr.net/gh/nrmone/wrt-packages-i18n",
-  "env_key": "IWRT_PKG_I18N_BASE",
+  "env_key": "WRT_PKG_I18N_BASE",
   "using_default": true,
   "version": "2026.12.6",
   "schema_version": 1,
@@ -602,7 +602,7 @@ ImmortalWrt 的中文本地化更全，但不是"只有它有"。共用索引的
   带了机型坐标才会算 `repo_index` 那一项（比官方 target 包索引与 arch 基础包索引的 `Last-Modified`）；
   不带就是 `skipped` + `not_checked`，不猜机型。坐标里有非法字符同样走 `skipped` ——
   体检永远返回数据，不返回 4xx
-- 下面的“真实响应”是 2026-11-25 抓的（那时构建位置还是 env 里的 `IWRT_BUILDER_MODE=ssh`；这个开关现在在 §16 的设置里），那时还没有 `repo_index` 这一项
+- 下面的“真实响应”是 2026-11-25 抓的（那时构建位置还由环境变量决定；这个开关现在在 §16 的设置里），那时还没有 `repo_index` 这一项
 - 2026-12-03 起必须带 `source`：**「能不能访问官方下载站」这一项按源探**（探的就是这个源当前生效的基址 +
   `releases/`）。不这样做会怎样：只探一站的话，另一站填错了体检照样全绿，点构建才在工具链阶段红 ——
   用户会以为体检在骗人。
@@ -627,7 +627,7 @@ ImmortalWrt 的中文本地化更全，但不是"只有它有"。共用索引的
 三条要记住的差别：
 
 1. 标题里的“构建机”换成“本容器”（同一份文案由 `BuilderMode::where_label` 决定），
-   `disk`/`workdir`/`cache` 这些项的**语义不变**，只是路径变成派生的 `<IWRT_DATA_DIR>/builder`。
+   `disk`/`workdir`/`cache` 这些项的**语义不变**，只是路径变成派生的 `<WRT_DATA_DIR>/builder`。
 2. **不会自动装东西**：`fixed` 这个 status 只在 ssh 模式出现；本机模式缺工具一律 `error`
    （`zstd_missing_in_image` / `missing_tool`），`fix` 指向 Dockerfile 而不是 `apt-get` 现装。
 3. `workdir` 那一项的“属主”是 `stat -c %U` 实测出来的，不是把配置里的用户名抄一遍。
@@ -684,15 +684,15 @@ ImmortalWrt 的中文本地化更全，但不是"只有它有"。共用索引的
 | `zstd_missing_in_image` | error | 本机模式：镜像里缺 zstd（**不会**在运行容器里现装） | 改 Dockerfile 运行层并重建镜像；Dockerfile 里的 `command -v` 自检下次构建就会拦住 |
 | `missing_tool` | error | 缺 make/wget/flock/tar/sha256sum/**git**（`wget` 是实测补的：`make image` 组镜像时 ImageBuilder 自己会调它；`git` 是 snapshots 实测补的：IB 生成 `profiles.json` 那一步的脚本调 `git rev-parse HEAD`，见 §15 的 `missing_build_tool`） | ssh 模式给可复制的 `sudo apt-get update && sudo apt-get install -y <apt 包名>`（工具名≠包名：flock 属 util-linux、sha256sum 属 coreutils）；本机模式改 Dockerfile —— 容器里没有 sudo，照抄 apt 命令只会得到 `sudo: command not found` |
 | `missing_optional_tool` | warn | 缺 file / openssl | 说明缺 openssl 时 root 密码改走设备端设置 |
-| `ib_cache_not_writable` | error | 工具链缓存目录（`<IWRT_DATA_DIR>/ib_cache`，派生、不可配）建不出文件。本机模式最常见是数据目录属主与 `user:` 不成对；ssh 模式是**构建机上没有这个路径**（路径按构建机自己的文件系统解释，切 ssh 前要预建） | `fix` 里带可复制的 `mkdir -p … && chown -R …` 命令，照抄即可 |
-| `workdir_not_writable` | error | 工作目录（`<IWRT_DATA_DIR>/builder`，同样派生）建不出文件 | 同上：`fix` 给可复制命令。本机模式别忘了根因常在宿主机目录权限（docker 首次创建是 root 755），见 [`数据与配置.md`](数据与配置.md) 与 [`常见问题.md`](常见问题.md) |
+| `ib_cache_not_writable` | error | 工具链缓存目录（`<WRT_DATA_DIR>/ib_cache`，派生、不可配）建不出文件。本机模式最常见是数据目录属主与 `user:` 不成对；ssh 模式是**构建机上没有这个路径**（路径按构建机自己的文件系统解释，切 ssh 前要预建） | `fix` 里带可复制的 `mkdir -p … && chown -R …` 命令，照抄即可 |
+| `workdir_not_writable` | error | 工作目录（`<WRT_DATA_DIR>/builder`，同样派生）建不出文件 | 同上：`fix` 给可复制命令。本机模式别忘了根因常在宿主机目录权限（docker 首次创建是 root 755），见 [`数据与配置.md`](数据与配置.md) 与 [`常见问题.md`](常见问题.md) |
 | `check_failed` | warn | 探测命令本身没跑成 | 只显示 `detail`，不猜原因 |
 | `repo_index_skew` | warn | 官方 `snapshots` 的 **target 包索引**与 **arch 基础包索引**不是同一次构建（相差 > 3 天）。`detail` 带两个日期与相差天数 | **不挡构建**，但要提前说：两侧不同期时机型出厂包依赖的库很可能在旧索引里不存在，最后会挂在 `packages_unresolvable` 上。`fix` 里给了在构建机上自证的命令 |
 | `not_checked` | skipped | 没带机型坐标（或查不到该机型的 arch），没法比两侧索引 | 灰，不解释原因即可 |
 
 ### 两个失败样例（实测）
 
-端口写错（旧样例：env 里 `IWRT_SSH_PORT=2224`，该端口无监听；现在端口是 §16 设置里的字段）：
+端口写错（旧样例：填了一个没有监听的端口，比如 2224；端口现在是 §16 设置里的字段）：
 
 ```json
 { "ok": false, "summary": { "ok": 0, "error": 1, "skipped": 8, "…": 0 },
@@ -1088,7 +1088,7 @@ URL 原样保留，切回原来那页自动接回。接口本身仍不分源（�
 | `summary.disabled_official_images` | 官方清单里被用户关掉的开关点名没产出的条目 `{name, symbol}`。它与 `missing_official_images` **刻意分开**：前者是「你让它别做的」，后者是「ImageBuilder 做不出来/构建真失败了」，混在一起用户就没法区分「我的选择生效了」和「构建坏了」。2026-12-04 起条目多一个 `gates` 数组：这条产物在生产线上每道门的本次状态（根文件系统底盘 → 格式开关 → 引导二级门）。只有 `symbol` 一个归因会出现「你勾的是 VMDK、看到的却是 EXT4FS 没勾」的误导，门链把每一道门说全（`内部设计记录 04` §9.10）；老构建没有这个字段 |
 | `summary.extra_image_artifacts` | 产物目录里出现、但官方清单没有、且扩展名在镜像白名单里的文件（第 7 步勾了 ext4/targz/虚拟盘时会出现）。它们可以下载，产物区要标注「官方清单没有此文件，本次按你选的格式生成」 |
 | `summary.ib.reused` | 这次有没有命中 `ib/` 缓存（`false` = 真下了一次） |
-| `summary.artifacts_pruned` / `summary.ib_evicted` | 这次收尾时保留策略删了什么：前者是被清掉产物文件的**其它**构建 id（设置页 `keep_build_artifacts`，§16，默认 10，**按源各算 N 个** —— 两边各留最近 10 个，不会一边的构建把另一边的产物挤掉），后者是被 LRU 淘汰的 `ib/` 组合目录（`IWRT_IB_MAX_GB`，默认 20 GB）。两者都只是"发生了什么"的记录，**不影响本次构建结论**；对应的人话说明在同一次构建的日志 `stage=清理` 里 |
+| `summary.artifacts_pruned` / `summary.ib_evicted` | 这次收尾时保留策略删了什么：前者是被清掉产物文件的**其它**构建 id（设置页 `keep_build_artifacts`，§16，默认 10，**按源各算 N 个** —— 两边各留最近 10 个，不会一边的构建把另一边的产物挤掉），后者是被 LRU 淘汰的 `ib/` 组合目录（设置页 `ib_max_gb`，§16，默认 20 GB）。两者都只是"发生了什么"的记录，**不影响本次构建结论**；对应的人话说明在同一次构建的日志 `stage=清理` 里 |
 | `summary.thirdparty_packages` | 本次实际要烘进固件的第三方**包名**（不是文件名）：ipk 读 `control` 里的 `Package`，apk 读 `.PKGINFO` 的 `pkgname`，25.12 官方 apk 是 ADB 二进制格式读不到字段时按文件名切（`htop-3.5.3-r1.apk` → `htop`）。填了「包名」则这份名单已按白名单收窄（= 扫到的 ∩ 用户填的）。这些名字会被一并送进 `make image` 的 `PACKAGES`，并且逐个到 manifest 里核对 —— 没对上就判失败（`thirdparty_not_in_manifest`） |
 | `summary.thirdparty_in_repo` | 只放进 ImageBuilder 的 `packages/`、**没**写进 `PACKAGES` 的第三方包名（即归档里没被「包名」选中的那几个）。为什么要记：像 `mihomo-alpha` 这类会被 apk 当依赖自己挑一个进固件（官方 25.12.2 仓库里没有 mihomo），manifest 里会出现、但不在本次指定名单里；不记一行事后没法回答“这个包哪来的” |
 | `summary.thirdparty_from_cache` | 本次哪几条第三方地址是直接从 `repo-cache/` 拿的（**没走网络**）；命中那条的日志同时写了 `sha256` 与缓存时间，这就是“内容对不对”的比对材料（见 §7 `thirdparty_refresh`）。没这个字段 = 该构建在缓存机制上线前（历史页显示“没记录”，不猜） |
@@ -1216,7 +1216,7 @@ $ sha256sum immortalwrt-…-squashfs-sysupgrade.bin      # 应与下面这个头
 | `cores_unknown` | warn | 读不到 `nproc`，按 4 路并发跑 |
 | `too_large` / `symlink_skipped` | warn/info | 第三方归档里的超限文件 / 软链接（软链接只列出不部署，防穿越） |
 | `residue_left` | warn | 收尾没删干净的东西（远端构建目录或 IB 里上传的包）。只说明"有残留"，不改变构建结论 |
-| `image_config_restored` | warn | 这次要改的 `<IB>/.config` 与上次写回的（`.iwrt-ib-config.last`）不一致 = 有人手改过或被别的工具改过。已按官方原件（`.iwrt-ib-config.orig`）重写，**那份改动已丢弃**（见 `内部设计记录 04` §9.2） |
+| `image_config_restored` | warn | 这次要改的 `<IB>/.config` 与上次写回的（`.wrt-ib-config.last`）不一致 = 有人手改过或被别的工具改过。已按官方原件（`.wrt-ib-config.orig`）重写，**那份改动已丢弃**（见 `内部设计记录 04` §9.2） |
 | `ib_packages_not_purged` | warn | 这份 ib 缓存缺官方包名单（机制上线前解压的老缓存），本次**没清** `<IB>/packages/` 里的残留包。为什么不清：分不清哪个是官方自带的 `libc`/`kernel`，多删一次的后果是一句不相干的 `Unable to find a kernel for the target`。重跑一次该组合的构建会从留下的 `.tar.zst` 补建名单 |
 | `ib_purge_failed` | warn | 共享 ImageBuilder 缓存没清成（带路径与原因）。不改构建结论，但下一次可能看到上一轮的残留包或半截 rootfs |
 | `repo_cache_note` | warn/info | 下载缓存的一句话：命中了哪一天哪个 sha256 的文件、条目大小与记录对不上（已丢掉重下）、写回缓存失败（本次照常，只是下次还要重下） |
@@ -1232,8 +1232,9 @@ $ sha256sum immortalwrt-…-squashfs-sysupgrade.bin      # 应与下面这个头
 ## 16. 设置 `GET/PUT /api/settings`、`POST /api/settings/ssh-test`、`POST /api/settings/source-test`
 
 可调项（构建位置、SSH 连接、并发、保留与缓存上限、元数据刷新）存在 `app.db` 的 `settings` 表（单行），
-**不再是环境变量**：`.env` 里出现 `IWRT_BUILDER_MODE`、`IWRT_SSH_*`、`IWRT_WORKDIR` 等老键会被启动时
-逐条 warn 后忽略（清单见 [`数据与配置.md`](数据与配置.md) 与 `compose.yaml` 里的注释）。数据目录（`IWRT_DATA_DIR`）**故意不在这里** ——
+**不再是环境变量**（0.3.0 起连"老键会被点名"这件事也没有了）：这些项只在这里改，
+`.env` 里写任何同类变量都不会被读取，启动日志也不会提它 —— 所以「改了没反应」时先确认它属不属于 `.env`
+（哪些键属于，见 [`数据与配置.md`](数据与配置.md) 与 `compose.yaml` 里的注释）。数据目录（`WRT_DATA_DIR`）**故意不在这里** ——
 `app.db` 就住在数据目录里，先有鸡先有蛋，所以它只能来自环境，也永远不会出现在任何响应里。
 
 ### `GET /api/settings`（真实响应，空表 = 全默认）
@@ -1282,8 +1283,8 @@ $ sha256sum immortalwrt-…-squashfs-sysupgrade.bin      # 应与下面这个头
 
 - **口令永不回显**：只有 `ssh.password_set`（bool）与 `ssh.password_mask`（`"••••••••"` 或空串）。
   口令明文存库是拍板的决策（README「构建在哪跑」 / 内部决策记录 05），但接口层面也不给拿回明文的路径。
-- `workdir` / `ib_cache_dir` 是**只读展示**：由数据目录派生（`<IWRT_DATA_DIR>/builder`、`<IWRT_DATA_DIR>/ib_cache`），
-  改不了。派生结果**总是绝对路径**：`IWRT_DATA_DIR` 给了相对值（或不给、默认 `./data`）时按服务进程的启动目录展开 ——
+- `workdir` / `ib_cache_dir` 是**只读展示**：由数据目录派生（`<WRT_DATA_DIR>/builder`、`<WRT_DATA_DIR>/ib_cache`），
+  改不了。派生结果**总是绝对路径**：`WRT_DATA_DIR` 给了相对值（或不给、默认 `./data`）时按服务进程的启动目录展开 ——
   本机模式的构建子进程 cwd 固定在 `/`，相对路径在子进程里会指错地方。响应里没有任何 `data_dir` 字段（有测试钉住这一点）。
 - `limits` 把每个数字字段的后端范围与提示原样带给前端，**前端校验与红字文案就吃这个**，别再手写一份区间。
 - `locked=true` 表示有构建正在跑：表单该置灰；这只是提示，真正的闸在 PUT。

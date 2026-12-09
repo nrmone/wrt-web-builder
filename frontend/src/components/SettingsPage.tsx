@@ -386,7 +386,7 @@ export function SettingsPage({ onExit }: { onExit: () => void }) {
         <CardHeader>
           <CardTitle className="text-base">工具链与第三方包缓存</CardTitle>
           <CardDescription>
-            容量上限可以调；<b>位置不能改</b> —— 它们从 IWRT_DATA_DIR 派生，只在 .env 里挪整个数据目录。
+            容量上限可以调；<b>位置不能改</b> —— 它们从 WRT_DATA_DIR 派生，只在 .env 里挪整个数据目录。
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -410,7 +410,7 @@ export function SettingsPage({ onExit }: { onExit: () => void }) {
               <dd><code data-testid="settings-ib-cache-dir">{data.ib_cache_dir}</code></dd>
             </div>
             <p className="text-xs text-muted-foreground">
-              两个目录并列，都由 .env 的 IWRT_DATA_DIR 派生（数据目录本身不在本页出现：数据库就住在它里面）。
+              两个目录并列，都由 .env 的 WRT_DATA_DIR 派生（数据目录本身不在本页出现：数据库就住在它里面）。
             </p>
           </dl>
         </CardContent>
@@ -842,13 +842,13 @@ function PkgI18nStatusCard() {
           包名旁边显示的中文名来自上游维护的对照表，<b>只用于显示</b>，不参与构建参数（不会写进
           <span className="font-mono"> PACKAGES=</span>，也不影响包名校验）。服务启动时抓一次、之后随定时刷新顺带更新，
           也可以在这里手动补一次。要换数据源改 <span className="font-mono">.env</span> 里的{' '}
-          <span className="font-mono">IWRT_PKG_I18N_BASE</span> 再重启服务。
+          <span className="font-mono">WRT_PKG_I18N_BASE</span> 再重启服务。
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant={s?.using_default ? 'secondary' : 'outline'} data-testid="settings-pkg-i18n-origin">
-            {s?.using_default ? '内置默认地址' : `来自 ${s?.env_key ?? 'IWRT_PKG_I18N_BASE'}`}
+            {s?.using_default ? '内置默认地址' : `来自 ${s?.env_key ?? 'WRT_PKG_I18N_BASE'}`}
           </Badge>
           <Button
             size="sm"

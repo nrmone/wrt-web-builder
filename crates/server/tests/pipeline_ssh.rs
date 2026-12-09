@@ -1,11 +1,11 @@
 //! 流水线真机集成测试（task-2.7 的"阶段序列全通"）。
 //!
 //! 真连构建机、真下载/复用 ImageBuilder、真跑 `make image`、真回传产物。
-//! 没配 `IWRT_SSH_PASSWORD` 时整个跳过。
+//! 没配 `WRT_SSH_PASSWORD` 时整个跳过。
 //!
 //! ```bash
-//! IWRT_SSH_HOST=builder.example IWRT_SSH_PORT=2223 \
-//! IWRT_SSH_USER=builder IWRT_SSH_PASSWORD='***' \
+//! WRT_SSH_HOST=builder.example WRT_SSH_PORT=2223 \
+//! WRT_SSH_USER=builder WRT_SSH_PASSWORD='***' \
 //!   cargo test --test pipeline_ssh -- --nocapture --test-threads=1
 //! ```
 //!
@@ -53,17 +53,17 @@ async fn builder_guard() -> tokio::sync::MutexGuard<'static, ()> {
 }
 
 fn env_cfg() -> Option<(Config, SshRunner, PathBuf)> {
-    let password = std::env::var("IWRT_SSH_PASSWORD").ok().filter(|p| !p.is_empty())?;
-    let host = std::env::var("IWRT_SSH_HOST").ok().filter(|h| !h.is_empty())?;
-    let data = std::env::var("IWRT_TEST_DATA_DIR")
+    let password = std::env::var("WRT_SSH_PASSWORD").ok().filter(|p| !p.is_empty())?;
+    let host = std::env::var("WRT_SSH_HOST").ok().filter(|h| !h.is_empty())?;
+    let data = std::env::var("WRT_TEST_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir().join("iwrt-pipeline-test"));
     let _ = std::fs::remove_dir_all(&data);
     let cfg = Config {
         listen: "127.0.0.1:0".into(),
         data_dir: data.clone(),
-        download_base: std::env::var("IWRT_DOWNLOAD_BASE").unwrap_or_else(|_| "https://downloads.immortalwrt.org".into()),
-        openwrt_download_base: std::env::var("OWRT_DOWNLOAD_BASE").unwrap_or_else(|_| "https://downloads.openwrt.org".into()),
+        iwrt_download_base: std::env::var("IWRT_DOWNLOAD_BASE").unwrap_or_else(|_| "https://downloads.immortalwrt.org".into()),
+        owrt_download_base: std::env::var("OWRT_DOWNLOAD_BASE").unwrap_or_else(|_| "https://downloads.openwrt.org".into()),
         auto_refresh: false,
         refresh_interval_hours: 6,
         snapshots_ttl_hours: 24,
@@ -76,11 +76,11 @@ fn env_cfg() -> Option<(Config, SshRunner, PathBuf)> {
         ib_cache_dir: "/opt/wrtbuilder/ib".into(),
         build_jobs: None,
         iwrt_common_packages: String::new(),
-        openwrt_common_packages: String::new(),
+        owrt_common_packages: String::new(),
         ssh: SshConfig {
             host,
-            port: std::env::var("IWRT_SSH_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(2223),
-            user: std::env::var("IWRT_SSH_USER").unwrap_or_else(|_| "builder".into()),
+            port: std::env::var("WRT_SSH_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(2223),
+            user: std::env::var("WRT_SSH_USER").unwrap_or_else(|_| "builder".into()),
             password,
             connect_timeout_secs: 20,
         },
@@ -131,7 +131,7 @@ async fn seed_meta(meta: &MetaService) {
 #[tokio::test]
 async fn pipeline_builds_and_fetches_on_real_builder() {
     let Some((cfg, runner, data)) = env_cfg() else {
-        eprintln!("跳过 pipeline_ssh（没设 IWRT_SSH_PASSWORD）");
+        eprintln!("跳过 pipeline_ssh（没设 WRT_SSH_PASSWORD）");
         return;
     };
     let _serial = builder_guard().await;

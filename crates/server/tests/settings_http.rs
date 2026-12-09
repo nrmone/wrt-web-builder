@@ -54,10 +54,10 @@ async fn settings_api_defaults_patching_and_locking() {
     let cfg = Config {
         listen: "127.0.0.1:0".into(),
         data_dir: data_dir.clone(),
-        download_base: "https://downloads.immortalwrt.org".into(),
+        iwrt_download_base: "https://downloads.immortalwrt.org".into(),
         // OpenWrt 源指向黑洞端口：这一文件的 source-test 断言要离线跑，
         // 且"连不上"正是现场最常见的那条分支
-        openwrt_download_base: "http://127.0.0.1:9".into(),
+        owrt_download_base: "http://127.0.0.1:9".into(),
         auto_refresh: true,
         refresh_interval_hours: 6,
         snapshots_ttl_hours: 24,
@@ -69,7 +69,7 @@ async fn settings_api_defaults_patching_and_locking() {
         ib_cache_dir: format!("{}/ib_cache", data_dir.display()),
         build_jobs: None,
         iwrt_common_packages: String::new(),
-        openwrt_common_packages: String::new(),
+        owrt_common_packages: String::new(),
         ssh: SshConfig { host: String::new(), port: 22, user: String::new(), password: String::new(), connect_timeout_secs: 15 },
     };
     let runtime = Arc::new(Runtime::with_cfg(cfg.clone()));
@@ -120,9 +120,9 @@ async fn settings_api_defaults_patching_and_locking() {
     assert_eq!(srcs[0]["source"], "immortalwrt");
     assert_eq!(srcs[0]["label"], "ImmortalWrt");
     assert_eq!(srcs[0]["env_key"], "IWRT_DOWNLOAD_BASE", "要告诉用户去哪儿改");
-    assert_eq!(srcs[0]["base_url"], cfg.download_base);
+    assert_eq!(srcs[0]["base_url"], cfg.iwrt_download_base);
     assert_eq!(srcs[1]["env_key"], "OWRT_DOWNLOAD_BASE");
-    assert_eq!(srcs[1]["base_url"], cfg.openwrt_download_base);
+    assert_eq!(srcs[1]["base_url"], cfg.owrt_download_base);
     assert!(srcs.iter().all(|x| x["read_only"] == true), "两行都必须标成只读：{srcs:?}");
     assert_eq!(srcs[1]["using_default"], false, "黑洞地址不等于内置默认，界面要显示「来自 .env」：{:#?}", srcs[1]);
 
@@ -137,14 +137,14 @@ async fn settings_api_defaults_patching_and_locking() {
     assert_eq!(status, reqwest::StatusCode::OK, "测连不上也应是 200 + ok:false：{body}");
     assert_eq!(body["ok"], false, "{body}");
     assert_eq!(body["code"], "upstream_unreachable", "{body}");
-    assert_eq!(body["base_url"], cfg.openwrt_download_base, "要回显它实际测的是哪个地址：{body}");
+    assert_eq!(body["base_url"], cfg.owrt_download_base, "要回显它实际测的是哪个地址：{body}");
 
     // 想从设置里改下载源 → 明确拒绝（静默忽略会让人以为改动生效了）
     let (status, body) = put(&base, json!({ "download_base": "https://mirror.invalid" })).await;
     assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
     assert!(body["error"]["message"].as_str().unwrap().contains(".env"), "要指出去哪儿改：{body}");
     let (_, raw) = get(&base, "/api/settings").await;
-    assert!(raw.contains(&cfg.download_base), "拒绝之后原地址不能被改动：{raw}");
+    assert!(raw.contains(&cfg.iwrt_download_base), "拒绝之后原地址不能被改动：{raw}");
 
     // ── 2. PUT 改 build_jobs → GET 与内存快照都立刻可见 ──────────────────
     let (status, body) = put(&base, json!({"build_jobs": 3})).await;

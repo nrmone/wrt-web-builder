@@ -391,13 +391,13 @@ pub async fn read_pkginfo(runner: &dyn Runner, apk: &str) -> Result<String, Repo
     let cmd = format!(
         "set -- {p}; p=\"$1\"; \
          e=$(tar -tf \"$p\" 2>/dev/null | grep -E '^(\\./)?\\.PKGINFO$' | head -1); \
-         [ -n \"$e\" ] || {{ echo IWRT_NO_PKGINFO >&2; exit 3; }}; \
+         [ -n \"$e\" ] || {{ echo WRT_NO_PKGINFO >&2; exit 3; }}; \
          tar -Of \"$p\" \"$e\" 2>/dev/null",
         p = sh_quote(apk)
     );
     let out = runner.exec(&cmd).await?;
     if !out.ok() || out.stdout.trim().is_empty() {
-        let detail = if out.stderr.contains("IWRT_NO_PKGINFO") {
+        let detail = if out.stderr.contains("WRT_NO_PKGINFO") {
             "找不到 .PKGINFO（不是有效的 apk？25.12 起官方包格式是 apk，老 ipk 装不进去）".to_string()
         } else {
             out.first_problem_line()
@@ -926,7 +926,7 @@ pub async fn cache_lookup(
            t=$(sed -n 's/^cached_at=//p' \"$m\" | head -1); \
            if [ -n \"$f\" ] && [ -f {e}/\"$f\" ]; then \
              sz=$(stat -c %s {e}/\"$f\" 2>/dev/null || echo 0); \
-             printf 'IWRT_HIT\\nfile=%s\\nsha256=%s\\nsize=%s\\non_disk=%s\\ncached_at=%s\\n' \"$f\" \"$s\" \"$z\" \"$sz\" \"$t\"; \
+             printf 'WRT_HIT\\nfile=%s\\nsha256=%s\\nsize=%s\\non_disk=%s\\ncached_at=%s\\n' \"$f\" \"$s\" \"$z\" \"$sz\" \"$t\"; \
            fi; \
          fi"
     );
@@ -943,9 +943,9 @@ pub async fn cache_lookup(
     Ok(hit)
 }
 
-/// 解析 `cache_lookup` 那段探测输出（第一行不是 `IWRT_HIT` 就是未命中）。
+/// 解析 `cache_lookup` 那段探测输出（第一行不是 `WRT_HIT` 就是未命中）。
 pub fn parse_cache_probe(stdout: &str, entry_dir: &str) -> Option<CacheHit> {
-    if !stdout.lines().next().is_some_and(|l| l.trim() == "IWRT_HIT") {
+    if !stdout.lines().next().is_some_and(|l| l.trim() == "WRT_HIT") {
         return None;
     }
     let (file, sha256, size, cached_at) = parse_meta(stdout)?;
@@ -1283,7 +1283,7 @@ pub async fn read_control(runner: &dyn Runner, ipk: &str) -> Result<String, Repo
     let cmd = format!(
         "set -- {p}; p=\"$1\"; \
          c=$(tar -tf \"$p\" 2>/dev/null | grep -E '^\\.?/?control\\.tar\\.(gz|xz|zst)$' | head -1); \
-         [ -n \"$c\" ] || {{ echo IWRT_NO_CONTROL >&2; exit 3; }}; \
+         [ -n \"$c\" ] || {{ echo WRT_NO_CONTROL >&2; exit 3; }}; \
          tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT INT TERM; \
          case \"$c\" in *.gz) tar -xzOf \"$p\" \"$c\" > \"$tmp/c.tar\";; \
                       *.xz) tar -xJOf \"$p\" \"$c\" > \"$tmp/c.tar\";; \
@@ -1291,12 +1291,12 @@ pub async fn read_control(runner: &dyn Runner, ipk: &str) -> Result<String, Repo
          esac; \
          tar -xf \"$tmp/c.tar\" -C \"$tmp\" 2>/dev/null; \
          for f in \"$tmp/control\" \"$tmp/./control\"; do [ -f \"$f\" ] && {{ cat \"$f\"; exit 0; }}; done; \
-         echo IWRT_NO_CONTROL_FILE >&2; exit 4",
+         echo WRT_NO_CONTROL_FILE >&2; exit 4",
         p = sh_quote(ipk)
     );
     let out = runner.exec(&cmd).await?;
     if !out.ok() || out.stdout.trim().is_empty() {
-        let detail = if out.stderr.contains("IWRT_NO_CONTROL") {
+        let detail = if out.stderr.contains("WRT_NO_CONTROL") {
             "找不到 control.tar.gz（不是有效的 ipk？）".to_string()
         } else {
             out.first_problem_line()
@@ -1422,14 +1422,14 @@ Description:  Utility for the Unified Configuration Interface (UCI)\n";
     #[test]
     fn cache_probe_output_only_matches_our_own_shape() {
         let probe =
-            "IWRT_HIT\nfile=a.ipk\nsha256=0123456789ab\nsize=10\non_disk=10\ncached_at=2026-01-01T00:00:00+00:00\n";
+            "WRT_HIT\nfile=a.ipk\nsha256=0123456789ab\nsize=10\non_disk=10\ncached_at=2026-01-01T00:00:00+00:00\n";
         let hit = parse_cache_probe(probe, "/w/repo-cache/abc-a.ipk").expect("该算命中");
         assert_eq!(hit.path, "/w/repo-cache/abc-a.ipk/a.ipk");
         assert_eq!(hit.size, 10);
         assert_eq!(hit.on_disk, 10);
         assert!(hit.cached_at.starts_with("2026-"));
         assert!(
-            parse_cache_probe("IWRT_HIT\nfile=a.ipk\nsha256=0123456789ab\nsize=10\n", "/x").is_none(),
+            parse_cache_probe("WRT_HIT\nfile=a.ipk\nsha256=0123456789ab\nsize=10\n", "/x").is_none(),
             "没报 on_disk 就不算命中"
         );
         assert!(parse_cache_probe("", "/x").is_none());

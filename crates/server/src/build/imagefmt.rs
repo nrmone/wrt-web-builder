@@ -24,7 +24,7 @@
 //! `ib/` 共享缓存，差量写法会让上一次中断/别的构建的选择残留下来
 //! （现象是「我没勾 vdi 却产出了 vdi」，最难查）。
 //!
-//! **基线是官方原件，不是当前那份 `.config`**（`ib/<key>/.iwrt-ib-config.orig`，由工具链阶段在解压当场钉下）。
+//! **基线是官方原件，不是当前那份 `.config`**（`ib/<key>/.wrt-ib-config.orig`，由工具链阶段在解压当场钉下）。
 //! 为什么要多这一层：`CONFIG_TARGET_ROOTFS_PARTSIZE` 这类“沿随机型”的符号必须能看到**官方自带的那一行**，
 //! 而上一次“开覆盖”的构建会把那一行删掉（删了在这份缓存里就没回头路）。
 //! 不这样做会看到：同一台 x86，第一次默认（开覆盖 300）建好，第二次把滑块关掉且没勾 ext4，
@@ -33,7 +33,7 @@
 //! `gen_image_generic.sh` 少一个参数（参数塔缩后恰好还是 5 个，挂在 `ptgen`），
 //! 报错完全看不出来自“根分区大小”。以官方原件为基线后，“机型自带多少”永远是官方值；
 //! ath79 这类本来没这一行的机型仍然不写（不往它不认的符号集里多塞东西）。
-//! 同时写一份 `ib/<key>/.iwrt-ib-config.last`（本次写回的内容）：下次开头当前文件与它不一致
+//! 同时写一份 `ib/<key>/.wrt-ib-config.last`（本次写回的内容）：下次开头当前文件与它不一致
 //! 就是被外部改过 → 发 `image_config_restored` 告警并说破“改动已丢弃”，而不是默默没了。
 //!
 //! 块里还可能有第十一样：`CONFIG_TARGET_ROOTFS_PARTSIZE`（第 7 步的「根分区大小」，
@@ -928,7 +928,7 @@ fn record_partsize(
 
 /// 把构建机上的一个文本文件读进内存（走 SFTP：`exec cat` 会钳超长行，见 [`apply`]）。
 async fn pull_text(runner: &dyn Runner, path: &str) -> Result<String, ApplyError> {
-    let tmp = std::env::temp_dir().join(format!("iwrt-ibconfig-{}", uuid::Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!("wrt-ibconfig-{}", uuid::Uuid::new_v4()));
     let r = async {
         runner
             .download(path, &tmp, None)
@@ -1269,7 +1269,7 @@ CONFIG_TARGET_UBIFS_JOURNAL_SIZE=\"\"
         );
 
         // 第二轮：关掉滑块、不勾 ext4（就是本次出问题那次提交）。
-        // 基线仍是官方原件（`ib/<key>/.iwrt-ib-config.orig`），不是上一轮写回的那份。
+        // 基线仍是官方原件（`ib/<key>/.wrt-ib-config.orig`），不是上一轮写回的那份。
         let second = ImageFormats {
             target_rootfs_partsizes: None,
             ..Default::default()

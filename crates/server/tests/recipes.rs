@@ -33,8 +33,8 @@ async fn seeded() -> (MetaService, Db) {
     // 黑洞端口：任何真联网尝试都会立刻失败并被断言捕获。
     // 两个源都要指到黑洞 —— 只挡一个的话，另一页的代码路径会真的去打官方站，
     // 测试就从"几秒"变成"看网络脸色"，而且哪天误联网也不会被发现。
-    cfg.download_base = "http://127.0.0.1:9".into();
-    cfg.openwrt_download_base = "http://127.0.0.1:9".into();
+    cfg.iwrt_download_base = "http://127.0.0.1:9".into();
+    cfg.owrt_download_base = "http://127.0.0.1:9".into();
 
     let db = db::open_memory().expect("内存库创建失败");
     let ts = now_ts();

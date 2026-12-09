@@ -2,8 +2,8 @@
  * 3.8 提交构建：进度视图 + SSE 日志 + 排队位次 + 断线重连（含两次真机构建）。
  *
  * 跑法（脚本会 kill 并重启后端，所以必须带上后端那套环境变量）：
- *   cd <repo> && IWRT_AUTO_REFRESH=0 IWRT_SSH_HOST=... IWRT_SSH_PORT=... IWRT_SSH_USER=builder \
- *     IWRT_SSH_PASSWORD=... node frontend/e2e/08-build.mjs
+ *   cd <repo> && WRT_SSH_HOST=... WRT_SSH_PORT=... WRT_SSH_USER=builder \
+ *     WRT_SSH_PASSWORD=... node frontend/e2e/08-build.mjs
  * 脚本只在 spawn 时把这份环境原样交给后端进程，自己不打印、不写盘。
  *
  * 为什么要真跑：进度条、阶段顺序、日志分组、断线重连这几件事，mock 出来的都是"我以为的形状"。
@@ -12,10 +12,10 @@
  * A 用的是空缓存里的 24.10.7，所以必然有真下载。**如果 ib/ 不空，脚本会在"工具链下载有 MB
  * 和百分比"这一步失败** —— 那不是前端坏了，是前提没满足，先清缓存再重跑。
  *
- * 为什么不用 IWRT_IB_MAX_GB=0 逼下载（一开始就是这么干的，翻车两次）：上限 0 意味着每次构建
- * 收尾都把 ib/ 整个删掉，而排队的下一条已经在这份工具链上跑 make 了 —— 于是 make 的抓包报
+ * 为什么不在脚本里「把缓存上限调成 0」逼下载（一开始就是这么干的，翻车两次）：上限 0 意味着每次构建
+ * 收尾都把工具链缓存整个删掉，而排队的下一条已经在这份工具链上跑 make 了 —— 于是 make 的抓包报
  * `wget: exited with error 4` / `unexpected end of file`，收尾的 rm 又报 `Directory not empty`。
- * 结论：这个开关只适合"启动时清一次"，不适合带着它连跑几条构建（两个现象都记进 PLAN）。
+ * 结论：那个上限（现在只在「设置」页里，不再是环境变量）只适合"启动前清一次"，不适合带着它连跑几条。
  *
  * 同理，A 和 B/C 用不同组合：SIGKILL 掉的 make image 会在 ImageBuilder 的 build_dir 里留下
  * 删一半的树，同组合下一条构建会挂在 `rm: cannot remove .../root-ath79/lib/apk/db: Directory not empty`。
@@ -33,14 +33,14 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { BASE, focusShot, openPage, pageImport, report, shot, srcQ } from './helpers.mjs'
 
 // 仓库根从脚本自身位置往上推（同 13-settings.mjs），不写死绝对路径：
-// 默认值一旦写死，改名后不带 IWRT_REPO 就跑不起来（后端 spawn 的 cwd、data 副本都靠它）。
+// 默认值一旦写死，改名后不带 WRT_REPO 就跑不起来（后端 spawn 的 cwd、data 副本都靠它）。
 const here = dirname(fileURLToPath(import.meta.url))
-const REPO = process.env.IWRT_REPO ?? resolve(here, '../..')
-const SERVER_CMD = process.env.IWRT_SERVER_CMD ?? './target/debug/wrt-web-builder'
+const REPO = process.env.WRT_REPO ?? resolve(here, '../..')
+const SERVER_CMD = process.env.WRT_SERVER_CMD ?? './target/debug/wrt-web-builder'
 const API = process.env.E2E_API ?? 'http://127.0.0.1:8080'
 const PW = `E2Esecretpw-$9'x` // 含 $ 和单引号：既验 shell 转义，也验日志打码
 const TS = Date.now()
-const SERVER_LOG = '/tmp/iwrt-server-e2e08.log'
+const SERVER_LOG = '/tmp/wrt-server-e2e08.log'
 
 const ok = { v: true }
 const jobs = [] // 需要收尾的构建 id
@@ -55,7 +55,7 @@ page.on('request', (r) => {
 
 try {
   // ---------- 0. 前置：后端活着 + 有重启它所需的凭据 ----------
-  if (!process.env.IWRT_SSH_PASSWORD) throw new Error('缺 IWRT_SSH_PASSWORD：脚本要 kill/重启后端，起不来就没法验断线重连')
+  if (!process.env.WRT_SSH_PASSWORD) throw new Error('缺 WRT_SSH_PASSWORD：脚本要 kill/重启后端，起不来就没法验断线重连')
   await restartServer('开局')
   log('前提：构建机 /opt/wrtbuilder/ib/ 已清空（否则 A 不会有下载进度）')
 
@@ -429,43 +429,25 @@ function serverPid() {
  * TMPDIR 必须抹掉：早先有个后端是从沙箱里起来的，继承了沙箱的 TMPDIR，
  * 沙箱目录一消失，配置注入就报"本地文件读写失败 … No such file or directory"。
  */
-async function restartServer(why, { coldIb = false } = {}) {
+async function restartServer(why) {
   const old = serverPid()
   if (old) {
     process.kill(old, 'SIGKILL')
     log(`${why}：kill 旧后端 pid=${old}`)
     await sleep(1500)
   }
-  const env = { ...process.env, IWRT_AUTO_REFRESH: '0' }
-  // 上限 0 = 一个都不许留：启动时 evict_ib 会清空 ib/，于是工具链必须真下载（才有 MB/%）
-  if (coldIb) env.IWRT_IB_MAX_GB = '0' // 只给"立刻清缓存"用，别在要跑构建的服务进程上带着它
-  else delete env.IWRT_IB_MAX_GB // 默认 20 GB：这一轮里根本没有淘汰，避免和正在跑的 make 抢目录
+  // 环境原样透传：这个脚本不往环境里塞可调项。并发、缓存上限这些都在「设置」页（app.db），
+  // 以前那种「顺手 export 一个环境变量去改可调项」的做法已经没了 —— 服务端不再读它，
+  // 现象是脚本作者以为自己在冷跑缓存，其实缓存好好的，断言之所以红完全是别的原因。
+  const env = { ...process.env }
   delete env.TMPDIR
   const out = openSync(SERVER_LOG, 'a')
   const err = openSync(SERVER_LOG, 'a')
   const p = spawn(SERVER_CMD, { cwd: REPO, detached: true, stdio: ['ignore', out, err], env })
   p.unref()
   await waitHealth(120_000)
-  log(`${why}：后端起来了 pid=${p.pid}（ib 上限 ${env.IWRT_IB_MAX_GB ?? '默认 20 GB'}${coldIb ? ' → 启动时清空，工具链必须真下载' : ''}）`)
-  if (coldIb) await waitEvictDone(p.pid)
+  log(`${why}：后端起来了 pid=${p.pid}`)
   return p.pid
-}
-
-/** 启动清理（prune_local + evict_ib）是异步的，没清完就提交会和它抢 ib/ 目录 */
-async function waitEvictDone(pid) {
-  const deadline = Date.now() + 90_000
-  while (Date.now() < deadline) {
-    const txt = execSync(`tail -c 8000 ${SERVER_LOG}`, { encoding: 'utf8', shell: '/bin/bash' })
-    if (txt.includes('ib/ 缓存') || txt.includes('启动检查 ib')) {
-      await sleep(3000)
-      log(`启动清理已落定（pid=${pid}）`)
-      return true
-    }
-    await sleep(2000)
-  }
-  log('没在日志里看到启动清理的痕迹，等 15s 再继续')
-  await sleep(15_000)
-  return false
 }
 
 async function waitHealth(timeout) {

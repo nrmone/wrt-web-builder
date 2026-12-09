@@ -27,8 +27,8 @@ use crate::spec::{sh_quote, BuildSpec, DEFAULT_LAN_IP};
 
 /// 脚本在 overlay 里的路径（相对 overlay 根，也就是固件里的绝对路径去掉开头 `/`）
 pub const SCRIPT_REL_PATH: &str = "etc/uci-defaults/zzz-webbuilder";
-/// here-doc 定界符。**必须带单引号**（`<<'IWRT_UCI'`）阻止 shell 展开里面的 `$`、反引号。
-const HERE: &str = "IWRT_UCI";
+/// here-doc 定界符。**必须带单引号**（`<<'WRT_UCI'`）阻止 shell 展开里面的 `$`、反引号。
+const HERE: &str = "WRT_UCI";
 
 /// 生成过程中值得告诉用户的事（结构化 code，前端按 code 出文案；`2.6` 直接进 `build_events`）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -505,7 +505,7 @@ mod tests {
         let mut body = String::new();
         let mut in_here = false;
         for l in script.lines() {
-            if l.trim_start().starts_with("uci -q batch <<'IWRT_UCI'") {
+            if l.trim_start().starts_with("uci -q batch <<'WRT_UCI'") {
                 in_here = true;
                 body.clear();
                 continue;
@@ -621,7 +621,7 @@ mod tests {
         let mut inside = Vec::new();
         let mut in_here = false;
         for l in o.script.lines() {
-            if l.contains("<<'IWRT_UCI'") {
+            if l.contains("<<'WRT_UCI'") {
                 in_here = true;
                 continue;
             }
@@ -892,12 +892,12 @@ mod tests {
         let open = o
             .script
             .lines()
-            .filter(|l| l.trim_start().starts_with("uci -q batch <<'IWRT_UCI'"))
+            .filter(|l| l.trim_start().starts_with("uci -q batch <<'WRT_UCI'"))
             .count();
         let bare = o
             .script
             .lines()
-            .filter(|l| l.contains("<<IWRT_UCI") && !l.contains("<<'IWRT_UCI'"))
+            .filter(|l| l.contains("<<WRT_UCI") && !l.contains("<<'WRT_UCI'"))
             .count();
         assert!(open >= 3, "应有多个 here-doc，实际 {open}");
         assert_eq!(bare, 0);

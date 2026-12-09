@@ -336,7 +336,7 @@ export interface CommonPackagesStateItem {
 export interface PkgI18nStatus {
   base_url: string
   env_key: string
-  /** true = 用的内置默认 jsDelivr 地址（.env 没配 IWRT_PKG_I18N_BASE） */
+  /** true = 用的内置默认 jsDelivr 地址（.env 没配 WRT_PKG_I18N_BASE） */
   using_default: boolean
   /** 已入库数据的上游版本标签；从没成功抓过 = null */
   version: string | null

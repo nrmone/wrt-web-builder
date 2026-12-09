@@ -16,13 +16,13 @@ import { createRequire } from 'node:module'
 
 // 全局装了 playwright 1.65（含 chromium-1255），这里不把它写进 package.json：
 // 前端产物不该带测试依赖，而 browsers 已在 ~/.cache/ms-playwright，装了反而会触发下载。
-// playwright 模块的位置按两档找：IWRT_PLAYWRIGHT_DIR（指向任何一份装有 playwright 的
+// playwright 模块的位置按两档找：WRT_PLAYWRIGHT_DIR（指向任何一份装有 playwright 的
 // node_modules，例如别的目录里已经装好的）→ 否则退回 `npm root -g`。
 // 不这样做的后果：容器重建后全局包没了，走查直接 MODULE_NOT_FOUND，
 // 报错只说找不到模块，不会告诉你是全局路径变了。
 const requireCjs = createRequire(import.meta.url)
 const pwRoot =
-  process.env.IWRT_PLAYWRIGHT_DIR ?? execSync('npm root -g', { encoding: 'utf8' }).trim()
+  process.env.WRT_PLAYWRIGHT_DIR ?? execSync('npm root -g', { encoding: 'utf8' }).trim()
 const { chromium } = requireCjs(pwRoot + '/playwright')
 
 const here = dirname(fileURLToPath(import.meta.url))

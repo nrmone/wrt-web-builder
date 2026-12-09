@@ -2,10 +2,10 @@
  * 包名中文显示的浏览器端到端（plans/feat-pkg-i18n-cn-display.md §Verification）。**不跑真构建、不碰外网**。
  *
  * 跑法（自带后端 + 数据副本 + 本地 mock 中文名服务器，端口默认 8081）：
- *   IWRT_PLAYWRIGHT_DIR=… node frontend/e2e/16-pkg-i18n.mjs
+ *   WRT_PLAYWRIGHT_DIR=… node frontend/e2e/16-pkg-i18n.mjs
  *   # 只跑 API 段（没装 playwright 时）：E2E_NO_BROWSER=1 node frontend/e2e/16-pkg-i18n.mjs
  *
- * 中文名数据源用一个**本地 node mock** 顶替 jsDelivr（基址指过去，`IWRT_PKG_I18N_BASE`）：
+ * 中文名数据源用一个**本地 node mock** 顶替 jsDelivr（基址指过去，`WRT_PKG_I18N_BASE`）：
  * 走查全程离线，抓得到 / 抓不到都是确定的，不取决于当时能不能出网。两个下载源照旧指 discard 端口。
  *
  * 要验的几件事（前端显示层，后端抓取/校验逻辑已由 crates/server/tests/pkg_i18n_http.rs 钉住）：
@@ -28,7 +28,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { openPage, report, selectCombo, shot } from './helpers.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const REPO = process.env.IWRT_REPO ?? resolve(here, '../..')
+const REPO = process.env.WRT_REPO ?? resolve(here, '../..')
 const PORT = process.env.E2E16_PORT ?? '8081'
 const BASE = process.env.E2E_BASE ?? `http://127.0.0.1:${PORT}`
 const API = BASE
@@ -141,16 +141,16 @@ try {
   const out = openSync(LOG, 'a')
   const env = {
     ...process.env,
-    IWRT_LISTEN: `127.0.0.1:${PORT}`,
-    IWRT_DATA_DIR: DATA,
+    WRT_LISTEN: `127.0.0.1:${PORT}`,
+    WRT_DATA_DIR: DATA,
     IWRT_DOWNLOAD_BASE: 'http://127.0.0.1:9',
     OWRT_DOWNLOAD_BASE: 'http://127.0.0.1:9',
-    IWRT_PKG_I18N_BASE: i18nBase,
+    WRT_PKG_I18N_BASE: i18nBase,
     IWRT_COMMON_PACKAGES: COMMON_LIST,
     RUST_LOG: 'info',
   }
   delete env.TMPDIR
-  server = spawn(process.env.IWRT_SERVER_CMD ?? './target/debug/wrt-web-builder', {
+  server = spawn(process.env.WRT_SERVER_CMD ?? './target/debug/wrt-web-builder', {
     cwd: REPO,
     detached: true,
     stdio: ['ignore', out, out],
@@ -168,8 +168,8 @@ try {
   ok &= status0.version === I18N_VERSION && status0.row_count === 3 && status0.alias_count === 1
     ? log(`status：版本 ${status0.version}、${status0.row_count} 行、${status0.alias_count} 条 alias`)
     : fail(`status 不对：${JSON.stringify(status0)}`)
-  ok &= status0.last_error === null && status0.using_default === false && status0.env_key === 'IWRT_PKG_I18N_BASE'
-    ? log('status：无错误、基址来自 IWRT_PKG_I18N_BASE（不是内置默认）')
+  ok &= status0.last_error === null && status0.using_default === false && status0.env_key === 'WRT_PKG_I18N_BASE'
+    ? log('status：无错误、基址来自 WRT_PKG_I18N_BASE（不是内置默认）')
     : fail(`status 来源/错误不对：${JSON.stringify(status0)}`)
   ok &= status0.base_url === i18nBase
     ? log(`status：base_url 就是 mock 地址`)
@@ -269,7 +269,7 @@ try {
     : fail('数据源正常却出现了告警条')
 
   const stubStatus = {
-    base_url: i18nBase, env_key: 'IWRT_PKG_I18N_BASE', using_default: false,
+    base_url: i18nBase, env_key: 'WRT_PKG_I18N_BASE', using_default: false,
     version: null, schema_version: null, row_count: null, alias_count: null,
     fetched_at: null, last_error: '走查桩：模拟数据源连不上', supported_schema_version: 1, updating: false,
   }

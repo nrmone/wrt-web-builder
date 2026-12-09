@@ -327,7 +327,7 @@ pub async fn run(source: Source, cfg: &Config, runner: &dyn Runner, fresh: Index
                 o.stdout.trim()
             ),
             Some(if local_mode {
-                "官方只发 x86_64 的 ImageBuilder：换 x86_64 的机器跑这个容器，或者用 IWRT_BUILDER_MODE=ssh 指到一台 x86_64 构建机".into()
+                "官方只发 x86_64 的 ImageBuilder：换 x86_64 的机器跑这个容器，或者在页面「设置 → 构建位置」选「SSH 构建机」，指到一台 x86_64 构建机".into()
             } else {
                 "换一台 x86_64 的构建机".into()
             }),
@@ -551,7 +551,7 @@ pub async fn run(source: Source, cfg: &Config, runner: &dyn Runner, fresh: Index
                 owner_label(parse_key_value_string(&o.stdout, "OWNER"))
             );
             // 新布局下 ib_cache 永远与 builder 并列（都从数据目录派生），说清楚防止用户去找旧路径
-            detail.push_str(&format!("；它与 {} 并列，两者都由 IWRT_DATA_DIR 派生", cfg.workdir));
+            detail.push_str(&format!("；它与 {} 并列，两者都由 WRT_DATA_DIR 派生", cfg.workdir));
             report.items.push(item("ib_cache", "工具链缓存目录可写", CheckStatus::Ok, None, detail, None));
         }
         Ok(o) => report.items.push(item(
@@ -577,7 +577,7 @@ pub async fn run(source: Source, cfg: &Config, runner: &dyn Runner, fresh: Index
     // ① 已解压组合数与占用（超阈值按 LRU 清整组合）；
     // ② `<IB>/packages/` 里有没有上一轮留下的第三方包——进程被 kill / 容器重启时收尾不跑，
     //    而这个目录官方就是当包源挂上的（下一次构建会把它当本地源装进镜像）；
-    // ③ 第三方包下载缓存 `<workdir>/repo-cache/` 占多少、有没有超 `IWRT_REPO_CACHE_MAX_GB`。
+    // ③ 第三方包下载缓存 `<workdir>/repo-cache/` 占多少、有没有超上限（上限在「设置」页调）。
     let probe = cache_probe_cmd(source, &cfg.ib_cache_dir, &cfg.workdir);
     match runner.exec(&probe).await {
         Ok(o) => {
@@ -737,7 +737,7 @@ const IB_LRU_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 /// 抽成函数是为了在单测里钉住形状，最关键的两处：
 /// * 已解压组合是 `<ib_cache_dir>/<key>/immortalwrt-imagebuilder-…/`（**不是** `<ib_cache_dir>/immortalwrt-imagebuilder-…/`），
 ///   数错了会永远报“0 个缓存”；
-/// * 残留包只能按官方清单（`<key>/.iwrt-ib-packages`）比；没清单的组合**不计数**，另走 `NOLIST` 报一条
+/// * 残留包只能按官方清单（`<key>/.wrt-ib-packages`）比；没清单的组合**不计数**，另走 `NOLIST` 报一条
 ///   能操作的提示 —— 拿“目录里有东西”当残留会把官方自带的 libc/kernel 包报成残留。
 pub fn cache_probe_cmd(source: Source, ib_dir: &str, workdir: &str) -> String {
     let wd = workdir.trim_end_matches('/');
@@ -753,10 +753,10 @@ pub fn cache_probe_cmd(source: Source, ib_dir: &str, workdir: &str) -> String {
          printf 'DOWNLOADS='; ls -1 ./*/*.tar.zst 2>/dev/null | wc -l; \
          printf 'BUILDS='; ls {wd}/builds 2>/dev/null | wc -l; \
          printf 'RESIDUE='; for p in {pfx}-*/{pfx}-imagebuilder-*/packages; do \
-         [ -d \"$p\" ] || continue; a=\"$(dirname \"$p\")/../.iwrt-ib-packages\"; [ -s \"$a\" ] || continue; \
+         [ -d \"$p\" ] || continue; a=\"$(dirname \"$p\")/../.wrt-ib-packages\"; [ -s \"$a\" ] || continue; \
          ls -1 \"$p\" 2>/dev/null | grep -Fxv -f \"$a\" | grep -Fxv {idx} | wc -l; done | awk '{{s+=$1}} END {{print s+0}}'; \
          printf 'NOLIST='; for p in {pfx}-*/{pfx}-imagebuilder-*/packages; do \
-         [ -d \"$p\" ] || continue; [ -s \"$(dirname \"$p\")/../.iwrt-ib-packages\" ] || echo x; done | wc -l; \
+         [ -d \"$p\" ] || continue; [ -s \"$(dirname \"$p\")/../.wrt-ib-packages\" ] || echo x; done | wc -l; \
          printf 'REPOCACHE='; du -sx --block-size=1 {rc} 2>/dev/null | awk '{{print $1}}'; \
          printf 'REPOCACHE_N='; ls -1 {rc} 2>/dev/null | wc -l; \
          printf 'LEGACY='; for d in */; do case \"$d\" in immortalwrt-*/|openwrt-*/) ;; *) echo x;; esac; done | wc -l; echo END",
@@ -856,7 +856,7 @@ fn cache_verdict(p: &CacheProbe) -> (CheckStatus, Option<String>) {
             CheckStatus::Warn,
             Some(format!(
                 "重新跑一条该组合的构建（会从留下的 .tar.zst 补建清单），或现在手动删 {}/<那个组合> 让它重解压",
-                "<IWRT_IB_CACHE_DIR>"
+                "<数据目录>/ib_cache"
             )),
         );
     }
@@ -864,7 +864,7 @@ fn cache_verdict(p: &CacheProbe) -> (CheckStatus, Option<String>) {
         return (
             CheckStatus::Warn,
             Some(format!(
-                "缓存超过 {}，构建流程会按最久未用删整组合；也可以现在手动删 <IWRT_IB_CACHE_DIR>/<旧组合>",
+                "缓存超过 {}，构建流程会按最久未用删整组合；也可以现在手动删 <数据目录>/ib_cache/<旧组合>",
                 crate::runner::human_bytes(IB_LRU_BYTES)
             )),
         );
@@ -1008,14 +1008,15 @@ fn parse_key_value_string(text: &str, key: &str) -> Option<String> {
 /// 工作目录不可写的修法文案。两种模式给的是**不同机器上**的命令：
 /// local 是容器/宿主机权限问题，ssh 是「构建机上没人预建目录」——
 /// 这是把 workdir/ib_cache 改成从数据目录派生后**第一次切 ssh 最容易撞**的错，
-/// 文案必须能直接抄（mkdir -p + chown），也不能再指向已删除的 IWRT_WORKDIR。
+/// 文案必须能直接抄（mkdir -p + chown），且不许出现任何环境变量名形式的"可配项"：
+/// 这两个路径只能由数据目录派生，写一个根本不存在的键名只会让人去改一个改了没用的地方。
 fn workdir_fix_text(cfg: &Config, local_mode: bool) -> String {
     let root = parent_dir(&cfg.workdir);
     if local_mode {
         format!(
             "{w} 在本容器里不可写。最常见原因是数据目录由 docker 首次以 root 建（755），容器进程写不进去。先试：\
              mkdir -p {w} {ib} && chmod -R 777 {w} {ib}（在宿主机对挂载进容器的目录做，或在容器 shell 里做都行）。\
-             这个路径由 IWRT_DATA_DIR 派生（<数据目录>/builder），不在设置页里；要挪只能改 IWRT_DATA_DIR 并同步改卷挂载",
+             这个路径由 WRT_DATA_DIR 派生（<数据目录>/builder），不在设置页里；要挪只能改 WRT_DATA_DIR 并同步改卷挂载",
             w = cfg.workdir,
             ib = cfg.ib_cache_dir
         )
@@ -1048,7 +1049,7 @@ fn ib_cache_fix_text(cfg: &Config, local_mode: bool) -> String {
     let root = parent_dir(&cfg.ib_cache_dir);
     if local_mode {
         format!(
-            "{dir} 在本容器里建不出来。本机模式下这个路径必须在本容器内存在且可写（由 IWRT_DATA_DIR 派生为 <数据目录>/ib_cache）：\
+            "{dir} 在本容器里建不出来。本机模式下这个路径必须在本容器内存在且可写（由 WRT_DATA_DIR 派生为 <数据目录>/ib_cache）：\
              mkdir -p {dir} && chmod -R 777 {dir}。旧布局的 <数据目录>/builder/ib 已不再被读取，\
              想省一次重新下载可以 mv 过来，否则让它重新下",
             dir = cfg.ib_cache_dir
@@ -1073,7 +1074,7 @@ fn ib_cache_fix_text(cfg: &Config, local_mode: bool) -> String {
 /// 一句 `mkdir: cannot create directory …: Permission denied`（现网实测）。
 /// 属主单独问（`stat` 失败也不影响结论），失败时错误在 stderr，由调用方取第一行。
 fn writability_probe(dir: &str) -> String {
-    let probe_file = format!("{dir}/.iwrt-probe");
+    let probe_file = format!("{dir}/.wrt-probe");
     format!(
         "mkdir -p {d} && touch {f} && rm -f {f} && printf 'WROTE=ok\n'; \
          printf 'OWNER='; stat -c %u {d} 2>/dev/null || echo UNKNOWN",
@@ -1202,7 +1203,7 @@ mod tests {
             std::fs::write(pkgs1.join(f), "x").unwrap();
         }
         std::fs::write(
-            ib.join(key1).join(".iwrt-ib-packages"),
+            ib.join(key1).join(".wrt-ib-packages"),
             "libc-5.15.180-r1.apk\nkernel-6.6.123-r1.apk\nREADME.md\n",
         )
         .unwrap();
@@ -1312,7 +1313,7 @@ mod tests {
         for f in crate::build::toolchain::IB_INDEX_FILES {
             assert!(cmd.contains(&format!("-e {f}")), "{f} 没写进探测命令：{cmd}");
         }
-        assert!(cmd.contains(".iwrt-ib-packages"), "{cmd}");
+        assert!(cmd.contains(".wrt-ib-packages"), "{cmd}");
         assert!(cmd.contains("*/immortalwrt-imagebuilder-*/packages"), "{cmd}");
         assert!(cmd.contains("/data/builder/repo-cache"), "{cmd}");
         // 目录名前缀跟着源：换成 OpenWrt 就不能再出现 immortalwrt- 前缀，
@@ -1363,7 +1364,8 @@ mod tests {
     }
 
     /// 新布局（workdir/ib_cache 由数据目录派生）的修法文案：
-    /// 必须给**可直接抄的 mkdir/chown 命令**，且不得再指向已删除的 IWRT_WORKDIR / IWRT_IB_CACHE_DIR。
+    /// 必须给**可直接抄的 mkdir/chown 命令**，且不得出现任何"这两个路径可以单独配"的暗示：
+    /// 它们只能由数据目录派生，文案里除了数据目录那个键不许出现第二个键名。
     /// 第一次切 ssh 最容易撞的就是「构建机上没人预建目录」，文案要把它当场说破。
     #[test]
     fn fix_texts_give_copyable_commands_and_never_deleted_vars() {
@@ -1374,8 +1376,8 @@ mod tests {
 
         let local = workdir_fix_text(&cfg, true);
         assert!(local.contains("mkdir -p /data/builder /data/ib_cache"), "{local}");
-        assert!(local.contains("IWRT_DATA_DIR"), "要说明路径从哪来：{local}");
-        assert!(!local.contains("IWRT_WORKDIR"), "已删除的变量不能再出现：{local}");
+        assert!(local.contains("WRT_DATA_DIR"), "要说明路径从哪来：{local}");
+        assert!(!local.contains("WORKDIR"), "已删除的变量不能再出现：{local}");
 
         let ssh = workdir_fix_text(&cfg, false);
         assert!(ssh.contains("构建机"), "{ssh}");
@@ -1384,7 +1386,7 @@ mod tests {
         let ib = ib_cache_fix_text(&cfg, false);
         assert!(ib.contains("mkdir -p /data/builder /data/ib_cache"), "{ib}");
         let ib_local = ib_cache_fix_text(&cfg, true);
-        assert!(!ib_local.contains("IWRT_IB_CACHE_DIR"), "已删除的变量不能再出现：{ib_local}");
+        assert!(!ib_local.contains("IB_CACHE_DIR"), "已删除的变量不能再出现：{ib_local}");
         assert!(ib_local.contains("mv"), "旧布局孤儿缓存要给出 mv 的出路：{ib_local}");
     }
 
@@ -1400,13 +1402,13 @@ mod tests {
                 .expect("跑 /bin/sh -c");
             String::from_utf8_lossy(&out.stdout).to_string()
         };
-        let tmp = std::env::temp_dir().join(format!("iwrt-probe-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("wrt-probe-{}", std::process::id()));
         let tmp = tmp.to_string_lossy().to_string();
         let good = run(&tmp);
         assert!(probe_says_writable(&good), "可写的目录要判成可写：{good:?}");
 
         // /proc/1/… 非 root 建不出来（旧写法在这里照样会吐一个 WRITABLE）
-        let bad = run("/proc/1/iwrt-probe-should-fail");
+        let bad = run("/proc/1/wrt-probe-should-fail");
         assert!(!probe_says_writable(&bad), "建不出来的目录不能判成可写，stdout={bad:?}");
         let _ = std::process::Command::new("/bin/rm").args(["-rf", &tmp]).output();
     }

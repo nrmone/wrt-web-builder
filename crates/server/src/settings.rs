@@ -117,6 +117,10 @@ pub struct SettingsPatch {
     /// 而且没有任何地方能区分「你清的」和「.env 里就是空的」。
     pub iwrt_common_packages: Option<Option<String>>,
     /// 常用包清单（OpenWrt），三态同上。
+    ///
+    /// **字段名与 JSON 键都用 `openwrt_common_packages`，不跟数据库列名（`owrt_common_packages`）
+    /// 与 `Config` 字段改名**：接口是对外契约，改了等于把所有脚本与浏览器草稿一起打破。
+    /// 名字不一致确实别扭，但它别扭在"边界两侧"，不是内部命名漂移。
     pub openwrt_common_packages: Option<Option<String>>,
 }
 
@@ -308,9 +312,9 @@ fn apply_to(cfg: &mut Config, p: &SettingsPatch) {
         cfg.iwrt_common_packages = config::common_packages_default(Source::Immortalwrt);
     }
     if let Some(Some(v)) = &p.openwrt_common_packages {
-        cfg.openwrt_common_packages = pkglist::join(&pkglist::normalize(v).0);
+        cfg.owrt_common_packages = pkglist::join(&pkglist::normalize(v).0);
     } else if let Some(None) = p.openwrt_common_packages {
-        cfg.openwrt_common_packages = config::common_packages_default(Source::Openwrt);
+        cfg.owrt_common_packages = config::common_packages_default(Source::Openwrt);
     }
     // workdir / ib_cache_dir 永远来自数据目录派生，设置页碰不到它们
     cfg.derive_paths();
@@ -324,7 +328,7 @@ async fn overlay(db: &Db, mut cfg: Config) -> Result<Config, ApiError> {
             "SELECT builder_mode, ssh_host, ssh_port, ssh_user, ssh_password, ssh_connect_timeout_secs,
                     ib_max_gb, repo_cache_max_gb, keep_build_artifacts, build_jobs,
                     auto_refresh, refresh_interval_hours, snapshots_ttl_hours,
-                    iwrt_common_packages, openwrt_common_packages
+                    iwrt_common_packages, owrt_common_packages
              FROM settings WHERE id=1",
             [],
             |r| {
@@ -405,7 +409,7 @@ async fn overlay(db: &Db, mut cfg: Config) -> Result<Config, ApiError> {
         cfg.iwrt_common_packages = pkglist::join(&pkglist::normalize(&v).0);
     }
     if let Some(v) = owrt_common {
-        cfg.openwrt_common_packages = pkglist::join(&pkglist::normalize(&v).0);
+        cfg.owrt_common_packages = pkglist::join(&pkglist::normalize(&v).0);
     }
     cfg.derive_paths();
     Ok(cfg)
@@ -539,8 +543,8 @@ async fn persist(db: &Db, patch: &SettingsPatch, merged: &Config) -> Result<(), 
         });
     }
     if let Some(v) = &patch.openwrt_common_packages {
-        push("openwrt_common_packages", match v {
-            Some(_) => RV::Text(merged.openwrt_common_packages.clone()),
+        push("owrt_common_packages", match v {
+            Some(_) => RV::Text(merged.owrt_common_packages.clone()),
             None => RV::Null,
         });
     }
@@ -586,7 +590,7 @@ pub async fn stored_common_packages(db: &Db) -> Result<(Option<String>, Option<S
     let g = db.lock().await;
     let row = g
         .query_row(
-            "SELECT iwrt_common_packages, openwrt_common_packages FROM settings WHERE id=1",
+            "SELECT iwrt_common_packages, owrt_common_packages FROM settings WHERE id=1",
             [],
             |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
         )
@@ -633,7 +637,7 @@ fn common_packages_entry(source: Source, effective: &str, stored: Option<&String
 pub fn common_packages_json(cfg: &Config, stored: (Option<String>, Option<String>)) -> Value {
     json!({
         "immortalwrt": common_packages_entry(Source::Immortalwrt, &cfg.iwrt_common_packages, stored.0.as_ref()),
-        "openwrt": common_packages_entry(Source::Openwrt, &cfg.openwrt_common_packages, stored.1.as_ref()),
+        "openwrt": common_packages_entry(Source::Openwrt, &cfg.owrt_common_packages, stored.1.as_ref()),
     })
 }
 
@@ -910,7 +914,7 @@ mod tests {
         let d = db::open_memory().unwrap();
         let mut base = Config::from_env();
         base.iwrt_common_packages = "env-a env-b".into();
-        base.openwrt_common_packages = "owrt-a".into();
+        base.owrt_common_packages = "owrt-a".into();
 
         // ① 没有 settings 行 → 原样用 .env（base）
         let cfg = overlay(&d, base.clone()).await.unwrap();
@@ -931,7 +935,7 @@ mod tests {
         }
         let cfg = overlay(&d, base.clone()).await.unwrap();
         assert_eq!(cfg.iwrt_common_packages, "", "'' 被当成「没设过」的话，用户清空后又会看到 .env 那份");
-        assert_eq!(cfg.openwrt_common_packages, "owrt-a", "另一列不受影响");
+        assert_eq!(cfg.owrt_common_packages, "owrt-a", "另一列不受影响");
 
         // ④ 非空 → 已自定义，并且**重排 + 去重 + 小写**（决策 4：库里存的旧值也重排）
         {

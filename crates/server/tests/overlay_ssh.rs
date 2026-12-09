@@ -5,8 +5,8 @@
 //! 这里验三件事：哈希真的是 `$6$`、临时文件真的没留下、哈希能直接嵌进脚本不改义。
 //!
 //! ```bash
-//! IWRT_SSH_HOST=builder.example IWRT_SSH_PORT=2223 IWRT_SSH_USER=builder \
-//! IWRT_SSH_PASSWORD='***' cargo test -p wrt-web-builder --test overlay_ssh -- --test-threads=1
+//! WRT_SSH_HOST=builder.example WRT_SSH_PORT=2223 WRT_SSH_USER=builder \
+//! WRT_SSH_PASSWORD='***' cargo test -p wrt-web-builder --test overlay_ssh -- --test-threads=1
 //! ```
 
 use wrt_web_builder::build::overlay;
@@ -17,17 +17,17 @@ use wrt_web_builder::spec::BuildSpec;
 use std::path::PathBuf;
 
 fn runner() -> Option<(Config, SshRunner)> {
-    let password = std::env::var("IWRT_SSH_PASSWORD")
+    let password = std::env::var("WRT_SSH_PASSWORD")
         .ok()
         .filter(|p| !p.is_empty())?;
-    let host = std::env::var("IWRT_SSH_HOST")
+    let host = std::env::var("WRT_SSH_HOST")
         .ok()
         .filter(|h| !h.is_empty())?;
     let cfg = Config {
         listen: "127.0.0.1:0".into(),
         data_dir: PathBuf::from("/tmp/iwrt-overlay-test"),
-        download_base: "https://downloads.immortalwrt.org".into(),
-        openwrt_download_base: "https://downloads.openwrt.org".into(),
+        iwrt_download_base: "https://downloads.immortalwrt.org".into(),
+        owrt_download_base: "https://downloads.openwrt.org".into(),
         auto_refresh: false,
         refresh_interval_hours: 6,
         snapshots_ttl_hours: 24,
@@ -39,14 +39,14 @@ fn runner() -> Option<(Config, SshRunner)> {
         ib_cache_dir: "/opt/wrtbuilder/ib".into(),
         build_jobs: None,
         iwrt_common_packages: String::new(),
-        openwrt_common_packages: String::new(),
+        owrt_common_packages: String::new(),
         ssh: SshConfig {
             host,
-            port: std::env::var("IWRT_SSH_PORT")
+            port: std::env::var("WRT_SSH_PORT")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(2223),
-            user: std::env::var("IWRT_SSH_USER").unwrap_or_else(|_| "builder".into()),
+            user: std::env::var("WRT_SSH_USER").unwrap_or_else(|_| "builder".into()),
             password,
             connect_timeout_secs: 15,
         },
@@ -58,7 +58,7 @@ fn runner() -> Option<(Config, SshRunner)> {
 #[tokio::test]
 async fn root_password_is_hashed_on_the_builder_and_leaves_no_plaintext() {
     let Some((cfg, runner)) = runner() else {
-        eprintln!("  [跳过] 未设置 IWRT_SSH_PASSWORD / IWRT_SSH_HOST");
+        eprintln!("  [跳过] 未设置 WRT_SSH_PASSWORD / WRT_SSH_HOST");
         return;
     };
     let dir = format!(

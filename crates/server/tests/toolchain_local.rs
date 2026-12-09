@@ -27,7 +27,7 @@ fn fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, "x").unwrap();
     };
-    // 官方自带的包（会在 .iwrt-ib-packages 里）
+    // 官方自带的包（会在 .wrt-ib-packages 里）
     mk("packages/README.md");
     mk("packages/libc-1.2.5-r5.apk");
     mk("packages/kernel-6.12.103~0413601b1c3f0490e17f340fe09229ea-r1.apk");

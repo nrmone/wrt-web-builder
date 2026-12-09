@@ -1,6 +1,6 @@
 import { DEFAULT_IMAGE_FORMATS, DEFAULT_SPEC, type BuildSpec, type ImageFormatsSpec } from '@/api/types'
 import { PARTSIZE } from '@/lib/imageformats'
-import { draftKey, LEGACY_DRAFT_KEY, type Source } from '@/lib/source'
+import { draftKey, type Source } from '@/lib/source'
 
 /**
  * 本地草稿：填一半刷新页面不丢表单。
@@ -118,21 +118,7 @@ function readRaw(key: string): Draft | null {
 
 export function loadDraft(source: Source): Draft | null {
   try {
-    const key = draftKey(source)
-    const fresh = readRaw(key)
-    if (fresh) return fresh
-    // 老 key（改名前只有一个源）只搬一次，并且**只当它是 ImmortalWrt 的草稿**：
-    // 老版本只能构建 ImmortalWrt，把它同时搬给 OpenWrt 页，
-    // 用户会看到"我从没填过的机型和包"，而且坐标在另一源未必成立。
-    if (source === 'immortalwrt') {
-      const legacy = readRaw(LEGACY_DRAFT_KEY)
-      if (legacy) {
-        localStorage.setItem(key, JSON.stringify({ spec: legacy.spec, saved_at: legacy.savedAt }))
-        localStorage.removeItem(LEGACY_DRAFT_KEY)
-        return legacy
-      }
-    }
-    return null
+    return readRaw(draftKey(source))
   } catch {
     // 隐私模式 / 存储被禁：草稿是便利功能，坏了不能让页面起不来
     return null

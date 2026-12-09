@@ -156,8 +156,8 @@ async fn pkg_i18n_fetch_lookup_and_guards() {
     let cfg = Config {
         listen: "127.0.0.1:0".into(),
         data_dir: data_dir.clone(),
-        download_base: "https://downloads.immortalwrt.org".into(),
-        openwrt_download_base: "http://127.0.0.1:9".into(),
+        iwrt_download_base: "https://downloads.immortalwrt.org".into(),
+        owrt_download_base: "http://127.0.0.1:9".into(),
         auto_refresh: false,
         refresh_interval_hours: 6,
         snapshots_ttl_hours: 24,
@@ -169,7 +169,7 @@ async fn pkg_i18n_fetch_lookup_and_guards() {
         ib_cache_dir: format!("{}/ib_cache", data_dir.display()),
         build_jobs: None,
         iwrt_common_packages: String::new(),
-        openwrt_common_packages: String::new(),
+        owrt_common_packages: String::new(),
         ssh: SshConfig { host: String::new(), port: 22, user: String::new(), password: String::new(), connect_timeout_secs: 15 },
     };
     let runtime = Arc::new(Runtime::with_cfg(cfg.clone()));
@@ -216,7 +216,7 @@ async fn pkg_i18n_fetch_lookup_and_guards() {
     assert_eq!(s["last_error"], Value::Null, "成功入库后不该有 last_error：{s}");
     assert_eq!(s["updating"], false, "{s}");
     assert_eq!(s["base_url"], mock_base, "{s}");
-    assert_eq!(s["env_key"], "IWRT_PKG_I18N_BASE", "{s}");
+    assert_eq!(s["env_key"], "WRT_PKG_I18N_BASE", "{s}");
     assert_eq!(s["using_default"], false, "基址是 mock，不是默认 jsDelivr：{s}");
     assert_eq!(s["supported_schema_version"], 1, "{s}");
     let rows_after_update = s["row_count"].as_i64().unwrap();
@@ -293,12 +293,12 @@ async fn pkg_i18n_fetch_lookup_and_guards() {
     let s: Value = app.i18n.status().await.unwrap();
     assert_eq!(s["row_count"], rows_after_update, "抓取失败不该动已入库的行数：{s}");
     assert_eq!(s["version"], "2026.12.6", "抓取失败不该动版本号：{s}");
-    assert!(s["last_error"].as_str().unwrap().len() > 0, "失败原因要写进 last_error：{s}");
+    assert!(!s["last_error"].as_str().unwrap().is_empty(), "失败原因要写进 last_error：{s}");
 
     // ── 8. SCHEMA_VERSION=2 → 拒收，旧数据原样，原因可读 ───────────────────
     let (schema_base, _hits2) = spawn_mock(MockCfg { version: "2026.12.6", version_type: "version", schema: "2" }).await;
     let d2 = db::open_memory().unwrap();
-    let svc2 = PkgI18nService::with_base(d2.clone(), schema_base.into());
+    let svc2 = PkgI18nService::with_base(d2.clone(), schema_base);
     let err = svc2.update_if_new().await.unwrap_err();
     assert!(err.message().contains("不认识"), "schema 前进要明确说『不认识』：{}", err.message());
     let s2: Value = svc2.status().await.unwrap();

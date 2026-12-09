@@ -12,7 +12,7 @@
 #
 # 用法：
 #   scripts/check-lan-netmask-offline.sh
-#   IWRT_ROOTFS_TAR=/path/immortalwrt-<ver>-<target>-<subtarget>-rootfs.tar.gz \
+#   WRT_ROOTFS_TAR=/path/immortalwrt-<ver>-<target>-<subtarget>-rootfs.tar.gz \
 #       scripts/check-lan-netmask-offline.sh
 #
 # rootfs tar 是 ImageBuilder 探测产物（tools/ 下那套探测流程会产出 <ver> 的
@@ -25,12 +25,12 @@ bad()  { printf '  \033[31m✗\033[0m %s\n' "$*"; fail=$((fail + 1)); }
 note() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-ROOTFS_TAR=${IWRT_ROOTFS_TAR:-/workspace/iwrt-ib-probe/probe-out/immortalwrt-25.12.2-x86-64-generic-rootfs.tar.gz}
+ROOTFS_TAR=${WRT_ROOTFS_TAR:-/workspace/iwrt-ib-probe/probe-out/immortalwrt-25.12.2-x86-64-generic-rootfs.tar.gz}
 SH=${SH:-sh}   # 设备上 uci-defaults 由 ash 载入，本机用 dash（POSIX 严格度一致），不要用 bash
 
 if [ ! -f "$ROOTFS_TAR" ]; then
   echo "找不到 rootfs tar：$ROOTFS_TAR"
-  echo "用 IWRT_ROOTFS_TAR=<immortalwrt-*-rootfs.tar.gz> 指过去（ImageBuilder 探测的产物）。"
+  echo "用 WRT_ROOTFS_TAR=<immortalwrt-*-rootfs.tar.gz> 指过去（ImageBuilder 探测的产物）。"
   exit 1
 fi
 
@@ -43,9 +43,9 @@ else
   exit 1
 fi
 GOLDEN="$REPO/crates/server/tests/golden/zzz-webbuilder.sh"
-# 要跑的脚本：默认是仓库里的 golden；IWRT_SCRIPT=<从固件里 unsquashfs4 -cat 出来的那份> 就改成验
+# 要跑的脚本：默认是仓库里的 golden；WRT_SCRIPT=<从固件里 unsquashfs4 -cat 出来的那份> 就改成验
 # “固件里那份”（端到端时用得上：能证明烘进镜像的脚本与测的是同一份）
-SCRIPT=${IWRT_SCRIPT:-$GOLDEN}
+SCRIPT=${WRT_SCRIPT:-$GOLDEN}
 [ -f "$SCRIPT" ] || { echo "要测的脚本不存在：$SCRIPT"; exit 1; }
 
 WORK=$(mktemp -d)
@@ -184,7 +184,7 @@ fi
 
 # ---- 3. 反向对照：旧写法必须被这个脚本抓到 ----
 note "3. 反向对照：改之前那行写法（只 set ipaddr）在这个 harness 里必须显示为丢掩码"
-printf "uci -q batch <<'IWRT_UCI'\nset network.lan.ipaddr='$LAN_IP'\nIWRT_UCI\n" > "$WORK/old.sh"
+printf "uci -q batch <<'WRT_UCI'\nset network.lan.ipaddr='$LAN_IP'\nWRT_UCI\n" > "$WORK/old.sh"
 SECTION=lan
 run_block "$WORK/old.sh" <<'NET'
 config interface 'lan'

@@ -1,12 +1,12 @@
 //! 工具链阶段（`build::toolchain`）的真机集成测试。
 //!
-//! 与 `runner_ssh.rs` 同样：没配 `IWRT_SSH_PASSWORD` 时逐个跳过。
+//! 与 `runner_ssh.rs` 同样：没配 `WRT_SSH_PASSWORD` 时逐个跳过。
 //! 会在构建机的 `/opt/wrtbuilder/ib/<key>/` 下留下真实的 ImageBuilder —— 这是**故意**的，
 //! 后面端到端构建要复用同一份缓存（成功标准第 5 条）。
 //!
 //! ```bash
-//! IWRT_SSH_HOST=builder.example IWRT_SSH_PORT=2223 \
-//! IWRT_SSH_USER=builder IWRT_SSH_PASSWORD='***' \
+//! WRT_SSH_HOST=builder.example WRT_SSH_PORT=2223 \
+//! WRT_SSH_USER=builder WRT_SSH_PASSWORD='***' \
 //!   cargo test -p wrt-web-builder --test toolchain_ssh -- --nocapture --test-threads=1
 //! ```
 
@@ -21,18 +21,18 @@ use wrt_web_builder::runner::ssh::SshRunner;
 use wrt_web_builder::runner::{human_bytes, Runner};
 
 fn env_cfg() -> Option<(Config, SshRunner)> {
-    let password = std::env::var("IWRT_SSH_PASSWORD")
+    let password = std::env::var("WRT_SSH_PASSWORD")
         .ok()
         .filter(|p| !p.is_empty())?;
-    let host = std::env::var("IWRT_SSH_HOST")
+    let host = std::env::var("WRT_SSH_HOST")
         .ok()
         .filter(|h| !h.is_empty())?;
     let cfg = Config {
         listen: "127.0.0.1:0".into(),
         data_dir: PathBuf::from("/tmp/iwrt-toolchain-test"),
-        download_base: std::env::var("IWRT_DOWNLOAD_BASE")
+        iwrt_download_base: std::env::var("IWRT_DOWNLOAD_BASE")
             .unwrap_or_else(|_| "https://downloads.immortalwrt.org".into()),
-        openwrt_download_base: std::env::var("OWRT_DOWNLOAD_BASE")
+        owrt_download_base: std::env::var("OWRT_DOWNLOAD_BASE")
             .unwrap_or_else(|_| "https://downloads.openwrt.org".into()),
         auto_refresh: false,
         refresh_interval_hours: 6,
@@ -45,14 +45,14 @@ fn env_cfg() -> Option<(Config, SshRunner)> {
         ib_cache_dir: "/opt/wrtbuilder/ib".into(),
         build_jobs: None,
         iwrt_common_packages: String::new(),
-        openwrt_common_packages: String::new(),
+        owrt_common_packages: String::new(),
         ssh: SshConfig {
             host,
-            port: std::env::var("IWRT_SSH_PORT")
+            port: std::env::var("WRT_SSH_PORT")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(2223),
-            user: std::env::var("IWRT_SSH_USER").unwrap_or_else(|_| "builder".into()),
+            user: std::env::var("WRT_SSH_USER").unwrap_or_else(|_| "builder".into()),
             password,
             connect_timeout_secs: 15,
         },
@@ -66,7 +66,7 @@ macro_rules! skip_if_no_builder {
         match env_cfg() {
             Some(v) => v,
             None => {
-                eprintln!("  [跳过] 未设置 IWRT_SSH_PASSWORD / IWRT_SSH_HOST");
+                eprintln!("  [跳过] 未设置 WRT_SSH_PASSWORD / WRT_SSH_HOST");
                 return;
             }
         }
@@ -76,7 +76,7 @@ macro_rules! skip_if_no_builder {
 #[tokio::test]
 async fn prepares_2410_then_reuses_cache() {
     let (cfg, runner) = skip_if_no_builder!();
-    let http = Http::new(&cfg.download_base);
+    let http = Http::new(&cfg.iwrt_download_base);
 
     // ---- 第一次：可能要真下载（实测最慢 ~440s） ----
     let first = CollectProgress::default();
@@ -129,7 +129,7 @@ async fn prepares_2410_then_reuses_cache() {
     let warm = t1.elapsed();
     assert!(
         ib2.reused,
-        "第二次没命中缓存，说明 .iwrt-ib 标记或完整性校验有问题"
+        "第二次没命中缓存，说明 .wrt-ib 标记或完整性校验有问题"
     );
     assert_eq!(ib2.root, ib.root);
     assert!(
@@ -182,7 +182,7 @@ async fn assert_ib_usable(runner: &SshRunner, ib: &toolchain::IbRef) {
 #[tokio::test]
 async fn cold_download_reports_mb_percent_then_second_call_reuses() {
     let (cfg, runner) = skip_if_no_builder!();
-    let http = Http::new(&cfg.download_base);
+    let http = Http::new(&cfg.iwrt_download_base);
     // 删掉本组合缓存，强制走"真下载"路径 —— 成功标准 5 要看的就是这条
     let dir = format!(
         "{}/{}",
@@ -259,7 +259,7 @@ async fn cold_download_reports_mb_percent_then_second_call_reuses() {
 #[tokio::test]
 async fn wrong_sha_deletes_the_partial_file() {
     let (cfg, runner) = skip_if_no_builder!();
-    let http = Http::new(&cfg.download_base);
+    let http = Http::new(&cfg.iwrt_download_base);
     let dir = "/opt/wrtbuilder/test/tc-sha";
     let rel = "releases/24.10.7/targets/ath79/generic/sha256sums";
     let url = http.url(rel);
@@ -310,7 +310,7 @@ async fn wrong_sha_deletes_the_partial_file() {
 #[tokio::test]
 async fn missing_version_reports_the_official_url() {
     let (cfg, runner) = skip_if_no_builder!();
-    let http = Http::new(&cfg.download_base);
+    let http = Http::new(&cfg.iwrt_download_base);
     let progress = CollectProgress::default();
     let err = toolchain::prepare(
         Source::Immortalwrt,
@@ -351,7 +351,7 @@ async fn completeness_probe_reports_missing_paths() {
 #[tokio::test]
 async fn warn_level_used_when_cache_points_at_another_package() {
     let (cfg, runner) = skip_if_no_builder!();
-    let http = Http::new(&cfg.download_base);
+    let http = Http::new(&cfg.iwrt_download_base);
     let progress = CollectProgress::default();
     // 先正常准备一次，再把标记里的 sha256 改成别的值，模拟"官方换了包"
     let ib = toolchain::prepare(
@@ -360,7 +360,7 @@ async fn warn_level_used_when_cache_points_at_another_package() {
     )
     .await
     .unwrap();
-    let marker_path = format!("{}/.iwrt-ib", ib.dir);
+    let marker_path = format!("{}/.wrt-ib", ib.dir);
     let bad = runner
         .exec_checked(&format!(
             "sed 's/^sha256=.*/sha256={}/' {}",

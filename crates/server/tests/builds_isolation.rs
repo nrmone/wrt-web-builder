@@ -37,8 +37,8 @@ async fn build_history_is_isolated_per_source_and_clear_routes_win_over_id() {
     let mut cfg = Config {
         listen: "127.0.0.1:0".into(),
         data_dir: data_dir.clone(),
-        download_base: "https://downloads.immortalwrt.org".into(),
-        openwrt_download_base: "https://downloads.openwrt.org".into(),
+        iwrt_download_base: "https://downloads.immortalwrt.org".into(),
+        owrt_download_base: "https://downloads.openwrt.org".into(),
         auto_refresh: false,
         refresh_interval_hours: 6,
         snapshots_ttl_hours: 24,
@@ -50,7 +50,7 @@ async fn build_history_is_isolated_per_source_and_clear_routes_win_over_id() {
         ib_cache_dir: String::new(),
         build_jobs: None,
         iwrt_common_packages: String::new(),
-        openwrt_common_packages: String::new(),
+        owrt_common_packages: String::new(),
         ssh: SshConfig {
             host: "127.0.0.1".into(),
             port: 2223,

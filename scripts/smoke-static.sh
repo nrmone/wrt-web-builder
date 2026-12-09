@@ -32,7 +32,7 @@ trap cleanup EXIT
 if [ -n "$BIN" ]; then
   note "启动 $BIN（端口 $PORT）"
   # 可调项已搬进设置页：env 里只剩监听与数据目录，auto_refresh 靠起服务后立刻播种
-  IWRT_LISTEN="127.0.0.1:$PORT" IWRT_DATA_DIR="$DATA_DIR" \
+  WRT_LISTEN="127.0.0.1:$PORT" WRT_DATA_DIR="$DATA_DIR" \
     nohup "$BIN" >"$TMP/server.log" 2>&1 &
   PID=$!
   for _ in $(seq 1 40); do

@@ -2,7 +2,7 @@
  * 「常用包」的浏览器端到端（plans/feat-common-packages.md 测试与文档一节）。**不跑真构建**。
  *
  * 跑法（自带后端与数据副本，端口默认 8079）：
- *   IWRT_PLAYWRIGHT_DIR=… node frontend/e2e/15-common-packages.mjs
+ *   WRT_PLAYWRIGHT_DIR=… node frontend/e2e/15-common-packages.mjs
  *   # 只跑 API 段（没装 playwright 时）：E2E_NO_BROWSER=1 node frontend/e2e/15-common-packages.mjs
  *
  * 要验的七件事：
@@ -22,7 +22,7 @@
  * 数据用仓库 data/ 的副本（/tmp/iwrt-e2e15）：里面有 ImmortalWrt 25.12.2 / ath79 / generic 的
  * profiles 和 mips_24kc 的 feed 索引（10045 个包），**没有**机型专属与内核模块索引 ——
  * 正好是"kmods 判不了"的那条路。库副本是 v7，服务起来会升到 v10，顺带验一次真升级
- * （断言 user_version=10 且 feed 行数没丢）。
+ * （断言 user_version=SCHEMA_VERSION 且 feed 行数没丢）。
  *
  * 两个下载源都指到 discard 端口（127.0.0.1:9）：这条走查**不碰外网**，
  * 于是"target/kmods 抓取失败"是确定的，而不是取决于当时能不能出网。
@@ -39,7 +39,7 @@ import { openPage, report, selectCombo, shot } from './helpers.mjs'
 // 仓库根按脚本位置推（写死绝对路径的后果：换机器/换目录后走查照跑，
 // 但 cp 的是别的仓库的 data/，断言全对却测的是另一份数据）
 const here = dirname(fileURLToPath(import.meta.url))
-const REPO = process.env.IWRT_REPO ?? resolve(here, '../..')
+const REPO = process.env.WRT_REPO ?? resolve(here, '../..')
 const PORT = process.env.E2E15_PORT ?? '8079'
 const BASE = process.env.E2E_BASE ?? `http://127.0.0.1:${PORT}`
 const API = BASE
@@ -120,6 +120,27 @@ function sqliteQuery(sql) {
   ).trim()
 }
 
+/**
+ * 把"kmods / 机型专属索引没抓到"这个前提在副本里造出来（第 2b 段要的就是它）。
+ *
+ * 为什么必须自己造：这两类索引行是**真跑过构建或刷新元数据**之后才进库的。
+ * 上一轮 `11-e2e.mjs`（真构建）刚把 ath79/generic 的 kmods 与 target 索引抓全，
+ * 于是这条走查再跑就会看到"索引都齐"：partial 提示不出现、kmod 包变成可添加、
+ * 统计行里没有「未校验」—— 三条断言一起红，而改动其实跟它们毫无关系。
+ * 走查的前提不能靠"仓库 data/ 里恰好还留着老状态"。
+ */
+function dropKmodAndTargetIndex() {
+  execSync(
+    `uv run python -c "
+import sqlite3
+c = sqlite3.connect('${DATA}/app.db')
+c.execute(\\"delete from meta_packages where source='immortalwrt' and version='25.12.2' and target='ath79' and subtarget='generic' and scope in ('kmods','target')\\")
+c.commit()
+"`,
+    { shell: '/bin/bash' },
+  )
+}
+
 /** 副本库里若有 settings 行（开发库被新版打开过），清掉 → 三态从"从没设过"起步。 */
 function clearSettingsRows() {
   execSync(
@@ -160,12 +181,13 @@ try {
   killStale() // 先杀上一轮残留：见 killStale 的注释
   execSync(`rm -rf ${DATA} && cp -a ${REPO}/data ${DATA}`, { shell: '/bin/bash' })
   clearSettingsRows()
+  dropKmodAndTargetIndex()
   execSync(`rm -f ${LOG}`)
   const out = openSync(LOG, 'a')
   const env = {
     ...process.env,
-    IWRT_LISTEN: `127.0.0.1:${PORT}`,
-    IWRT_DATA_DIR: DATA,
+    WRT_LISTEN: `127.0.0.1:${PORT}`,
+    WRT_DATA_DIR: DATA,
     IWRT_DOWNLOAD_BASE: 'http://127.0.0.1:9',
     OWRT_DOWNLOAD_BASE: 'http://127.0.0.1:9',
     IWRT_COMMON_PACKAGES: IWRT_ENV_LIST,
@@ -173,7 +195,7 @@ try {
     RUST_LOG: 'info',
   }
   delete env.TMPDIR
-  server = spawn(process.env.IWRT_SERVER_CMD ?? './target/debug/wrt-web-builder', {
+  server = spawn(process.env.WRT_SERVER_CMD ?? './target/debug/wrt-web-builder', {
     cwd: REPO,
     detached: true,
     stdio: ['ignore', out, out],
@@ -193,9 +215,9 @@ try {
   const feedRows = firstNum(
     sqliteQuery("select count(*) from meta_packages where source='immortalwrt' and version='25.12.2' and scope='feed'"),
   )
-  ok &= ver === 10
-    ? log(`副本库 v7 → 服务起来后 user_version=${ver}（迁移 008/009/010 跑过）`)
-    : fail(`user_version=${ver}，应为 10`)
+  ok &= ver === 11
+    ? log(`老副本库 → 服务起来后 user_version=${ver}（迁移 008/009/010/011 都跑过）`)
+    : fail(`user_version=${ver}，应为后端的 SCHEMA_VERSION=11（改了 schema 记得同步这条钉子）`)
   ok &= feedRows === 10045
     ? log(`旧库升级后 feed 包索引行数没丢：${feedRows}`)
     : fail(`feed 行数变成 ${feedRows}（应为 10045）`)

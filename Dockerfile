@@ -98,7 +98,7 @@ ARG APT_MIRROR=deb.debian.org
 # 有意**不**装 build-essential：实测 x86/64 的 ImageBuilder 全程不用宿主机的编译器
 # （gcc/cc1 在包自带的 staging_dir/host/bin 里），装它要多 300 MB 以上。
 # 代价写在 内部决策记录 05「单镜像自带构建能力」第 3 条：部分路由器机型会在 ImageBuilder 里编 .dts，撞到 dtc 时
-# 只需补一个 `device-tree-compiler`（约 200 KB），不需要整套 gcc；在那之前可用 IWRT_BUILDER_MODE=ssh。
+# 只需补一个 `device-tree-compiler`（约 200 KB），不需要整套 gcc；在那之前可以把构建位置换到别的机器。
 # （构建位置在 Web「设置」页切：选「SSH 构建机」就回到外部构建机的老路。）
 RUN set -eux; \
     # bookworm 用 deb822 格式的 debian.sources；老镜像只有 sources.list。两个都试，
@@ -170,8 +170,8 @@ COPY --from=backend /app/target/release/wrt-web-builder /usr/local/bin/wrt-web-b
 # 运行期默认值：数据落在 /data（compose 把它 bind 出来），监听 0.0.0.0:8080 供宿主机访问。
 # 这里只留「启动前才能定」的两项。可调项（含 SSH 连接信息）都存在数据目录的 app.db（设置页），
 # 绝不在镜像或 .env 里给口令默认值 —— 写进镜像就等于进了 registry 与 git 历史。
-ENV IWRT_LISTEN=0.0.0.0:8080 \
-    IWRT_DATA_DIR=/data
+ENV WRT_LISTEN=0.0.0.0:8080 \
+    WRT_DATA_DIR=/data
 
 # 溯源：Hub 上一个 tag 对应哪条 commit，光看 `docker inspect` 就该能答出来。
 # 不加的后果：半年后手上只有 latest，别人报 bug 你说不出这个 latest 是拿哪份源码编的，
@@ -183,7 +183,7 @@ ENV IWRT_LISTEN=0.0.0.0:8080 \
 # 出的镜像会老实标 unknown，而不是编出一个看着像真的、其实对不上的 commit 号。
 # 放在这里而不是更早：LABEL 之后的指令都不产生层，改这两个参数不会作废前面那叠 apt 层缓存。
 ARG GIT_REV=unknown
-ARG IMG_VERSION=0.2.0
+ARG IMG_VERSION=0.3.0
 LABEL org.opencontainers.image.title="wrt-web-builder" \
       org.opencontainers.image.description="Self-hosted web tool to build OpenWrt / ImmortalWrt firmware with ImageBuilder" \
       org.opencontainers.image.source="https://github.com/nrmone/wrt-web-builder" \

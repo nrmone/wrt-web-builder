@@ -5,8 +5,8 @@
 //! 而这里要验的是"命令本身对不对、LRU 选得对不对、越界会不会被挡住"，沙箱足够。
 //!
 //! ```bash
-//! IWRT_SSH_HOST=builder.example IWRT_SSH_PORT=2223 \
-//! IWRT_SSH_USER=builder IWRT_SSH_PASSWORD='***' \
+//! WRT_SSH_HOST=builder.example WRT_SSH_PORT=2223 \
+//! WRT_SSH_USER=builder WRT_SSH_PASSWORD='***' \
 //!   cargo test --test retention_ssh -- --nocapture --test-threads=1
 //! ```
 
@@ -18,13 +18,13 @@ use wrt_web_builder::runner::Runner;
 const MB: u64 = 1024 * 1024;
 
 fn env() -> Option<(Config, SshRunner)> {
-    let password = std::env::var("IWRT_SSH_PASSWORD").ok().filter(|p| !p.is_empty())?;
-    let host = std::env::var("IWRT_SSH_HOST").ok().filter(|h| !h.is_empty())?;
+    let password = std::env::var("WRT_SSH_PASSWORD").ok().filter(|p| !p.is_empty())?;
+    let host = std::env::var("WRT_SSH_HOST").ok().filter(|h| !h.is_empty())?;
     let cfg = Config {
         listen: "127.0.0.1:0".into(),
         data_dir: std::env::temp_dir().join("iwrt-retention-ssh"),
-        download_base: "https://downloads.immortalwrt.org".into(),
-        openwrt_download_base: "https://downloads.openwrt.org".into(),
+        iwrt_download_base: "https://downloads.immortalwrt.org".into(),
+        owrt_download_base: "https://downloads.openwrt.org".into(),
         auto_refresh: false,
         refresh_interval_hours: 6,
         snapshots_ttl_hours: 24,
@@ -36,11 +36,11 @@ fn env() -> Option<(Config, SshRunner)> {
         ib_cache_dir: "/opt/wrtbuilder/ib".into(),
         build_jobs: None,
         iwrt_common_packages: String::new(),
-        openwrt_common_packages: String::new(),
+        owrt_common_packages: String::new(),
         ssh: SshConfig {
             host,
-            port: std::env::var("IWRT_SSH_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(2223),
-            user: std::env::var("IWRT_SSH_USER").unwrap_or_else(|_| "builder".into()),
+            port: std::env::var("WRT_SSH_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(2223),
+            user: std::env::var("WRT_SSH_USER").unwrap_or_else(|_| "builder".into()),
             password,
             connect_timeout_secs: 20,
         },
@@ -49,11 +49,11 @@ fn env() -> Option<(Config, SshRunner)> {
     Some((cfg, runner))
 }
 
-/// 造一个假组合：`blob` 若干 MB + `.iwrt-ib` 标记（mtime 就是 LRU 的排序键）。
+/// 造一个假组合：`blob` 若干 MB + `.wrt-ib` 标记（mtime 就是 LRU 的排序键）。
 async fn fake_combo(runner: &SshRunner, sandbox: &str, name: &str, mega: u64, days_ago: u64) {
     let dir = format!("{sandbox}/{name}");
     let cmd = format!(
-        "mkdir -p {d} && dd if=/dev/zero of={d}/blob bs=1M count={m} status=none && touch {d}/.iwrt-ib && touch -d '{g} days ago' {d}/.iwrt-ib",
+        "mkdir -p {d} && dd if=/dev/zero of={d}/blob bs=1M count={m} status=none && touch {d}/.wrt-ib && touch -d '{g} days ago' {d}/.wrt-ib",
         d = wrt_web_builder::spec::sh_quote(&dir),
         m = mega,
         g = days_ago
@@ -64,7 +64,7 @@ async fn fake_combo(runner: &SshRunner, sandbox: &str, name: &str, mega: u64, da
 #[tokio::test]
 async fn ib_cache_evicts_whole_combo_least_recently_used_first() {
     let Some((cfg, runner)) = env() else {
-        eprintln!("跳过 retention_ssh（没设 IWRT_SSH_PASSWORD）");
+        eprintln!("跳过 retention_ssh（没设 WRT_SSH_PASSWORD）");
         return;
     };
     let sandbox = format!("{}/test-ib-retention", cfg.workdir);
@@ -141,7 +141,7 @@ async fn stray_files_and_empty_dir_are_left_alone() {
 #[tokio::test]
 async fn sweeps_remote_build_dirs_left_by_dead_processes() {
     let Some((cfg, runner)) = env() else {
-        eprintln!("未设置 IWRT_SSH_* ，跳过");
+        eprintln!("未设置 WRT_SSH_* ，跳过");
         return;
     };
     // 沙箱 workdir：rm_rf 的前缀断言用的是同一个值，所以只会在沙箱里动手

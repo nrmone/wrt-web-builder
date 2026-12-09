@@ -47,7 +47,7 @@ MODE=${MODE:-ssh}
 SRC=${SRC:-immortalwrt}
 # 本机模式要一个能真构建的机型；默认官方 x86/64（ImageBuilder 只有 x86_64，所以本机模式只能选这类机型）
 LV=${LOCAL_VERSION:-25.12.2}; LT=${LOCAL_TARGET:-x86}; LS=${LOCAL_SUBTARGET:-64}; LP=${LOCAL_PROFILE:-generic}
-# 工作目录不再是 env 能指定的：它从 IWRT_DATA_DIR 派生（<数据目录>/builder，0.2.0 起）
+# 工作目录不再是 env 能指定的：它从 WRT_DATA_DIR 派生（<数据目录>/builder，0.2.0 起）
 LWORK=${LWORK:-$REG/builder}
 FAIL=0
 
@@ -92,9 +92,9 @@ wait_health() {
 
 start() { # $1 = 日志文件
   if [ "$MODE" = local ]; then
-    env IWRT_LISTEN=127.0.0.1:$PORT IWRT_DATA_DIR=$REG RUST_LOG=info "$REL" > "$1" 2>&1 &
+    env WRT_LISTEN=127.0.0.1:$PORT WRT_DATA_DIR=$REG RUST_LOG=info "$REL" > "$1" 2>&1 &
   else
-    env IWRT_LISTEN=127.0.0.1:$PORT IWRT_DATA_DIR=$REG RUST_LOG=info "$REL" > "$1" 2>&1 &
+    env WRT_LISTEN=127.0.0.1:$PORT WRT_DATA_DIR=$REG RUST_LOG=info "$REL" > "$1" 2>&1 &
   fi
 }
 

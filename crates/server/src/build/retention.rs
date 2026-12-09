@@ -3,7 +3,7 @@
 //! 两件独立的账，别混在一起：
 //!
 //! 1. **本地产物**（`data/builds/<id>/`）：这是要发给用户下载的文件，只留最近 `keep_build_artifacts`
-//!    个（默认 10，env `IWRT_KEEP_BUILD_ARTIFACTS`）。超出的删文件、**保留 `builds` 记录与
+//!    个（默认 10，在「设置」页调）。超出的删文件、**保留 `builds` 记录与
 //!    `build_events` 日志**，并把该行的 `artifacts_kept` 置 0 —— 页面于是显示"产物已清理"，
 //!    下载接口回 409 说清"记录还在，文件没了，需要请重新构建"。
 //!    为什么删文件不删记录：日志和 sha256 是排障依据（"上个月那次为什么没网"），
@@ -15,11 +15,11 @@
 //!    代价是磁盘峰值变成 2×N 个固件（单用户、内网、固件 10 MB 量级，可以接受）。
 //!
 //! 2. **构建机工具链缓存**（`/opt/wrtbuilder/ib/`）：一份 ImageBuilder 解压后 1~3 GB，
-//!    装得下几十个组合就会把磁盘吃穿。总量超过 `ib_max_gb`（默认 20 GB，env `IWRT_IB_MAX_GB`）
+//!    装得下几十个组合就会把磁盘吃穿。总量超过 `ib_max_gb`（默认 20 GB，在「设置」页调）
 //!    时按 **LRU 删整个组合目录**（含 tar 包与解压目录），一次都不留一半 —— 半个解压目录
 //!    会被"缓存看起来在"骗到，下次构建在 `make image` 里报一句莫名其妙的错。
 //!
-//! LRU 的"最近使用"取 `<组合>/.iwrt-ib` 标记文件的 mtime：`toolchain::prepare()` 每次命中缓存
+//! LRU 的"最近使用"取 `<组合>/.wrt-ib` 标记文件的 mtime：`toolchain::prepare()` 每次命中缓存
 //! 都会把它 touch 一遍，所以这个时间就是"最后一次真正被构建用到"的时间。
 //! 不用目录 mtime：`du`/`ls` 不改它，但重新解压会改，两者混在一起会让 LRU 猜错该删谁。
 //!
@@ -56,7 +56,7 @@ pub struct IbEntry {
     /// 绝对路径（删的时候原样用，不重新拼）
     pub path: String,
     pub bytes: u64,
-    /// "最后一次被构建用到"的时间戳（`.iwrt-ib` 的 mtime）
+    /// "最后一次被构建用到"的时间戳（`.wrt-ib` 的 mtime）
     pub last_used: i64,
 }
 
@@ -175,10 +175,10 @@ pub async fn prune_local(cfg: &Config, db: &Db, keep: usize) -> Result<LocalPrun
 /// 列出 ib/ 下每个组合目录的用量。
 ///
 /// 只认**目录**（组合缓存），顶层散着的临时文件不动：那是别人手工放的，我们没资格删。
-/// `last_used` 优先取 `.iwrt-ib` 的 mtime，取不到才退回目录 mtime（半成品目录）。
+/// `last_used` 优先取 `.wrt-ib` 的 mtime，取不到才退回目录 mtime（半成品目录）。
 pub async fn ib_usage(runner: &dyn Runner, ib_dir: &str) -> Result<(u64, Vec<IbEntry>), RunError> {
     let probe = format!(
-        "for d in {q}/*/; do [ -d \"$d\" ] || continue; b=$(du -sb \"$d\" 2>/dev/null | cut -f1); m=$(find \"$d\" -maxdepth 2 -name .iwrt-ib -printf '%T@' -quit 2>/dev/null); [ -n \"$m\" ] || m=$(stat -c %Y \"$d\"); printf '%s\\t%s\\t%s\\n' \"${{m%.*}}\" \"${{b:-0}}\" \"$d\"; done",
+        "for d in {q}/*/; do [ -d \"$d\" ] || continue; b=$(du -sb \"$d\" 2>/dev/null | cut -f1); m=$(find \"$d\" -maxdepth 2 -name .wrt-ib -printf '%T@' -quit 2>/dev/null); [ -n \"$m\" ] || m=$(stat -c %Y \"$d\"); printf '%s\\t%s\\t%s\\n' \"${{m%.*}}\" \"${{b:-0}}\" \"$d\"; done",
         q = crate::spec::sh_quote(ib_dir)
     );
     let out = runner.exec(&probe).await?;

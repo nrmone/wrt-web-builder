@@ -1,0 +1,15 @@
+-- 011_common_packages_rename.sql —— 列名按前缀规则统一
+--
+-- `openwrt_common_packages` → `owrt_common_packages`。这一列只装 OpenWrt 那份清单，
+-- 按前缀规则（IWRT_ = 只服务 ImmortalWrt、OWRT_ = 只服务 OpenWrt、WRT_ = 两源公共），
+-- 它该带 OWRT_ 而不是拼全的 openwrt_；同表的 `iwrt_common_packages` 本来就合规，不动它。
+--
+-- 为什么用 RENAME COLUMN 而不是"建新列 + 拷数据 + 删旧列"：
+-- 这一列没有索引、没有被外键或 CHECK 引用，RENAME 只改名字、不重写行；
+-- 走重建表那条路要手抄一遍 settings 的全部列，抄漏一列就是"升级后设置页少一项、
+-- 而且界面显示的是默认值"这种最难查的丢数据。
+-- RENAME COLUMN 需要 SQLite 3.25+，本程序用的是 bundled SQLite，远高于这条线。
+--
+-- 注意：这里必须写**旧列名** —— 老库（v10 及更早）里就是那个名字。
+-- 全新库按 001→011 顺序跑：008 先加旧名，011 再改名，两条路径终点一致。
+ALTER TABLE settings RENAME COLUMN openwrt_common_packages TO owrt_common_packages;

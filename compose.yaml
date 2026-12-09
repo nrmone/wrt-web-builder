@@ -9,8 +9,8 @@
 # 它故意不写进这份 compose 的 depends_on：不在同一台机器上时硬绑只会让这边起不来还看不出来是谁的问题。
 #
 # 用之前：cp .env.example .env（本机模式连 .env 都可以不写，全部有默认值）。
-# 机器相关的两项也在 .env 里：IWRT_DATA_HOST（数据目录在宿主机上的位置）、
-# IWRT_WEB_PORT（发布端口，Unraid 上要避开它自己占的 8080）。
+# 机器相关的两项也在 .env 里：WRT_DATA_HOST（数据目录在宿主机上的位置）、
+# WRT_WEB_PORT（发布端口，Unraid 上要避开它自己占的 8080）。
 
 name: wrt-web-builder
 
@@ -19,23 +19,23 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: wrt-web-builder:0.2.0
+    image: wrt-web-builder:0.3.0
     container_name: wrt-web-builder
     restart: unless-stopped
     ports:
-      # 宿主机相关项：换端口只改 .env 的 IWRT_WEB_PORT，不要改这里（改了会在下次
+      # 宿主机相关项：换端口只改 .env 的 WRT_WEB_PORT，不要改这里（改了会在下次
       # 部署时被仓库版本冲掉）。容器里固定监听 0.0.0.0:8080，只有宿主端口变。
       # 不改的后果：Unraid 自己的 Web UI 默认占 8080，up 直接报
       # "Bind for 0.0.0.0:8080 failed: port is already allocated"。
-      - "${IWRT_WEB_PORT:-8118}:8080"
+      - "${WRT_WEB_PORT:-8118}:8080"
     volumes:
       # 元数据库 + 第三方包缓存 + 最近 N 个固件产物都在这。
       # 删掉这个目录等于清空构建历史与配方，别在升级时顺手删。
-      # 宿主机相关项：只改 .env 的 IWRT_DATA_HOST（Unraid 上常见
+      # 宿主机相关项：只改 .env 的 WRT_DATA_HOST（Unraid 上常见
       # /mnt/user/appdata/wrt-web-builder），不改这一行。改在两处的后果：
       # 会出现两个数据目录，页面里配方与构建历史"突然消失"（其实是换了目录），
       # 还在新目录里建一份空库，事后容易改错那份。
-      - ${IWRT_DATA_HOST:-/mnt/user/appdata/wrt-web-builder}:/data
+      - ${WRT_DATA_HOST:-/mnt/user/appdata/wrt-web-builder}:/data
       #
       # ⚠ 本机模式下这个卷会明显变大：构建工作区（/data/builder）与 ImageBuilder 工具链缓存
       #   （/data/ib_cache）都放在数据目录下面，
@@ -54,21 +54,21 @@ services:
     #     user: "99:100"  →  chown -R 99:100 <数据目录>
     #     注释掉这一行（回到镜像默认 1000:100）→  chown -R 1000:100 <数据目录>
     #   只改一边的现象：构建在体检阶段就报 workdir_not_writable，明细类似
-    #     touch: cannot touch '/data/builder/.iwrt-probe': Permission denied
+    #     touch: cannot touch '/data/builder/.wrt-probe': Permission denied
     #   （/data/builder 是上一个身份建的，新身份进不去）。
     # 非 Unraid 的机器（直连盘 /mnt/disk1、别的 Linux）：先 `stat -c %U:%G:%a <数据目录>`
     # 看清楚，要么把这行注释掉用镜像默认的 1000:100，要么改成目录的实际属主。
     user: "99:100"
     environment:
-      IWRT_LISTEN: 0.0.0.0:8080
-      IWRT_DATA_DIR: /data
+      WRT_LISTEN: 0.0.0.0:8080
+      WRT_DATA_DIR: /data
 
       # ── 可调项不在这里 ──
-      # 构建位置 / SSH 连接 / 并发 / 缓存上限 / 保留数 / 元数据刷新都已搬进 Web「设置」页
-      # （存 app.db，改完即时生效）。旧的 IWRT_BUILDER_MODE / IWRT_WORKDIR / IWRT_IB_CACHE_DIR /
-      # IWRT_IB_MAX_GB / IWRT_REPO_CACHE_MAX_GB / IWRT_BUILD_JOBS / IWRT_SSH_* /
-      # IWRT_AUTO_REFRESH / IWRT_REFRESH_HOURS / IWRT_SNAPSHOT_TTL_HOURS /
-      # IWRT_KEEP_BUILD_ARTIFACTS 写了不生效，启动日志会逐条点名后忽略。
+      # 构建位置 / SSH 连接 / 并发 / 缓存上限 / 保留数 / 元数据刷新全在 Web「设置」页
+      # （存 app.db，改完即时生效）。这里只留「进程启动前就得定下来」的那几项：
+      # 监听地址、数据目录、两个下载源、两份常用包默认清单、中文名数据源。
+      # 在 environment 里多写别的键不会有任何效果，也不会有人提醒你它没生效 —— 看到
+      # 「改了没反应」先确认它到底属于这里还是设置页。
       #
       # ── 两个下载源 ──
       # 这里只做「透传」，不抄默认值：默认地址只写在代码里（config.rs 的 Source::default_base），
@@ -91,7 +91,7 @@ services:
       # （config.rs 的 PKG_I18N_BASE_DEFAULT）。空 = 未设 = 用内置默认的 jsDelivr 地址。
       # 忘了加这行透传的后果：容器里读不到这个键，数据源永远停在内置默认 ——
       # 你在 .env 里换了镜像也不生效（现象是中文名仍走 jsDelivr，被墙时只能干等抓取超时）。
-      IWRT_PKG_I18N_BASE: ${IWRT_PKG_I18N_BASE:-}
+      WRT_PKG_I18N_BASE: ${WRT_PKG_I18N_BASE:-}
 
       # 日志级别（tracing env-filter 语法）。排查构建问题时用 debug
       RUST_LOG: ${RUST_LOG:-info,reqwest=warn,hyper=warn}
@@ -99,7 +99,7 @@ services:
       # 看日志记得 +8。真要改日志时区得改代码，不是改这个变量。
       TZ: ${TZ:-Asia/Shanghai}
 
-    # 可选：给构建设硬上限（打开前先想清楚 IWRT_BUILD_JOBS）。
+    # 可选：给容器设硬上限（打开前先想清楚「设置」里的「构建并发」要不要压小）。
     # 不加的默认行为：`make image` 按宿主机核数并发，内存跟着并发涨；
     # 撞到 docker/Unraid 的内存上限时整个容器会被 kill，正在跑的构建变成 interrupted。
     # mem_limit: 8g

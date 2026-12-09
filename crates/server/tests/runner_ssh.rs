@@ -1,11 +1,11 @@
 //! SshRunner 的真机集成测试。
 //!
-//! 这些测试**需要一台真的构建机**：没配 `IWRT_SSH_PASSWORD` 时逐个跳过（而不是失败），
+//! 这些测试**需要一台真的构建机**：没配 `WRT_SSH_PASSWORD` 时逐个跳过（而不是失败），
 //! 这样 CI 与离线开发都不会因为"没有构建机"变红。跑法：
 //!
 //! ```bash
-//! IWRT_SSH_HOST=builder.example IWRT_SSH_PORT=2223 \
-//! IWRT_SSH_USER=builder IWRT_SSH_PASSWORD='***' \
+//! WRT_SSH_HOST=builder.example WRT_SSH_PORT=2223 \
+//! WRT_SSH_USER=builder WRT_SSH_PASSWORD='***' \
 //!   cargo test -p wrt-web-builder --test runner_ssh -- --nocapture
 //! ```
 //!
@@ -22,15 +22,15 @@ use sha2::{Digest, Sha256};
 const REMOTE_TEST_DIR: &str = "/opt/wrtbuilder/test";
 
 fn config(port: u16, password: &str) -> Option<SshConfig> {
-    let host = std::env::var("IWRT_SSH_HOST").ok()?;
-    let user = std::env::var("IWRT_SSH_USER").unwrap_or_else(|_| "builder".into());
+    let host = std::env::var("WRT_SSH_HOST").ok()?;
+    let user = std::env::var("WRT_SSH_USER").unwrap_or_else(|_| "builder".into());
     if host.trim().is_empty() {
         return None;
     }
     Some(SshConfig {
         host,
         port: if port == 0 {
-            std::env::var("IWRT_SSH_PORT")
+            std::env::var("WRT_SSH_PORT")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(2223)
@@ -46,11 +46,11 @@ fn config(port: u16, password: &str) -> Option<SshConfig> {
 /// 从环境取口令；没配就跳过当前测试。
 macro_rules! runner_from_env {
     () => {{
-        let Some(password) = std::env::var("IWRT_SSH_PASSWORD")
+        let Some(password) = std::env::var("WRT_SSH_PASSWORD")
             .ok()
             .filter(|p| !p.is_empty())
         else {
-            eprintln!("  [跳过] 未设置 IWRT_SSH_PASSWORD，跳过真机测试");
+            eprintln!("  [跳过] 未设置 WRT_SSH_PASSWORD，跳过真机测试");
             return;
         };
         let cfg = config(0, &password).expect("config() 在 host 非空时必给 Some");
@@ -271,14 +271,14 @@ async fn upload_rejects_path_outside_allowed_prefix() {
 #[tokio::test]
 async fn wrong_password_reports_auth_not_connect() {
     // 这条测试的意义就是"两类失败要能分开"：口令错 → Auth，端口错 → Connect
-    let Some(host) = std::env::var("IWRT_SSH_HOST")
+    let Some(host) = std::env::var("WRT_SSH_HOST")
         .ok()
         .filter(|h| !h.is_empty())
     else {
-        eprintln!("  [跳过] 未设置 IWRT_SSH_HOST");
+        eprintln!("  [跳过] 未设置 WRT_SSH_HOST");
         return;
     };
-    let port = std::env::var("IWRT_SSH_PORT")
+    let port = std::env::var("WRT_SSH_PORT")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(2223u16);

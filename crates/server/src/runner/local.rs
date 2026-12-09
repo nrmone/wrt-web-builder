@@ -73,7 +73,7 @@ impl LocalRunner {
             .env_remove("LANGUAGE");
         // 口令绝不该出现在构建子进程的环境里：构建日志里只要有一句 `env`/`printenv`
         // （或某个工具把环境打进报错）就会明文进 SSE 与 SQLite。
-        for secret in ["IWRT_SSH_PASSWORD", "IWRT_SSH_USER"] {
+        for secret in ["WRT_SSH_PASSWORD", "WRT_SSH_USER"] {
             c.env_remove(secret);
         }
         c.spawn().map_err(|source| RunError::LocalIo {
@@ -636,9 +636,9 @@ mod tests {
     async fn secrets_are_not_inherited_by_build_commands() {
         // 构建日志只要出现一句 env 就会把口令带进 SSE 与 SQLite，
         // 所以口令必须在 spawn 时就摘掉。
-        std::env::set_var("IWRT_SSH_PASSWORD", "Sup3r-Secret-Pw");
-        let (lines, _) = run("env | grep -c IWRT_SSH_PASSWORD || echo ZERO", None).await;
-        std::env::remove_var("IWRT_SSH_PASSWORD");
+        std::env::set_var("WRT_SSH_PASSWORD", "Sup3r-Secret-Pw");
+        let (lines, _) = run("env | grep -c WRT_SSH_PASSWORD || echo ZERO", None).await;
+        std::env::remove_var("WRT_SSH_PASSWORD");
         let text: String = lines
             .iter()
             .map(|c| match c {

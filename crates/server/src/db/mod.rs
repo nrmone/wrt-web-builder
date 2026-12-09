@@ -22,12 +22,14 @@ const MIGRATION_007: &str = include_str!("migrations/007_source.sql");
 const MIGRATION_008: &str = include_str!("migrations/008_common_packages.sql");
 const MIGRATION_009: &str = include_str!("migrations/009_scope_packages.sql");
 const MIGRATION_010: &str = include_str!("migrations/010_pkg_i18n.sql");
+const MIGRATION_011: &str = include_str!("migrations/011_common_packages_rename.sql");
 /// 当前 schema 版本；以后加迁移就追加常量 + 一条 `if current < N` 分支。
 /// 注意分支要**逐级**跑（不能一次跳到最新版），否则从 v1 升上来会漏掉中间的 ALTER。
 ///
 /// 8 = 008 常用包两列；9 = 009 包索引加 scope（feed / target / kmods）；
-/// 10 = 010 包名中文显示（pkg_i18n 三张表，只增表不动旧表）。
-const SCHEMA_VERSION: i32 = 10;
+/// 10 = 010 包名中文显示（pkg_i18n 三张表，只增表不动旧表）；
+/// 11 = 011 常用包列名改 `owrt_common_packages`（只改名，行与语义都不动）。
+const SCHEMA_VERSION: i32 = 11;
 
 pub async fn open_shared(path: &Path) -> Result<Db, ApiError> {
     if let Some(parent) = path.parent() {
@@ -81,6 +83,7 @@ fn migrate(conn: &Connection) -> Result<(), ApiError> {
         (8, "008_common_packages.sql", MIGRATION_008),
         (9, "009_scope_packages.sql", MIGRATION_009),
         (10, "010_pkg_i18n.sql", MIGRATION_010),
+        (11, "011_common_packages_rename.sql", MIGRATION_011),
     ] {
         if current < target {
             conn.execute_batch("BEGIN;")
@@ -319,7 +322,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         init_conn(&conn).unwrap();
         migrate(&conn).unwrap();
-        for col in ["iwrt_common_packages", "openwrt_common_packages"] {
+        for col in ["iwrt_common_packages", "owrt_common_packages"] {
             let sql: String = conn
                 .query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='settings'", [], |r| r.get(0))
                 .unwrap();
@@ -327,7 +330,7 @@ mod tests {
         }
         // 只带 id 的一行：两列都必须是 NULL，而不是 ''（'' 会被当成"用户清空过"）
         conn.execute("INSERT INTO settings(id,builder_mode,updated_at) VALUES(1,'local',?1)", params![now_ts()]).unwrap();
-        for col in ["iwrt_common_packages", "openwrt_common_packages"] {
+        for col in ["iwrt_common_packages", "owrt_common_packages"] {
             let v: Option<String> = conn
                 .query_row(&format!("SELECT {col} FROM settings WHERE id=1"), [], |r| r.get(0))
                 .unwrap();
@@ -339,6 +342,108 @@ mod tests {
             .query_row("SELECT iwrt_common_packages FROM settings WHERE id=1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v.as_deref(), Some(""), "空串是有效值，不能被折叠成 NULL");
+    }
+
+    /// 011 的钉子：**带着清单的老库**升上来，列名变了、值一个不少。
+    ///
+    /// 为什么必须单独测"从 v10 升上来"而不是只测新库：新库是 008 建旧名 + 011 改名，
+    /// 中间没存过数据，等于什么都没测。真实风险是那条 ALTER 写错（写反、写成 ADD COLUMN、
+    /// 或把 `iwrt_common_packages` 也顺手改了）—— 现象是启动就打不开库
+    /// （`no such column: owrt_common_packages`），或者更坏的：能打开但设置页里
+    /// 用户存过的清单变成空，只能重填。
+    #[test]
+    fn v10_database_renames_only_that_one_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_conn(&conn).unwrap();
+        for sql in [
+            MIGRATION_001, MIGRATION_002, MIGRATION_003, MIGRATION_004, MIGRATION_005, MIGRATION_006, MIGRATION_007,
+            MIGRATION_008, MIGRATION_009, MIGRATION_010,
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 10).unwrap();
+        // 老库里用户在设置页存过两份清单：一份自定义、一份"明确清空"（空串）
+        conn.execute(
+            "INSERT INTO settings(id,builder_mode,ib_max_gb,iwrt_common_packages,openwrt_common_packages,updated_at)
+             VALUES(1,'local',30,'curl zsh','luci-app-ttyd',?1)",
+            params![now_ts()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO recipes(id,source,name,spec_json,version,target,subtarget,profile_key,secret_flags,created_at,updated_at)
+             VALUES('r1','openwrt','ath79 常用','{}','25.12.2','ath79','generic','p','{}',?1,?1)",
+            params![now_ts()],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0)).unwrap(),
+            SCHEMA_VERSION
+        );
+
+        let cols: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('settings')")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(cols.iter().any(|c| c == "owrt_common_packages"), "改名后的列不在表里：{cols:?}");
+        assert!(!cols.iter().any(|c| c == "openwrt_common_packages"), "旧列名必须消失（否则代码读的是新列、老数据留在旧列里）：{cols:?}");
+        // 另一列没被顺手改名：ImmortalWrt 那列本来合规
+        assert!(cols.iter().any(|c| c == "iwrt_common_packages"), "iwrt_common_packages 不该被动：{cols:?}");
+
+        // 值原样还在，且 NULL / '' / 非空这三种状态没被 ALTER 改变
+        let owrt: String = conn
+            .query_row("SELECT owrt_common_packages FROM settings WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(owrt, "luci-app-ttyd", "改名不能把用户存过的清单丢掉");
+        let iwrt: String = conn
+            .query_row("SELECT iwrt_common_packages FROM settings WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(iwrt, "curl zsh");
+        let ib: i64 = conn.query_row("SELECT ib_max_gb FROM settings WHERE id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(ib, 30, "同一行的其它列不受影响");
+        conn.execute("UPDATE settings SET owrt_common_packages='' WHERE id=1", []).unwrap();
+        let cleared: Option<String> = conn
+            .query_row("SELECT owrt_common_packages FROM settings WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cleared.as_deref(), Some(""), "改名后『明确清空』这个状态仍然存得进去");
+
+        // 表里其它数据一行没动（RENAME COLUMN 不该重建表）
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM recipes", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "recipes 的数据必须原样还在");
+        let leftover: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%_new'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(leftover, 0, "升级后不该残留 *_new 表/索引");
+    }
+
+    /// 老库停在更早版本时也必须能一路跑到 v11（008 建旧名 → 011 改名，逐级跑不跳步）。
+    #[test]
+    fn v7_database_reaches_v11_with_the_renamed_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_conn(&conn).unwrap();
+        for sql in [
+            MIGRATION_001, MIGRATION_002, MIGRATION_003, MIGRATION_004, MIGRATION_005, MIGRATION_006, MIGRATION_007,
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 7).unwrap();
+        migrate(&conn).unwrap();
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0)).unwrap(),
+            SCHEMA_VERSION
+        );
+        let has_new: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_table_info('settings') WHERE name='owrt_common_packages'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(has_new, 1, "从 v7 升上来也要拿到改名后的列名");
+        let has_old: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_table_info('settings') WHERE name='openwrt_common_packages'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(has_old, 0, "008 建的旧名必须被 011 改掉，不能两列并存");
     }
 
     /// 009 的两条钉子：① 旧 feed 行搬成 scope='feed'、target/subtarget 为 ''；

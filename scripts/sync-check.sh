@@ -56,9 +56,11 @@ done
 note "3) 前端调用点：frontend/src 里共 $n_call 个接口路径，末段都要在 docs/api.md 里能找到"
 
 # ── 4. 不许引用本仓库里不存在的路径 ───────────────────────────────────────────
-# docs/0x、plans/、PLAN.md 这些路径在这个仓库里点不开。断链能一直活着的原因很实际：
+# docs/0x、PLAN.md 这些路径在这个仓库里点不开。断链能一直活着的原因很实际：
 # 维护者本地那份还在，跑起来一切正常，只有读代码的人被支到一个不存在的地方。
-if hits=$(grep -rnE 'docs/0[1345]|\(plans/|\[PLAN\.md\]' --include='*.rs' --include='*.ts' --include='*.tsx' --include='*.md' --include='*.mjs' --include='Dockerfile' --include='*.yaml' . 2>/dev/null | grep -v -e '^./dev-docs/' -e '^./scripts/sync-check.sh:'); then
+# dev-docs/ 与 plans/ 自己排除掉：两者都被 .gitignore 排除、不进公开仓库，
+# 它们内部互相引用那份记录是正常的（公开出去的文件才是这道检查要管的东西）。
+if hits=$(grep -rnE 'docs/0[1345]|\(plans/|\[PLAN\.md\]' --include='*.rs' --include='*.ts' --include='*.tsx' --include='*.md' --include='*.mjs' --include='Dockerfile' --include='*.yaml' . 2>/dev/null | grep -v -e '^./dev-docs/' -e '^./plans/' -e '^./scripts/sync-check.sh:'); then
   bad "有文件引用了本仓库里不存在的路径：":
   echo "$hits" | head -5
 else
@@ -92,6 +94,49 @@ elif cmp -s docs/img/logo.svg frontend/public/favicon.svg; then
   note "7) logo：docs/img/logo.svg 与 frontend/public/favicon.svg 内容一致"
 else
   bad "logo 两处副本不一致（README 与浏览器标签图标会不一样）。修：cp docs/img/logo.svg frontend/public/favicon.svg"
+fi
+
+# ── 8. 环境变量名：代码读的 == 文档写的 ──────────────────────────────────────
+# 前缀规则：IWRT_ = 只服务 ImmortalWrt，OWRT_ = 只服务 OpenWrt，WRT_ = 两源公共。
+# 为什么做成机器检查：这类漂移人眼看不出来 —— README 写 `WRT_DATA_DIR`、代码读 `IWRT_DATA_DIR`，
+# 两边都"看着没错"，现象是照着文档填完 .env 毫无反应（服务默默用默认目录，构建历史像被清空了）。
+# ① 读环境变量的地方只有 config.rs（其余模块拿 Config 的字段）。例外只有一个：单测里
+#    BLESS=1 用来刷新 golden 文件，它是测试工具不是配置项。
+#    不这样做会怎样：某个模块自己 env::var("IWRT_XXX")，README 的变量表就永远列不全它，
+#    下面的对照也看不见它 —— 用户照文档配，配不出那个效果。
+if stray=$(grep -rnE 'env::var|env::var_os|env_str\(' crates/server/src --include='*.rs' | grep -v 'src/config.rs' | grep -v 'env::var("BLESS")'); then
+  bad "有模块在 config.rs 之外直接读环境变量（键名散进业务代码，下面的对照会漏掉它）："
+  echo "$stray" | head -5
+fi
+code_keys=$(grep -oE '"(IWRT|OWRT|WRT)_[A-Z][A-Z0-9_]*"' crates/server/src/config.rs | tr -d '"' | sort -u)
+n_key=0
+for k in $code_keys; do
+  n_key=$((n_key + 1))
+  grep -q "\`$k\`\|^$k=" README.md .env.example \
+    || bad "代码读 $k，但 README 变量表与 .env.example 里都没有 —— 外人无从知道这个键存在"
+done
+# 反方向：文档里写了、代码不读的键（RUST_LOG 由 tracing 读，TZ 给容器里其它程序，
+# WRT_DATA_HOST / WRT_WEB_PORT 只给 compose 做变量替换，程序本来就不读）
+for k in $(grep -oE '^(IWRT|OWRT|WRT)_[A-Z][A-Z0-9_]*=' .env.example | sed 's/=$//' | sort -u); do
+  case "$k" in WRT_DATA_HOST|WRT_WEB_PORT) continue ;; esac
+  echo "$code_keys" | grep -qx "$k" \
+    || bad ".env.example 写了 $k，但 config.rs 不读它 —— 现象是「照文档填了却毫无效果」，而且没有任何提示"
+done
+note "8) 环境变量：config.rs 共读 $n_key 个键，README/.env.example 与代码两边名字一致（compose 专用的两个除外）"
+
+# ── 9. 旧前缀名不许残留在"会被读的地方" ─────────────────────────────────────
+# docs 里的历史叙述允许出现旧名（那是给人看的来历），代码、compose、镜像、前端与走查脚本里不行：
+# 那里出现旧名就意味着真有个地方在读/写一个没人再维护的名字 —— 哨兵 token 只改一半的后果是
+# 第三方包缓存恒判未命中（每次重下）、体检误报目录不可读。
+# 白名单：IWRT_DOWNLOAD_BASE / IWRT_COMMON_PACKAGES 是合规的 ImmortalWrt 专属键；
+# IWRT_ENV_LIST / IWRT_SORTED 是 e2e 里代表"ImmortalWrt 那份清单"的 JS 常量，不是标识符改名范围。
+scan_dirs='crates/server/src crates/server/tests frontend/src frontend/e2e'
+if hits=$(grep -rnE 'IWRT_[A-Z_]+|\.iwrt-' $scan_dirs compose.yaml Dockerfile .env.example --include='*.rs' --include='*.sh' --include='*.mjs' --include='*.ts' --include='*.tsx' --include='*.yaml' --include='Dockerfile' --include='.env.example' 2>/dev/null \
+  | grep -vE 'IWRT_DOWNLOAD_BASE|IWRT_COMMON_PACKAGES|IWRT_ENV_LIST|IWRT_SORTED'); then
+  bad "代码/部署文件里还有旧前缀名（IWRT_ 只该用于 ImmortalWrt 专属，两源公共的用 WRT_）："
+  echo "$hits" | head -8
+else
+  note "9) 前缀：代码与部署文件里没有残留的旧前缀名（合规的 IWRT_DOWNLOAD_BASE / IWRT_COMMON_PACKAGES 除外）"
 fi
 
 echo

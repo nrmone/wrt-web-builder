@@ -2,12 +2,12 @@
  * 「双源」这一层的浏览器端到端：**不跑真构建**（对端换成哑 TCP，只造一个 running 窗口）。
  *
  * 跑法（自带后端与数据副本，端口默认 8078）：
- *   IWRT_PLAYWRIGHT_DIR=… node frontend/e2e/14-dual-source.mjs
+ *   WRT_PLAYWRIGHT_DIR=… node frontend/e2e/14-dual-source.mjs
  *
  * 要验的七件事（都在 UI 上做，落库/接口结果用 API 复核）：
  * 1. 默认视图是 ImmortalWrt 构建页，页头有两个源的按钮 + 一个设置按钮；health 徽章的 title 把两个源
  *    当前生效的基址与来源（.env / 内置默认）都写出来；
- * 2. 老草稿（iwrt.draft.v1）只搬一次，且只搬给 ImmortalWrt 页：搬完老键消失；
+ * 2. 改名前的老键（iwrt.draft.v1）完全不再生效：表单不读它，也不往按源的新键里搬任何东西；
  * 3. 草稿按源分开：切到 OpenWrt 页看不到那份表单，两页各填各的、互不覆盖；
  * 4. 视图能深链：#tab=openwrt 直接进 OpenWrt 页；#tab=写错了不会白屏，落回默认页；
  * 5. ?build= 深链按源收口：落到另一页时那一页当这个参数不存在（空态、不报错、URL 原样保留），
@@ -31,10 +31,10 @@ import net from 'node:net'
 
 import { openPage, report, shot } from './helpers.mjs'
 
-// 仓库根从脚本自身位置往上推（同 13-settings.mjs），IWRT_REPO 仍可覆盖：
+// 仓库根从脚本自身位置往上推（同 13-settings.mjs），WRT_REPO 仍可覆盖：
 // 写死的旧目录名改名后就没了，`cp -a ${REPO}/data` 直接抛异常。
 const here = dirname(fileURLToPath(import.meta.url))
-const REPO = process.env.IWRT_REPO ?? resolve(here, '../..')
+const REPO = process.env.WRT_REPO ?? resolve(here, '../..')
 const PORT = process.env.E2E14_PORT ?? '8078'
 const BASE = process.env.E2E_BASE ?? `http://127.0.0.1:${PORT}`
 const API = BASE
@@ -165,9 +165,9 @@ c.commit()
 "`, { shell: '/bin/bash' })
   execSync(`rm -f ${LOG}`)
   const out = openSync(LOG, 'a')
-  server = spawn(process.env.IWRT_SERVER_CMD ?? './target/debug/wrt-web-builder', {
+  server = spawn(process.env.WRT_SERVER_CMD ?? './target/debug/wrt-web-builder', {
     cwd: REPO, detached: true, stdio: ['ignore', out, out],
-    env: { ...process.env, IWRT_LISTEN: `127.0.0.1:${PORT}`, IWRT_DATA_DIR: DATA, RUST_LOG: 'info' },
+    env: { ...process.env, WRT_LISTEN: `127.0.0.1:${PORT}`, WRT_DATA_DIR: DATA, RUST_LOG: 'info' },
   })
   server.unref()
   await waitHealth(60_000)
@@ -206,35 +206,35 @@ c.commit()
     ? log(`health 徽章 title 列出两个源生效地址与来源：${title.replace(/\n/g, ' ｜ ')}`)
     : fail(`health 徽章 title 不对：${title}`)
 
-  // ══ 2. 老草稿只搬一次，且只搬给 ImmortalWrt 页 ══════════════════════
+  // ══ 2. 改名前的老键（iwrt.draft.v1）完全不再生效：不读、不搬、也不被顺手删 ══
+  // 0.3.0 起这条迁移代码整条删掉了：老键是 0.2 之前"只有一个源"时代的产物，
+  // 留着它就得永远维护"谁在什么时候只需要搬一次"这段逻辑。代价写在 README：
+  // 从很老的版本升上来的人，那份填了一半的草稿会不见，需要重填一次。
   await page.evaluate(([k, v]) => localStorage.setItem(k, v), [LEGACY_KEY, legacyDraft])
   await page.reload({ waitUntil: 'networkidle' })
   await page.getByTestId('net-lan-ip').waitFor({ timeout: 10_000 })
-  const migrated = await page.evaluate((keys) => ({
+  const inert = await page.evaluate((keys) => ({
     lan: document.querySelector('[data-testid="net-lan-ip"]')?.value ?? null,
     host: document.querySelector('[data-testid="net-hostname"]')?.value ?? null,
-    pw: document.querySelector('[data-testid="net-pppoe-password"]')?.value ?? null,
     legacy: localStorage.getItem(keys[0]),
     fresh: localStorage.getItem(keys[1]),
     other: localStorage.getItem(keys[2]),
   }), [LEGACY_KEY, KEY_IWRT, KEY_OWRT])
-  ok &= migrated.lan === '192.168.7.7' && migrated.host === 'legacy-host'
-    ? log('老草稿被读到 ImmortalWrt 页（LAN 192.168.7.7 / 主机名 legacy-host）')
-    : fail(`老草稿没搬过来：${JSON.stringify(migrated).slice(0, 200)}`)
-  ok &= migrated.legacy === null && migrated.fresh?.includes('legacy-host')
-    ? log('搬完后老键 iwrt.draft.v1 已删除，新键 wrt.draft.immortalwrt.v1 有了内容（只搬一次）')
-    : fail(`老键/新键状态不对：legacy=${String(migrated.legacy).slice(0, 40)} fresh=${String(migrated.fresh).slice(0, 60)}`)
-  ok &= migrated.other === null
-    ? log('OpenWrt 页没有拿到这份草稿（老版本只能构建 ImmortalWrt，搬给两边会出现"我从没填过的机型"）')
-    : fail(`老草稿被同时搬给 OpenWrt 页了：${String(migrated.other).slice(0, 80)}`)
-  // 口令只看"写进 localStorage 的原文里有没有"：PPPoE 关着时那个输入框不渲染，
-  // 按输入框的值断言会因为元素不存在而假失败。
-  const freshRaw = migrated.fresh ?? ''
-  ok &= !freshRaw.includes('legacy-pppoe-pw') && !freshRaw.includes('legacy-root-pw')
-    ? log('迁移没有把老草稿里的口令写进新键（草稿不存口令，迁移这条路也一样）')
-    : fail(`迁移把口令带进新草稿了：${freshRaw.slice(0, 160)}`)
+  ok &= inert.lan === '192.168.1.1' && !inert.host
+    ? log('老键里的表单值没有被读进来（LAN 仍是默认 192.168.1.1、主机名为空）= 硬切，不做迁移')
+    : fail(`老键还在生效：lan=${inert.lan} host=${inert.host}`)
+  ok &= inert.fresh === null && inert.other === null
+    ? log('两个按源的新键都是空的（没有"搬一次"这条路，也不会凭空多出草稿）')
+    : fail(`按源的键被写上了东西：iwrt=${String(inert.fresh).slice(0, 60)} owrt=${String(inert.other).slice(0, 60)}`)
+  ok &= inert.legacy?.includes('legacy-host')
+    ? log('老键原样留在 localStorage：代码不再认识它，也不去删它（删别人存的东西不是我们的事）')
+    : fail(`老键被动过了：${String(inert.legacy).slice(0, 80)}`)
+
 
   // ══ 3. 两页各填各的：切页不带走，也不互相覆盖 ══════════════════════
+  // 先在 ImmortalWrt 页填一份自己的草稿（不依赖上面那个老键 —— 它现在什么都不会写进去）
+  await page.getByTestId('net-hostname').fill('iwrt-only')
+  await page.waitForTimeout(900) // 草稿是防抖写的
   await page.getByTestId('tab-openwrt').click()
   await page.waitForTimeout(900)
   const onOwrt = await page.evaluate((k) => ({
@@ -258,8 +258,8 @@ c.commit()
     a: JSON.parse(localStorage.getItem(keys[0]) ?? '{}')?.spec?.hostname ?? null,
     b: JSON.parse(localStorage.getItem(keys[1]) ?? '{}')?.spec?.hostname ?? null,
   }), [KEY_IWRT, KEY_OWRT])
-  ok &= both.host === 'legacy-host' && both.a === 'legacy-host' && both.b === 'openwrt-only'
-    ? log('两页草稿各自独立：ImmortalWrt=legacy-host、OpenWrt=openwrt-only')
+  ok &= both.host === 'iwrt-only' && both.a === 'iwrt-only' && both.b === 'openwrt-only'
+    ? log('两页草稿各自独立：ImmortalWrt=iwrt-only、OpenWrt=openwrt-only（切页不带走、不互相覆盖）')
     : fail(`两页草稿串了：${JSON.stringify(both)}`)
 
   // ══ 4. 视图深链与写错的 tab ═══════════════════════════════════════

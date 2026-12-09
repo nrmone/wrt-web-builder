@@ -235,16 +235,16 @@ fn wgetrc_fail(line: &str, code: i32) -> Fail {
 /// 多这一次 exec 换到的是"错误当场命名"，而不是等 make 跑完几百行才发现。
 fn wgetrc_probe_command(path: &str) -> String {
     format!(
-        "ls -l {} 2>&1; test -r {} && echo IWRT_READABLE || echo IWRT_NOT_READABLE; \
+        "ls -l {} 2>&1; test -r {} && echo WRT_READABLE || echo WRT_NOT_READABLE; \
          printf 'euid=%s egid=%s' \"$(id -u)\" \"$(id -g)\"",
         sh_quote(path),
         sh_quote(path)
     )
 }
 
-/// `IWRT_READABLE` 与 `IWRT_NOT_READABLE` 只差一个 `NOT`，所以判的是完整 token。
+/// `WRT_READABLE` 与 `WRT_NOT_READABLE` 只差一个 `NOT`，所以判的是完整 token。
 fn probe_says_readable(out: &str) -> bool {
-    out.split_whitespace().any(|t| t == "IWRT_READABLE")
+    out.split_whitespace().any(|t| t == "WRT_READABLE")
 }
 
 /// 网络抖动重试前等多久。太短（原来的"立刻再跑一次"）等于没等：官方站/CDN 的抖动一般几秒到几十秒。
@@ -1494,14 +1494,14 @@ impl BuildJob {
         Ok(())
     }
 
-    /// `make image -j<N>` 的 N：`IWRT_BUILD_JOBS` 设过就用它，否则问 `nproc`。
+    /// `make image -j<N>` 的 N：「设置」页的「构建并发」填过就用它，否则问 `nproc`。
     ///
     /// 为什么要有这个开关：容器里 `nproc` 读到的是**宿主机**核数（本机 32）。
     /// 如果给容器加了内存/CPU 限制，`-j32` 会把容器打进 OOM —— 现象是整个容器（连 Web）
-    /// 被 kill，重启后这条构建是 `interrupted`。届时 `IWRT_BUILD_JOBS=4` 就能压住，不用改代码。
+    /// 被 kill，重启后这条构建是 `interrupted`。届时在「设置」里把「构建并发」调成 4 就能压住，不用改代码。
     async fn cores(&self, bus: &events::EventBus) -> usize {
         if let Some(jobs) = self.cfg.build_jobs {
-            bus.info(STAGE_IMAGE, format!("并发度按 IWRT_BUILD_JOBS={jobs}（不再问 nproc）"));
+            bus.info(STAGE_IMAGE, format!("并发度按「设置」里的构建并发={jobs}（不再问 nproc）"));
             return jobs.max(1);
         }
         match self.runner.exec("nproc").await {
@@ -1767,7 +1767,7 @@ impl BuildJob {
                     .stdout
                     .lines()
                     .map(|l| l.trim().to_string())
-                    .filter(|l| !l.is_empty() && l != "IWRT_READABLE")
+                    .filter(|l| !l.is_empty() && l != "WRT_READABLE")
                     .collect();
                 let joined = brief.join(" | ");
                 if probe_says_readable(&out.stdout) {
@@ -1840,7 +1840,7 @@ impl BuildJob {
         // 共享 ib/ 缓存不能跟着 `builds/<id>` 一起“整体删掉就干净”——它是跨构建复用的。
         // 收尾再清一次，让下一次开局就是干净的（开头那次是补锅，这次是防锅）。
         // 「本次上传名单」在这里当参数喂进去：它是唯一不看官方清单也能精确删掉本次上传文件的判据
-        // （老缓存缺 `.iwrt-ib-packages` 时，按清单的那半不敢删任何包，不喂名单就会真残留）。
+        // （老缓存缺 `.wrt-ib-packages` 时，按清单的那半不敢删任何包，不喂名单就会真残留）。
         // 前缀断言在 purge 内部锁在 IB 根 —— 以前这里是独立的 `Deployed::cleanup` 拿 workdir 当前缀，
         // 而文件在 ib_cache（兄弟目录），每次都误报 residue_left，见 内部决策记录 05 决策记录。
         let uploaded: Vec<String> = cleanup
@@ -2413,8 +2413,8 @@ mod tests {
     #[test]
     fn wgetrc_probe_reads_the_readable_token_only() {
         // 两个 token 只差 NOT，判必须用完整 token，否则读不动也会被放过去
-        assert!(probe_says_readable("-rw------- 1 99 users 96 Dec 1 09:31 /data/builder/builds/b/wgetrc\nIWRT_READABLE\neuid=99 egid=100"));
-        assert!(!probe_says_readable("ls: cannot access '...': No such file or directory\nIWRT_NOT_READABLE\neuid=99 egid=100"));
+        assert!(probe_says_readable("-rw------- 1 99 users 96 Dec 1 09:31 /data/builder/builds/b/wgetrc\nWRT_READABLE\neuid=99 egid=100"));
+        assert!(!probe_says_readable("ls: cannot access '...': No such file or directory\nWRT_NOT_READABLE\neuid=99 egid=100"));
         assert!(!probe_says_readable(""));
     }
 
